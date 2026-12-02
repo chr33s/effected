@@ -1,0 +1,949 @@
+/**
+ * The editor runtime: resolves extensions into an `EditorSchema`, dispatches
+ * single or chained commands with atomic undo/redo history, runs plugins
+ * (`filterTransaction`, `appendTransaction`, `decorations`), and answers queries
+ * (`can`, `isActive`, `getAttributes`).
+ */
+
+import type { EditContext, InputRule } from "./edit.ts"
+import type {
+  FromHTMLOptions,
+  MarkHTMLRenderer,
+  NodeHTMLRenderer,
+  ParseHTMLRule,
+  ToHTMLOptions
+} from "./html.ts"
+import {
+  atomsOf,
+  attrsMatch,
+  caret,
+  charCount,
+  collectTextblocks,
+  defaultMarkRank,
+  findAncestor,
+  hasMark,
+  isCollapsed,
+  lengthOf,
+  locate,
+  marksBefore,
+  nodesEqual,
+  pathEqual,
+  selectedRanges,
+  selectionsEqual,
+  sliceChars,
+  storedMarksEqual,
+  textOf
+} from "./node.ts"
+import type {
+  Attrs,
+  BlockType,
+  Edit,
+  ElementNode,
+  Mark as TextMark,
+  Position,
+  Selection
+} from "./node.ts"
+
+export interface Snapshot {
+  readonly doc: ElementNode
+  readonly selection: Selection
+  readonly storedMarks: ReadonlyArray<TextMark> | null
+}
+
+export interface EditorState extends Edit {
+  readonly undo: ReadonlyArray<Snapshot>
+  readonly redo: ReadonlyArray<Snapshot>
+}
+
+export type ArgValue =
+  | string
+  | number
+  | boolean
+  | Attrs
+  | Position
+  | ReadonlyArray<number>
+  | ReadonlyArray<string>
+  | ElementNode
+
+export type Args = Readonly<Record<string, ArgValue>>
+
+export type Outcome =
+  | { readonly _tag: "Edit"; readonly edit: Edit; readonly history: "record" | "skip" }
+  | { readonly _tag: "Restore"; readonly state: EditorState }
+
+export interface CommandContext {
+  readonly state: EditorState
+  readonly schema: EditorSchema
+  readonly args: Args
+}
+
+export type Command = (context: CommandContext) => Outcome | null
+
+export interface Shortcut {
+  readonly key: string
+  readonly mod: boolean
+  readonly shift: boolean
+  readonly alt: boolean
+  readonly command: string
+  readonly args: Args
+}
+
+export type ShortcutTarget = string | { readonly command: string; readonly args?: Args }
+
+export interface Transaction {
+  readonly before: EditorState
+  readonly after: EditorState
+  readonly command: string
+  readonly args: Args
+  readonly docChanged: boolean
+  readonly selectionChanged: boolean
+}
+
+export type Decoration =
+  | {
+      readonly _tag: "Inline"
+      readonly path: ReadonlyArray<number>
+      readonly from: number
+      readonly to: number
+      readonly className?: string
+    }
+  | {
+      readonly _tag: "Node"
+      readonly path: ReadonlyArray<number>
+      readonly className?: string
+    }
+  | {
+      readonly _tag: "Widget"
+      readonly path: ReadonlyArray<number>
+      readonly offset: number
+      readonly className?: string
+      readonly text?: string
+    }
+
+export interface EditorPlugin {
+  readonly name: string
+  readonly filterTransaction?: (transaction: Transaction, state: EditorState) => boolean
+  readonly appendTransaction?: (
+    transaction: Transaction,
+    state: EditorState,
+    schema: EditorSchema
+  ) => Edit | null
+  readonly decorations?: (state: EditorState, schema: EditorSchema) => ReadonlyArray<Decoration>
+}
+
+export type ExtensionValue =
+  | string
+  | number
+  | boolean
+  | null
+  | ReadonlyArray<ExtensionValue>
+  | { readonly [key: string]: ExtensionValue }
+
+export type ExtensionOptions = Readonly<Record<string, ExtensionValue>>
+
+export interface Extension {
+  readonly name: string
+  readonly kind: "node" | "mark" | "extension"
+  readonly priority: number
+  readonly order: number
+  readonly group?: "textblock" | "block" | "inline"
+  readonly rank?: number
+  readonly excludes?: ReadonlyArray<string>
+  readonly options: ExtensionOptions
+  readonly storage?: () => ExtensionValue
+  readonly commands: Readonly<Record<string, Command>>
+  readonly shortcuts: ReadonlyArray<Shortcut>
+  readonly inputRules: ReadonlyArray<InputRule>
+  readonly pasteRules: ReadonlyArray<InputRule>
+  readonly parseHTML: ReadonlyArray<ParseHTMLRule>
+  readonly plugins: ReadonlyArray<EditorPlugin>
+  readonly renderNodeHTML?: NodeHTMLRenderer
+  readonly renderMarkHTML?: MarkHTMLRenderer
+  readonly configure: (options: ExtensionOptions) => Extension
+  readonly extend: (overrides: Partial<BaseExtensionConfig>) => Extension
+}
+
+export interface EditorSchema extends EditContext {
+  readonly commands: ReadonlyMap<string, Command>
+  readonly shortcuts: ReadonlyArray<Shortcut>
+  readonly nodeTypes: ReadonlySet<string>
+  readonly markTypes: ReadonlySet<string>
+  readonly markRank: (type: string) => number
+  readonly markExcludes: (type: string) => ReadonlySet<string>
+  readonly plugins: ReadonlyArray<EditorPlugin>
+  readonly storage: ReadonlyMap<string, ExtensionValue>
+  readonly historyLimit: number
+  readonly htmlOptions: ToHTMLOptions
+  readonly parseHTMLOptions: FromHTMLOptions
+}
+
+export interface KeyPress {
+  readonly key: string
+  readonly shift: boolean
+  readonly ctrl: boolean
+  readonly meta: boolean
+  readonly alt: boolean
+  readonly composing: boolean
+}
+
+export interface KeyAction {
+  readonly command: string
+  readonly args: Args
+}
+
+export interface BaseExtensionConfig {
+  readonly name: string
+  readonly priority?: number
+  readonly options?: ExtensionOptions
+  readonly storage?: () => ExtensionValue
+  readonly commands?: Readonly<Record<string, Command>>
+  readonly shortcuts?: Readonly<Record<string, ShortcutTarget>>
+  readonly inputRules?: ReadonlyArray<InputRule>
+  readonly pasteRules?: ReadonlyArray<InputRule>
+  readonly parseHTML?: ReadonlyArray<ParseHTMLRule>
+  readonly plugins?: ReadonlyArray<EditorPlugin>
+}
+
+export interface NodeConfig extends BaseExtensionConfig {
+  readonly group?: "textblock" | "block" | "inline"
+  readonly renderHTML?: NodeHTMLRenderer
+}
+
+export interface MarkConfig extends BaseExtensionConfig {
+  /** Lower ranks wrap first (innermost); higher ranks wrap last (outermost). */
+  readonly rank?: number
+  /** Mark types excluded when this mark is applied (use `"_"` to exclude all other marks). */
+  readonly excludes?: ReadonlyArray<string>
+  readonly renderHTML?: MarkHTMLRenderer
+}
+
+export type ExtensionConfig = BaseExtensionConfig
+
+let extensionOrder = 0
+
+const parseShortcuts = (
+  shortcuts?: Readonly<Record<string, ShortcutTarget>>
+): ReadonlyArray<Shortcut> =>
+  Object.entries(shortcuts ?? {}).map(([pattern, target]) => {
+    const command = typeof target === "string" ? target : target.command
+    const args = typeof target === "string" ? {} : (target.args ?? {})
+    return parseShortcut(pattern, command, args)
+  })
+
+interface MutableExtension {
+  name: string
+  kind: Extension["kind"]
+  priority: number
+  order: number
+  group?: "textblock" | "block" | "inline"
+  rank?: number
+  excludes?: ReadonlyArray<string>
+  options: ExtensionOptions
+  storage?: () => ExtensionValue
+  commands: Readonly<Record<string, Command>>
+  shortcuts: ReadonlyArray<Shortcut>
+  inputRules: ReadonlyArray<InputRule>
+  pasteRules: ReadonlyArray<InputRule>
+  parseHTML: ReadonlyArray<ParseHTMLRule>
+  plugins: ReadonlyArray<EditorPlugin>
+  renderNodeHTML?: NodeHTMLRenderer
+  renderMarkHTML?: MarkHTMLRenderer
+  configure: (options: ExtensionOptions) => Extension
+  extend: (overrides: Partial<BaseExtensionConfig>) => Extension
+}
+
+const attachMethods = (base: Omit<MutableExtension, "configure" | "extend">): Extension => {
+  const ext: MutableExtension = {
+    ...base,
+    configure: (nextOptions) =>
+      attachMethods({
+        ...ext,
+        order: extensionOrder++,
+        options: { ...ext.options, ...nextOptions }
+      }),
+    extend: (overrides) =>
+      attachMethods({
+        ...ext,
+        name: overrides.name ?? ext.name,
+        priority: overrides.priority ?? ext.priority,
+        order: extensionOrder++,
+        options: overrides.options ? { ...ext.options, ...overrides.options } : ext.options,
+        commands: overrides.commands ? { ...ext.commands, ...overrides.commands } : ext.commands,
+        shortcuts: overrides.shortcuts
+          ? [...ext.shortcuts, ...parseShortcuts(overrides.shortcuts)]
+          : ext.shortcuts,
+        inputRules: overrides.inputRules
+          ? [...ext.inputRules, ...overrides.inputRules]
+          : ext.inputRules,
+        pasteRules: overrides.pasteRules
+          ? [...ext.pasteRules, ...overrides.pasteRules]
+          : ext.pasteRules,
+        parseHTML: overrides.parseHTML ? [...ext.parseHTML, ...overrides.parseHTML] : ext.parseHTML,
+        plugins: overrides.plugins ? [...ext.plugins, ...overrides.plugins] : ext.plugins
+      })
+  }
+  return ext
+}
+
+const baseFields = (
+  kind: Extension["kind"],
+  config: BaseExtensionConfig
+): Omit<MutableExtension, "configure" | "extend"> => {
+  const fields: Omit<MutableExtension, "configure" | "extend"> = {
+    name: config.name,
+    kind,
+    priority: config.priority ?? 100,
+    order: extensionOrder++,
+    options: config.options ?? {},
+    commands: config.commands ?? {},
+    shortcuts: parseShortcuts(config.shortcuts),
+    inputRules: config.inputRules ?? [],
+    pasteRules: config.pasteRules ?? [],
+    parseHTML: config.parseHTML ?? [],
+    plugins: config.plugins ?? []
+  }
+  if (config.storage !== undefined) {
+    fields.storage = config.storage
+  }
+  return fields
+}
+
+export const Node = {
+  define: (config: NodeConfig): Extension => {
+    const fields = baseFields("node", config)
+    if (config.group !== undefined) {
+      fields.group = config.group
+    }
+    if (config.renderHTML !== undefined) {
+      fields.renderNodeHTML = config.renderHTML
+    }
+    return attachMethods(fields)
+  }
+}
+
+export const Mark = {
+  define: (config: MarkConfig): Extension => {
+    const fields = baseFields("mark", config)
+    if (config.rank !== undefined) {
+      fields.rank = config.rank
+    }
+    if (config.excludes !== undefined) {
+      fields.excludes = config.excludes
+    }
+    if (config.renderHTML !== undefined) {
+      fields.renderMarkHTML = config.renderHTML
+    }
+    return attachMethods(fields)
+  }
+}
+
+export const Extension = {
+  define: (config: ExtensionConfig): Extension => attachMethods(baseFields("extension", config))
+}
+
+export const parseShortcut = (pattern: string, command: string, args: Args = {}): Shortcut => {
+  const parts = pattern.split("-")
+  const key = parts.at(-1) ?? ""
+  return {
+    key: key.length === 1 ? key.toLowerCase() : key,
+    mod: parts.includes("Mod"),
+    shift: parts.includes("Shift"),
+    alt: parts.includes("Alt"),
+    command,
+    args
+  }
+}
+
+export interface BuildSchemaOptions {
+  /** Maximum number of undo history entries retained. Defaults to 100. */
+  readonly historyLimit?: number
+}
+
+export const buildSchema = (
+  extensions: ReadonlyArray<Extension>,
+  options?: BuildSchemaOptions
+): EditorSchema => {
+  const sorted = extensions.toSorted(
+    (left, right) => left.priority - right.priority || left.order - right.order
+  )
+  const commands = new Map<string, Command>()
+  const shortcuts: Array<Shortcut & { readonly priority: number; readonly order: number }> = []
+  const inputRules: Array<InputRule> = []
+  const pasteRules: Array<InputRule> = []
+  const parseHTMLRules: Array<ParseHTMLRule> = []
+  const plugins: Array<EditorPlugin> = []
+  const storage = new Map<string, ExtensionValue>()
+  const textblocks = new Set<string>()
+  const nodeTypes = new Set<string>()
+  const markTypes = new Set<string>()
+  const markRanks = new Map<string, number>()
+  const markExcludesMap = new Map<string, ReadonlySet<string>>()
+  const nodeRenderers: Record<string, NodeHTMLRenderer> = {}
+  const markRenderers: Record<string, MarkHTMLRenderer> = {}
+
+  for (const extension of sorted) {
+    if (extension.kind === "node") {
+      nodeTypes.add(extension.name)
+    }
+    if (extension.kind === "mark") {
+      markTypes.add(extension.name)
+      if (extension.rank !== undefined) {
+        markRanks.set(extension.name, extension.rank)
+      }
+      if (extension.excludes !== undefined) {
+        markExcludesMap.set(extension.name, new Set(extension.excludes))
+      }
+    }
+    if (extension.group === "textblock") {
+      textblocks.add(extension.name)
+    }
+    if (extension.renderNodeHTML !== undefined) {
+      nodeRenderers[extension.name] = extension.renderNodeHTML
+    }
+    if (extension.renderMarkHTML !== undefined) {
+      markRenderers[extension.name] = extension.renderMarkHTML
+    }
+    if (extension.storage !== undefined) {
+      storage.set(extension.name, extension.storage())
+    }
+    for (const [name, command] of Object.entries(extension.commands)) {
+      commands.set(name, command)
+    }
+    for (const shortcut of extension.shortcuts) {
+      shortcuts.push({ ...shortcut, priority: extension.priority, order: extension.order })
+    }
+    inputRules.push(...extension.inputRules)
+    pasteRules.push(...extension.pasteRules)
+    parseHTMLRules.push(...extension.parseHTML)
+    plugins.push(...extension.plugins)
+  }
+
+  shortcuts.sort((left, right) => right.priority - left.priority || right.order - left.order)
+
+  const markRank = (type: string): number => markRanks.get(type) ?? defaultMarkRank(type)
+  const emptySet: ReadonlySet<string> = new Set()
+  const markExcludes = (type: string): ReadonlySet<string> => markExcludesMap.get(type) ?? emptySet
+  const historyLimit = Math.max(1, options?.historyLimit ?? 100)
+
+  return {
+    commands,
+    shortcuts,
+    inputRules,
+    pasteRules: pasteRules.length > 0 ? pasteRules : inputRules,
+    nodeTypes,
+    markTypes,
+    markRank,
+    markExcludes,
+    plugins,
+    storage,
+    historyLimit,
+    htmlOptions: { nodes: nodeRenderers, marks: markRenderers, markRank },
+    parseHTMLOptions: { rules: parseHTMLRules },
+    isTextblock: (type) => textblocks.has(type)
+  }
+}
+
+export const snapshot = (state: EditorState): Snapshot => ({
+  doc: state.doc,
+  selection: state.selection,
+  storedMarks: state.storedMarks
+})
+
+export const editOutcome = (
+  result: Edit | null,
+  history: "record" | "skip" = "record"
+): Outcome | null => (result === null ? null : { _tag: "Edit", edit: result, history })
+
+/** Command combinator: returns the first non-null outcome from a list of commands. */
+export const first =
+  (commands: ReadonlyArray<Command>): Command =>
+  (context) => {
+    for (const command of commands) {
+      const result = command(context)
+      if (result !== null) {
+        return result
+      }
+    }
+    return null
+  }
+
+/** Command combinator: applies a command factory for each item in sequence. */
+export const forEach =
+  <T>(items: ReadonlyArray<T>, fn: (item: T, index: number) => Command): Command =>
+  (context) => {
+    let current = context.state
+    let record = false
+    for (let index = 0; index < items.length; index++) {
+      const item = items[index]
+      if (item === undefined) {
+        continue
+      }
+      const outcome = fn(item, index)({ ...context, state: current })
+      if (outcome === null) {
+        return null
+      }
+      if (outcome._tag === "Restore") {
+        current = outcome.state
+      } else {
+        current = { ...current, ...outcome.edit }
+        if (outcome.history === "record") {
+          record = true
+        }
+      }
+    }
+    return {
+      _tag: "Edit",
+      edit: { doc: current.doc, selection: current.selection, storedMarks: current.storedMarks },
+      history: record ? "record" : "skip"
+    }
+  }
+
+const sameEdit = (state: EditorState, edit: Edit): boolean =>
+  nodesEqual(state.doc, edit.doc) &&
+  selectionsEqual(state.selection, edit.selection) &&
+  storedMarksEqual(state.storedMarks, edit.storedMarks)
+
+const joinsTyping = (schema: EditorSchema, before: EditorState, after: Edit): boolean => {
+  if (before.undo.length === 0 || !isCollapsed(before.selection) || !isCollapsed(after.selection)) {
+    return false
+  }
+  if (!pathEqual(before.selection.head.path, after.selection.head.path)) {
+    return false
+  }
+  if (!storedMarksEqual(before.storedMarks, after.storedMarks)) {
+    return false
+  }
+  const path = before.selection.head.path
+  const textAt = (doc: ElementNode) => {
+    const block = collectTextblocks(doc, schema.isTextblock).find((item) =>
+      pathEqual(item.path, path)
+    )
+    return block === undefined ? undefined : textOf(block.node.content)
+  }
+  const left = textAt(before.doc)
+  const right = textAt(after.doc)
+  if (left === undefined || right === undefined) {
+    return false
+  }
+  const others = (doc: ElementNode) =>
+    collectTextblocks(doc, schema.isTextblock).filter((item) => !pathEqual(item.path, path))
+  const leftOthers = others(before.doc)
+  const rightOthers = others(after.doc)
+  if (leftOthers.length !== rightOthers.length) {
+    return false
+  }
+  const sameNeighbors = leftOthers.every((block, index) => {
+    const twin = rightOthers[index]
+    return (
+      twin !== undefined && pathEqual(block.path, twin.path) && nodesEqual(block.node, twin.node)
+    )
+  })
+  if (!sameNeighbors) {
+    return false
+  }
+  const from = before.selection.head.offset
+  const to = after.selection.head.offset
+  if (to === from + 1 && charCount(right) === charCount(left) + 1) {
+    const inserted = sliceChars(right, from, to)
+    const previous = from > 0 ? sliceChars(left, from - 1, from) : ""
+    if (/\s/u.test(inserted) || (previous !== "" && /\s/u.test(previous))) {
+      return false
+    }
+    return (
+      sliceChars(right, 0, from) === sliceChars(left, 0, from) &&
+      sliceChars(right, to) === sliceChars(left, from)
+    )
+  }
+  if (to === from - 1 && charCount(right) === charCount(left) - 1) {
+    return (
+      sliceChars(right, 0, to) === sliceChars(left, 0, to) &&
+      sliceChars(right, to) === sliceChars(left, from)
+    )
+  }
+  return false
+}
+
+export const applyOutcome = (
+  state: EditorState,
+  outcome: Outcome,
+  historyLimit = 100
+): EditorState => {
+  if (outcome._tag === "Restore") {
+    return outcome.state
+  }
+  if (sameEdit(state, outcome.edit)) {
+    return state
+  }
+  if (outcome.history === "skip") {
+    return { ...state, ...outcome.edit }
+  }
+  return {
+    ...outcome.edit,
+    undo: [...state.undo, snapshot(state)].slice(-historyLimit),
+    redo: []
+  }
+}
+
+const finalizeTransaction = (
+  schema: EditorSchema,
+  before: EditorState,
+  candidate: EditorState,
+  command: string,
+  args: Args
+): EditorState | null => {
+  let after = candidate
+  const makeTr = (next: EditorState): Transaction => ({
+    before,
+    after: next,
+    command,
+    args,
+    docChanged: !nodesEqual(before.doc, next.doc),
+    selectionChanged: !selectionsEqual(before.selection, next.selection)
+  })
+
+  if (schema.plugins.length > 0) {
+    const initialTr = makeTr(after)
+    for (const plugin of schema.plugins) {
+      if (plugin.filterTransaction !== undefined && !plugin.filterTransaction(initialTr, before)) {
+        return null
+      }
+    }
+    for (const plugin of schema.plugins) {
+      if (plugin.appendTransaction === undefined) {
+        continue
+      }
+      const appended = plugin.appendTransaction(makeTr(after), after, schema)
+      if (appended !== null) {
+        after = {
+          doc: appended.doc,
+          selection: appended.selection,
+          storedMarks: appended.storedMarks,
+          undo: after.undo,
+          redo: after.redo
+        }
+      }
+    }
+  }
+  return after
+}
+
+/** Collects all decorations contributed by registered plugins for the current state. */
+export const collectDecorations = (
+  schema: EditorSchema,
+  state: EditorState
+): ReadonlyArray<Decoration> => {
+  if (schema.plugins.length === 0) {
+    return []
+  }
+  const result: Array<Decoration> = []
+  for (const plugin of schema.plugins) {
+    if (plugin.decorations !== undefined) {
+      result.push(...plugin.decorations(state, schema))
+    }
+  }
+  return result
+}
+
+export const dispatch = (
+  schema: EditorSchema,
+  state: EditorState,
+  name: string,
+  args: Args = {}
+): EditorState | null => {
+  const command = schema.commands.get(name)
+  if (command === undefined) {
+    return null
+  }
+  const outcome = command({ state, schema, args })
+  if (outcome === null) {
+    return null
+  }
+  const next =
+    outcome._tag === "Edit" &&
+    outcome.history === "record" &&
+    joinsTyping(schema, state, outcome.edit)
+      ? { ...outcome.edit, undo: state.undo, redo: [] }
+      : applyOutcome(state, outcome, schema.historyLimit)
+  return finalizeTransaction(schema, state, next, name, args)
+}
+
+export interface ChainStep {
+  readonly name: string
+  readonly args?: Args
+}
+
+export const chain = (
+  schema: EditorSchema,
+  state: EditorState,
+  steps: ReadonlyArray<ChainStep>
+): EditorState | null => {
+  let current = state
+  let base = state
+  let record = false
+  for (const step of steps) {
+    const command = schema.commands.get(step.name)
+    if (command === undefined) {
+      return null
+    }
+    const outcome = command({ state: current, schema, args: step.args ?? {} })
+    if (outcome === null) {
+      return null
+    }
+    if (outcome._tag === "Restore") {
+      current = outcome.state
+      base = current
+      record = false
+    } else {
+      current = { ...current, ...outcome.edit }
+      if (outcome.history === "record") {
+        record = true
+      }
+    }
+  }
+  const next = record
+    ? applyOutcome(
+        base,
+        {
+          _tag: "Edit",
+          edit: {
+            doc: current.doc,
+            selection: current.selection,
+            storedMarks: current.storedMarks
+          },
+          history: "record"
+        },
+        schema.historyLimit
+      )
+    : current
+  return finalizeTransaction(schema, state, next, "chain", {})
+}
+
+export const can = (
+  schema: EditorSchema,
+  state: EditorState,
+  name: string,
+  args: Args = {}
+): boolean => {
+  const next = dispatch(schema, state, name, args)
+  return next !== null && next !== state
+}
+
+export const isActive = (
+  schema: EditorSchema,
+  state: EditorState,
+  name: string,
+  attrs: Attrs = {}
+): boolean => {
+  const ranges = selectedRanges(state.doc, state.selection, schema.isTextblock)
+  if (ranges.length === 0) {
+    return false
+  }
+  if (schema.isTextblock(name)) {
+    return ranges.every(
+      ({ block }) => block.node.type === name && attrsMatch(block.node.attrs, attrs)
+    )
+  }
+  if (name === "bulletList" || name === "orderedList" || name === "blockquote") {
+    return ranges.every(({ block }) => findAncestor(state.doc, block.path, name) !== undefined)
+  }
+  const expectedAttrs = Object.keys(attrs).length === 0 ? undefined : attrs
+  if (isCollapsed(state.selection)) {
+    const here = locate(collectTextblocks(state.doc, schema.isTextblock), state.selection.head)
+    if (here === undefined) {
+      return false
+    }
+    const marks = state.storedMarks ?? marksBefore(here.block.node.content, here.offset)
+    return hasMark(marks, name, expectedAttrs)
+  }
+  let covered = 0
+  let marked = 0
+  for (const { block, from, to } of ranges) {
+    for (const atom of atomsOf(block.node.content).slice(from, to)) {
+      covered++
+      if (hasMark(atom.marks, name, expectedAttrs)) {
+        marked++
+      }
+    }
+  }
+  return covered > 0 && marked === covered
+}
+
+/** Returns the attributes of the active node or mark at the current selection. */
+export const getAttributes = (schema: EditorSchema, state: EditorState, name: string): Attrs => {
+  const all = collectTextblocks(state.doc, schema.isTextblock)
+  const here = locate(all, state.selection.head)
+  if (here === undefined) {
+    return {}
+  }
+  if (schema.isTextblock(name)) {
+    return here.block.node.type === name ? here.block.node.attrs : {}
+  }
+  if (isCollapsed(state.selection)) {
+    const marks = state.storedMarks ?? marksBefore(here.block.node.content, here.offset)
+    const found = marks.find((item) => item.type === name)
+    return found === undefined ? {} : found.attrs
+  }
+  for (const { block, from, to } of selectedRanges(
+    state.doc,
+    state.selection,
+    schema.isTextblock
+  )) {
+    for (const atom of atomsOf(block.node.content).slice(from, to)) {
+      const found = atom.marks.find((item) => item.type === name)
+      if (found !== undefined) {
+        return found.attrs
+      }
+    }
+  }
+  return {}
+}
+
+/** Extracts the currently selected text across one or more blocks. */
+export const selectedText = (schema: EditorSchema, state: EditorState): string => {
+  if (isCollapsed(state.selection)) {
+    return ""
+  }
+  return selectedRanges(state.doc, state.selection, schema.isTextblock)
+    .map(({ block, from, to }) => sliceChars(textOf(block.node.content), from, to))
+    .join("\n")
+}
+
+export const matchShortcut = (
+  schema: EditorSchema,
+  press: KeyPress
+): { readonly command: string; readonly args: Args } | undefined => {
+  if (press.composing) {
+    return undefined
+  }
+  const key = press.key.length === 1 ? press.key.toLowerCase() : press.key
+  const mod = press.ctrl || press.meta
+  return schema.shortcuts.find(
+    (shortcut) =>
+      shortcut.key === key &&
+      shortcut.mod === mod &&
+      shortcut.shift === press.shift &&
+      shortcut.alt === press.alt
+  )
+}
+
+const altMoveKeys = new Map<string, string>([
+  ["ArrowLeft", "wordLeft"],
+  ["ArrowRight", "wordRight"]
+])
+
+const modMoveKeys = new Map<string, string>([
+  ["ArrowLeft", "home"],
+  ["ArrowRight", "end"],
+  ["ArrowUp", "docStart"],
+  ["ArrowDown", "docEnd"]
+])
+
+const plainMoveKeys = new Map<string, string>([
+  ["ArrowLeft", "left"],
+  ["ArrowRight", "right"],
+  ["ArrowUp", "up"],
+  ["ArrowDown", "down"],
+  ["PageUp", "pageUp"],
+  ["PageDown", "pageDown"],
+  ["Home", "home"],
+  ["End", "end"]
+])
+
+export const keyAction = (schema: EditorSchema, press: KeyPress): KeyAction | undefined => {
+  if (press.composing || press.key === "Dead") {
+    return undefined
+  }
+  const shortcut = matchShortcut(schema, press)
+  if (shortcut !== undefined) {
+    return { command: shortcut.command, args: shortcut.args }
+  }
+  const mod = press.ctrl || press.meta
+  if (press.alt && !mod) {
+    const dir = altMoveKeys.get(press.key)
+    if (dir !== undefined) {
+      return { command: "move", args: { direction: dir, shift: press.shift } }
+    }
+    if (press.key === "Backspace") {
+      return { command: "deleteWordBackward", args: {} }
+    }
+    if (press.key === "Delete") {
+      return { command: "deleteWordForward", args: {} }
+    }
+    return undefined
+  }
+  if (mod && !press.alt) {
+    const dir = modMoveKeys.get(press.key)
+    if (dir !== undefined) {
+      return { command: "move", args: { direction: dir, shift: press.shift } }
+    }
+    if (press.key === "Enter") {
+      return { command: "exitCode", args: {} }
+    }
+    return undefined
+  }
+  if (mod || press.alt) {
+    return undefined
+  }
+  const dir = plainMoveKeys.get(press.key)
+  if (dir !== undefined) {
+    return { command: "move", args: { direction: dir, shift: press.shift } }
+  }
+  if (press.key === "Backspace") {
+    return { command: "deleteBackward", args: {} }
+  }
+  if (press.key === "Delete") {
+    return { command: "deleteForward", args: {} }
+  }
+  if (press.key === "Enter") {
+    return { command: press.shift ? "insertHardBreak" : "splitBlock", args: {} }
+  }
+  return press.key.length === 1 ? { command: "insertText", args: { text: press.key } } : undefined
+}
+
+const defaultIsTextblock = (type: BlockType): boolean =>
+  type === "paragraph" || type === "heading" || type === "codeBlock"
+
+export interface CreateStateOptions {
+  readonly selection?: Selection
+  readonly schema?: Pick<EditorSchema, "isTextblock">
+}
+
+const isSelection = (value: Selection | CreateStateOptions | undefined): value is Selection =>
+  value !== undefined && "anchor" in value && "head" in value
+
+export const createState = (
+  doc: ElementNode,
+  options?: Selection | CreateStateOptions
+): EditorState => {
+  const selection = isSelection(options) ? options : options?.selection
+  const isTextblock = isSelection(options)
+    ? defaultIsTextblock
+    : (options?.schema?.isTextblock ?? defaultIsTextblock)
+  const blocks = collectTextblocks(doc, isTextblock)
+  const last = blocks.at(-1)
+  const fallback =
+    last === undefined ? caret([0], 0) : caret(last.path, lengthOf(last.node.content))
+  return { doc, selection: selection ?? fallback, storedMarks: null, undo: [], redo: [] }
+}
+
+export const plainText = (doc: ElementNode, schema?: Pick<EditorSchema, "isTextblock">): string =>
+  collectTextblocks(doc, schema?.isTextblock ?? defaultIsTextblock)
+    .map((block) => textOf(block.node.content))
+    .join("\n")
+
+export const characterCount = (
+  doc: ElementNode,
+  schema?: Pick<EditorSchema, "isTextblock">
+): number =>
+  collectTextblocks(doc, schema?.isTextblock ?? defaultIsTextblock).reduce(
+    (count, block) => count + lengthOf(block.node.content),
+    0
+  )
+
+export const wordCount = (doc: ElementNode, schema?: Pick<EditorSchema, "isTextblock">): number => {
+  const value = collectTextblocks(doc, schema?.isTextblock ?? defaultIsTextblock)
+    .map((block) => textOf(block.node.content))
+    .join(" ")
+    .trim()
+  return value === "" ? 0 : value.split(/\s+/).length
+}
