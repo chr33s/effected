@@ -1,0 +1,286 @@
+/* Default stylesheet for @chr33s/effected-dnd. Customize via CSS custom properties. */
+
+.effected-dnd {
+  --dnd-bg: #fffcf8;
+  --dnd-border: #e4ddd2;
+  --dnd-fg: #1c1915;
+  --dnd-muted: #6f6a62;
+  --dnd-accent: #0c6b58;
+  --dnd-accent-soft: #e7f3ec;
+  --dnd-danger: #a33b2e;
+  --dnd-shadow: 0 10px 24px rgba(28, 25, 21, 0.12);
+  --dnd-radius: 10px;
+  --dnd-gap: 8px;
+  --dnd-padding: 14px 16px;
+  --dnd-duration: 250ms;
+  --dnd-ease: cubic-bezier(0.25, 1, 0.5, 1);
+
+  color: var(--dnd-fg);
+  box-sizing: border-box;
+}
+
+.effected-dnd *,
+.effected-dnd *::before,
+.effected-dnd *::after {
+  box-sizing: border-box;
+}
+
+.effected-dnd-dragging {
+  cursor: grabbing;
+}
+
+.effected-dnd-list {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--dnd-gap);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  touch-action: none;
+}
+
+.effected-dnd-horizontal .effected-dnd-list {
+  flex-direction: row;
+}
+
+.effected-dnd-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+}
+
+.effected-dnd-virtual-list {
+  overflow-y: auto;
+}
+
+.effected-dnd-item {
+  position: relative;
+  margin: 0;
+  padding: var(--dnd-padding);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  background: var(--dnd-bg);
+  border: 1px solid var(--dnd-border);
+  border-radius: var(--dnd-radius);
+  cursor: grab;
+  user-select: none;
+  translate: var(--dnd-shift, 0 0);
+  transition: translate var(--dnd-duration) var(--dnd-ease);
+}
+
+.effected-dnd-item.effected-dnd-with-handle {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  cursor: default;
+}
+
+.effected-dnd-handle {
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dnd-muted);
+  font: inherit;
+  line-height: 1;
+  cursor: grab;
+  touch-action: none;
+}
+
+.effected-dnd-handle:focus-visible,
+.effected-dnd-item:focus-visible,
+.effected-dnd-tree-toggle:focus-visible {
+  outline: 2px solid var(--dnd-accent);
+  outline-offset: 2px;
+}
+
+.effected-dnd-label {
+  font-weight: 500;
+}
+
+.effected-dnd-description {
+  color: var(--dnd-muted);
+  font-size: 0.85em;
+  line-height: 1.35;
+}
+
+.effected-dnd-item.effected-dnd-selected {
+  border-color: var(--dnd-accent);
+  background: var(--dnd-accent-soft);
+}
+
+.effected-dnd-item.effected-dnd-disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.effected-dnd-item.effected-dnd-no-transition {
+  transition: none;
+}
+
+.effected-dnd-item.effected-dnd-placeholder,
+.effected-dnd-item.effected-dnd-placeholder .effected-dnd-label,
+.effected-dnd-item.effected-dnd-placeholder .effected-dnd-description {
+  background: transparent;
+  border-style: dashed;
+  color: transparent;
+}
+
+.effected-dnd-item.effected-dnd-clone-source,
+.effected-dnd-item.effected-dnd-clone-source .effected-dnd-label,
+.effected-dnd-item.effected-dnd-clone-source .effected-dnd-description {
+  color: inherit;
+  opacity: 0.4;
+}
+
+.effected-dnd-item.effected-dnd-moving-item {
+  z-index: 5;
+  border-color: var(--dnd-accent);
+  box-shadow: var(--dnd-shadow);
+}
+
+.effected-dnd-overlay {
+  position: fixed;
+  z-index: 5;
+  margin: 0;
+  pointer-events: none;
+  cursor: grabbing;
+  border-color: var(--dnd-accent);
+  box-shadow: var(--dnd-shadow);
+  translate: var(--dnd-translate, 0 0);
+  --dnd-shift: 0 0;
+}
+
+.effected-dnd-overlay.effected-dnd-portal {
+  inset: auto;
+  border-width: 1px;
+}
+
+.effected-dnd-overlay.effected-dnd-tracking {
+  scale: 1.02;
+  transition: none;
+}
+
+.effected-dnd-overlay.effected-dnd-easing {
+  transition: translate var(--dnd-duration) var(--dnd-ease);
+}
+
+.effected-dnd-badge {
+  position: absolute;
+  top: -8px;
+  right: -8px;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--dnd-accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* DndContext, SortableContainers, and SortableTree */
+
+.effected-dnd-context {
+  display: grid;
+  gap: 16px;
+}
+
+.effected-dnd-draggables,
+.effected-dnd-droppables {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--dnd-gap);
+}
+
+.effected-dnd-droppable {
+  min-width: 140px;
+  min-height: 72px;
+  padding: var(--dnd-padding);
+  border: 2px dashed var(--dnd-border);
+  border-radius: var(--dnd-radius);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dnd-muted);
+  transition:
+    border-color var(--dnd-duration) var(--dnd-ease),
+    background var(--dnd-duration) var(--dnd-ease);
+}
+
+.effected-dnd-droppable.effected-dnd-over {
+  border-color: var(--dnd-accent);
+  background: var(--dnd-accent-soft);
+  color: var(--dnd-fg);
+}
+
+.effected-dnd-droppable.effected-dnd-rejected {
+  border-color: var(--dnd-danger);
+}
+
+.effected-dnd-containers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.effected-dnd-container {
+  padding: 12px;
+  background: var(--dnd-bg);
+  border: 1px solid var(--dnd-border);
+  border-radius: var(--dnd-radius);
+}
+
+.effected-dnd-container-over {
+  border-color: var(--dnd-accent);
+}
+
+.effected-dnd-container-title {
+  margin: 0 0 10px;
+  font-size: 0.9em;
+  font-weight: 600;
+}
+
+.effected-dnd-tree-item {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.effected-dnd-tree-toggle {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--dnd-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.effected-dnd-sr-only,
+.effected-dnd-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .effected-dnd-item,
+  .effected-dnd-overlay.effected-dnd-easing,
+  .effected-dnd-droppable {
+    transition: none;
+  }
+}

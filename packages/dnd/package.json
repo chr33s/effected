@@ -1,0 +1,62 @@
+{
+  "name": "@chr33s/effected-dnd",
+  "version": "0.1.0",
+  "description": "Sortable drag-and-drop built on Effect and @effect/ui",
+  "license": "MIT",
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "type": "module",
+  "sideEffects": [
+    "**/*.css"
+  ],
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./schema": {
+      "source": "./src/domain/schema.ts",
+      "types": "./dist/domain/schema.d.ts",
+      "import": "./dist/domain/schema.js"
+    },
+    "./collision": {
+      "source": "./src/domain/collision.ts",
+      "types": "./dist/domain/collision.d.ts",
+      "import": "./dist/domain/collision.js"
+    },
+    "./modifiers": {
+      "source": "./src/domain/modifiers.ts",
+      "types": "./dist/domain/modifiers.d.ts",
+      "import": "./dist/domain/modifiers.js"
+    },
+    "./sensors": {
+      "source": "./src/domain/sensors.ts",
+      "types": "./dist/domain/sensors.d.ts",
+      "import": "./dist/domain/sensors.js"
+    },
+    "./strategies": {
+      "source": "./src/domain/strategies.ts",
+      "types": "./dist/domain/strategies.d.ts",
+      "import": "./dist/domain/strategies.js"
+    },
+    "./styles.css": "./dist/styles.css",
+    "./src/*": "./src/*"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/styles.css dist/styles.css",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/**/*.test.ts"
+  },
+  "devDependencies": {
+    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@main",
+    "effect": "^4.1.7"
+  },
+  "peerDependencies": {
+    "@effect/ui": "*",
+    "effect": "^4.0.0"
+  }
+}
