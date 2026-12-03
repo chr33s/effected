@@ -35,12 +35,12 @@ export const SortableContainersModel = Schema.Struct({
     session: DragSessionSchema,
     activeId: Schema.NullOr(Schema.String),
     sourceContainerId: Schema.NullOr(Schema.String),
-    sourceIndex: Schema.Number,
+    sourceIndex: Schema.Finite,
     overContainerId: Schema.NullOr(Schema.String),
-    overIndex: Schema.Number,
+    overIndex: Schema.Finite,
     containerRects: Schema.Record(Schema.String, RectSchema),
     itemRects: Schema.Record(Schema.String, RectSchema),
-    pressedAt: Schema.Number
+    pressedAt: Schema.Finite
   }),
   reduceMotion: Schema.Boolean,
   announcement: Schema.String
@@ -50,7 +50,7 @@ export const SortableContainersProps = Schema.Struct({
   containers: Schema.optional(Schema.Array(ContainerSchema)),
   controlled: Schema.optional(Schema.Boolean),
   disabled: Schema.optional(Schema.Boolean),
-  activationDistance: Schema.optional(Schema.Number),
+  activationDistance: Schema.optional(Schema.Finite),
   feedback: Schema.optional(FeedbackModeSchema),
   portalOverlay: Schema.optional(Schema.Boolean),
   ariaLabel: Schema.optional(Schema.String)
@@ -59,32 +59,32 @@ export const SortableContainersProps = Schema.Struct({
 export const SortableContainersMessage = UiSchema.TaggedEnum({
   Pressed: {
     itemId: Schema.String,
-    x: Schema.Number,
-    y: Schema.Number,
+    x: Schema.Finite,
+    y: Schema.Finite,
     pointerType: Schema.optional(Schema.String),
-    timeStamp: Schema.optional(Schema.Number)
+    timeStamp: Schema.optional(Schema.Finite)
   },
   Moved: {
-    x: Schema.Number,
-    y: Schema.Number,
-    timeStamp: Schema.optional(Schema.Number)
+    x: Schema.Finite,
+    y: Schema.Finite,
+    timeStamp: Schema.optional(Schema.Finite)
   },
   Released: {},
   Cancelled: {},
   Picked: { itemId: Schema.String },
-  MovedStep: { deltaX: Schema.Number, deltaY: Schema.Number },
-  DelayElapsed: { epoch: Schema.Number },
+  MovedStep: { deltaX: Schema.Finite, deltaY: Schema.Finite },
+  DelayElapsed: { epoch: Schema.Finite },
   MeasuredContainer: {
-    epoch: Schema.Number,
+    epoch: Schema.Finite,
     containerId: Schema.String,
     rect: Schema.NullOr(RectSchema)
   },
   MeasuredItem: {
-    epoch: Schema.Number,
+    epoch: Schema.Finite,
     itemId: Schema.String,
     rect: Schema.NullOr(RectSchema)
   },
-  Settled: { generation: Schema.Number },
+  Settled: { generation: Schema.Finite },
   ChangedMotion: { reduce: Schema.Boolean },
   Ignored: {}
 })
@@ -108,15 +108,15 @@ export const SortableContainersEvents = UiSchema.TaggedEnum({
   DragOver: {
     itemId: Schema.String,
     overContainerId: Schema.String,
-    overIndex: Schema.Number
+    overIndex: Schema.Finite
   },
   DragEnded: {
     containers: Schema.Array(ContainerSchema),
     itemId: Schema.String,
     fromContainerId: Schema.String,
     toContainerId: Schema.String,
-    fromIndex: Schema.Number,
-    toIndex: Schema.Number,
+    fromIndex: Schema.Finite,
+    toIndex: Schema.Finite,
     moved: Schema.Boolean
   },
   DragCancelled: {

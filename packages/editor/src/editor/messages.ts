@@ -11,8 +11,8 @@ const KeyFields = {
 }
 
 const PointFields = {
-  path: Schema.Array(Schema.Number),
-  offset: Schema.Number,
+  path: Schema.Array(Schema.Finite),
+  offset: Schema.Finite,
   shift: Schema.Boolean
 }
 
@@ -20,11 +20,11 @@ export const EditorMessage = UiSchema.TaggedEnum({
   PressedKey: KeyFields,
   PastedText: { text: Schema.String },
   PressedPoint: PointFields,
-  PressedNode: { path: Schema.Array(Schema.Number) },
-  MovedPoint: { path: Schema.Array(Schema.Number), offset: Schema.Number },
+  PressedNode: { path: Schema.Array(Schema.Finite) },
+  MovedPoint: { path: Schema.Array(Schema.Finite), offset: Schema.Finite },
   ReleasedPointer: {},
-  PressedWord: { path: Schema.Array(Schema.Number), offset: Schema.Number },
-  PressedBlock: { path: Schema.Array(Schema.Number) },
+  PressedWord: { path: Schema.Array(Schema.Finite), offset: Schema.Finite },
+  PressedBlock: { path: Schema.Array(Schema.Finite) },
   DroppedContent: { content: Schema.String },
   FocusedSurface: {},
   BlurredSurface: {},
@@ -38,10 +38,10 @@ export const EditorMessage = UiSchema.TaggedEnum({
 })
 
 const SelectionFields = {
-  anchorPath: Schema.Array(Schema.Number),
-  anchorOffset: Schema.Number,
-  headPath: Schema.Array(Schema.Number),
-  headOffset: Schema.Number
+  anchorPath: Schema.Array(Schema.Finite),
+  anchorOffset: Schema.Finite,
+  headPath: Schema.Array(Schema.Finite),
+  headOffset: Schema.Finite
 }
 
 export const EditorEvents = UiSchema.TaggedEnum({

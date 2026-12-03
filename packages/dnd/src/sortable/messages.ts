@@ -4,39 +4,39 @@ import { DndItemSchema, SlotSchema } from "../domain/schema.ts"
 
 export const SortableMessage = UiSchema.TaggedEnum({
   Pressed: {
-    index: Schema.Number,
-    x: Schema.Number,
-    y: Schema.Number,
+    index: Schema.Finite,
+    x: Schema.Finite,
+    y: Schema.Finite,
     pointerType: Schema.optional(Schema.String),
-    timeStamp: Schema.optional(Schema.Number),
+    timeStamp: Schema.optional(Schema.Finite),
     selectedIds: Schema.optional(Schema.Array(Schema.String))
   },
   Moved: {
-    x: Schema.Number,
-    y: Schema.Number,
-    timeStamp: Schema.optional(Schema.Number)
+    x: Schema.Finite,
+    y: Schema.Finite,
+    timeStamp: Schema.optional(Schema.Finite)
   },
   Released: {},
   Cancelled: {},
   Picked: {
-    index: Schema.Number,
+    index: Schema.Finite,
     selectedIds: Schema.optional(Schema.Array(Schema.String))
   },
-  Nudged: { delta: Schema.Number },
-  Jumped: { over: Schema.Number },
-  DelayElapsed: { epoch: Schema.Number },
-  AutoScrollTick: { deltaMs: Schema.Number },
-  Scrolled: { scrollLeft: Schema.Number, scrollTop: Schema.Number },
+  Nudged: { delta: Schema.Finite },
+  Jumped: { over: Schema.Finite },
+  DelayElapsed: { epoch: Schema.Finite },
+  AutoScrollTick: { deltaMs: Schema.Finite },
+  Scrolled: { scrollLeft: Schema.Finite, scrollTop: Schema.Finite },
   Measured: {
-    epoch: Schema.Number,
-    index: Schema.Number,
+    epoch: Schema.Finite,
+    index: Schema.Finite,
     rect: Schema.NullOr(SlotSchema)
   },
   MeasuredList: {
-    epoch: Schema.Number,
+    epoch: Schema.Finite,
     rect: Schema.NullOr(SlotSchema)
   },
-  Settled: { generation: Schema.Number },
+  Settled: { generation: Schema.Finite },
   ChangedMotion: { reduce: Schema.Boolean },
   Ignored: {}
 })
@@ -44,34 +44,34 @@ export const SortableMessage = UiSchema.TaggedEnum({
 export const SortableEvents = UiSchema.TaggedEnum({
   DragPending: {
     id: Schema.String,
-    index: Schema.Number,
+    index: Schema.Finite,
     sensor: Schema.String
   },
   DragAborted: {
     id: Schema.String,
-    index: Schema.Number,
+    index: Schema.Finite,
     reason: Schema.Literals(["tolerance", "released", "beforeDragStart"])
   },
   DragStarted: {
     id: Schema.String,
-    index: Schema.Number,
+    index: Schema.Finite,
     input: Schema.Literals(["pointer", "keyboard"])
   },
   DragMoved: {
     id: Schema.String,
-    from: Schema.Number,
-    over: Schema.Number
+    from: Schema.Finite,
+    over: Schema.Finite
   },
   DragEnded: {
     items: Schema.Array(DndItemSchema),
     id: Schema.String,
-    from: Schema.Number,
-    to: Schema.Number,
+    from: Schema.Finite,
+    to: Schema.Finite,
     moved: Schema.Boolean
   },
   DragCancelled: {
     id: Schema.String,
-    index: Schema.Number
+    index: Schema.Finite
   }
 })
 

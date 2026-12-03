@@ -46,7 +46,7 @@ export const DndContextModel = Schema.Struct({
   overId: Schema.NullOr(Schema.String),
   activeRect: Schema.NullOr(RectSchema),
   droppableRects: Schema.Record(Schema.String, RectSchema),
-  pressedAt: Schema.Number,
+  pressedAt: Schema.Finite,
   reduceMotion: Schema.Boolean,
   announcement: Schema.String
 })
@@ -56,7 +56,7 @@ export const DndContextProps = Schema.Struct({
   droppables: Schema.optional(Schema.Array(DroppableZoneSchema)),
   controlled: Schema.optional(Schema.Boolean),
   disabled: Schema.optional(Schema.Boolean),
-  activationDistance: Schema.optional(Schema.Number),
+  activationDistance: Schema.optional(Schema.Finite),
   feedback: Schema.optional(FeedbackModeSchema),
   portalOverlay: Schema.optional(Schema.Boolean),
   ariaLabel: Schema.optional(Schema.String)
@@ -65,24 +65,24 @@ export const DndContextProps = Schema.Struct({
 export const DndContextMessage = UiSchema.TaggedEnum({
   Pressed: {
     id: Schema.String,
-    x: Schema.Number,
-    y: Schema.Number,
+    x: Schema.Finite,
+    y: Schema.Finite,
     pointerType: Schema.optional(Schema.String),
-    timeStamp: Schema.optional(Schema.Number)
+    timeStamp: Schema.optional(Schema.Finite)
   },
   Moved: {
-    x: Schema.Number,
-    y: Schema.Number,
-    timeStamp: Schema.optional(Schema.Number)
+    x: Schema.Finite,
+    y: Schema.Finite,
+    timeStamp: Schema.optional(Schema.Finite)
   },
   Released: {},
   Cancelled: {},
   Picked: { id: Schema.String },
-  SteppedTarget: { delta: Schema.Number },
-  DelayElapsed: { epoch: Schema.Number },
-  MeasuredActive: { epoch: Schema.Number, rect: Schema.NullOr(RectSchema) },
-  MeasuredDroppable: { epoch: Schema.Number, id: Schema.String, rect: Schema.NullOr(RectSchema) },
-  Settled: { generation: Schema.Number },
+  SteppedTarget: { delta: Schema.Finite },
+  DelayElapsed: { epoch: Schema.Finite },
+  MeasuredActive: { epoch: Schema.Finite, rect: Schema.NullOr(RectSchema) },
+  MeasuredDroppable: { epoch: Schema.Finite, id: Schema.String, rect: Schema.NullOr(RectSchema) },
+  Settled: { generation: Schema.Finite },
   ChangedMotion: { reduce: Schema.Boolean },
   Ignored: {}
 })

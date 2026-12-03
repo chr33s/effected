@@ -47,6 +47,6 @@
   },
   "peerDependencies": {
     "@effect/ui": "*",
-    "effect": "^4.0.0"
+    "effect": "^4.2.0"
   }
 }

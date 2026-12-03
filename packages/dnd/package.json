@@ -53,10 +53,10 @@
   },
   "devDependencies": {
     "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@main",
-    "effect": "^4.1.7"
+    "effect": "^4.2.0"
   },
   "peerDependencies": {
     "@effect/ui": "*",
-    "effect": "^4.0.0"
+    "effect": "^4.2.0"
   }
 }

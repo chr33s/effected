@@ -13,14 +13,17 @@
     "lint:fix": "oxlint --fix",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
-    "check": "npm run format:check && npm run lint && npm run typecheck && npm run test && npm run build"
+    "check": "npm run format:check && npm run lint && npm run typecheck && npm run test && npm run build",
+    "prepare": "effect-tsgo patch --typescript --oxlint"
   },
   "devDependencies": {
     "@cloudflare/oxlint-config": "0.2.0",
+    "@effect/tsgo": "0.74.3",
     "@types/node": "^26.6.11",
     "oxfmt": "^0.81.0",
     "oxlint": "1.96.0",
-    "tsrs": "^7.1.0-beta.tsrs2",
+    "oxlint-tsgolint": "7.0.2009",
+    "tsrs": "^7.1.0-beta.tsrs8",
     "typescript": "^7.0.2"
   }
 }

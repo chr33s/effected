@@ -13,29 +13,29 @@ export const MeasuringStrategySchema = Schema.Literals([
 ])
 
 export const SlotSchema = Schema.Struct({
-  top: Schema.Number,
-  left: Schema.Number,
-  width: Schema.Number,
-  height: Schema.Number
+  top: Schema.Finite,
+  left: Schema.Finite,
+  width: Schema.Finite,
+  height: Schema.Finite
 })
 
 export const RectSchema = SlotSchema
 
 export const PointSchema = Schema.Struct({
-  x: Schema.Number,
-  y: Schema.Number
+  x: Schema.Finite,
+  y: Schema.Finite
 })
 
 export const TransformSchema = Schema.Struct({
-  x: Schema.Number,
-  y: Schema.Number,
-  scaleX: Schema.Number,
-  scaleY: Schema.Number
+  x: Schema.Finite,
+  y: Schema.Finite,
+  scaleX: Schema.Finite,
+  scaleY: Schema.Finite
 })
 
 export const ScrollOffsetSchema = Schema.Struct({
-  left: Schema.Number,
-  top: Schema.Number
+  left: Schema.Finite,
+  top: Schema.Finite
 })
 
 export const DataMapSchema = Schema.Record(Schema.String, Schema.Unknown)
@@ -43,33 +43,33 @@ export const DataMapSchema = Schema.Record(Schema.String, Schema.Unknown)
 export const DragSessionSchema = Schema.Struct({
   phase: PhaseSchema,
   pointer: Schema.Boolean,
-  originX: Schema.Number,
-  originY: Schema.Number,
-  x: Schema.Number,
-  y: Schema.Number,
-  epoch: Schema.Number,
-  generation: Schema.Number,
+  originX: Schema.Finite,
+  originY: Schema.Finite,
+  x: Schema.Finite,
+  y: Schema.Finite,
+  epoch: Schema.Finite,
+  generation: Schema.Finite,
   sensor: Schema.String
 })
 
 export const DragStateSchema = Schema.Struct({
   phase: PhaseSchema,
   pointer: Schema.Boolean,
-  from: Schema.Number,
-  over: Schema.Number,
-  originX: Schema.Number,
-  originY: Schema.Number,
-  x: Schema.Number,
-  y: Schema.Number,
-  epoch: Schema.Number,
-  generation: Schema.Number,
+  from: Schema.Finite,
+  over: Schema.Finite,
+  originX: Schema.Finite,
+  originY: Schema.Finite,
+  x: Schema.Finite,
+  y: Schema.Finite,
+  epoch: Schema.Finite,
+  generation: Schema.Finite,
   slots: Schema.Array(Schema.NullOr(SlotSchema)),
-  scrollOriginX: Schema.Number,
-  scrollOriginY: Schema.Number,
-  scrollX: Schema.Number,
-  scrollY: Schema.Number,
+  scrollOriginX: Schema.Finite,
+  scrollOriginY: Schema.Finite,
+  scrollX: Schema.Finite,
+  scrollY: Schema.Finite,
   sensor: Schema.String,
-  pressedAt: Schema.Number,
+  pressedAt: Schema.Finite,
   selectedIds: Schema.Array(Schema.String)
 })
 
@@ -106,7 +106,7 @@ export const TreeItemSchema = Schema.Struct({
   label: Schema.String,
   description: Schema.optional(Schema.String),
   parentId: Schema.NullOr(Schema.String),
-  depth: Schema.Number,
+  depth: Schema.Finite,
   collapsed: Schema.optional(Schema.Boolean),
   disabled: Schema.optional(Schema.Boolean),
   data: Schema.optional(DataMapSchema)

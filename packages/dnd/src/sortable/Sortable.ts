@@ -55,8 +55,8 @@ export const SortableModel = Schema.Struct({
   drag: DragStateSchema,
   reduceMotion: Schema.Boolean,
   announcement: Schema.String,
-  scrollTop: Schema.Number,
-  scrollLeft: Schema.Number,
+  scrollTop: Schema.Finite,
+  scrollLeft: Schema.Finite,
   listRect: Schema.NullOr(SlotSchema)
 })
 
@@ -70,8 +70,8 @@ export const SortableProps = Schema.Struct({
   axis: Schema.optional(AxisSchema),
   disabled: Schema.optional(Schema.Boolean),
   ariaLabel: Schema.optional(Schema.String),
-  activationDistance: Schema.optional(Schema.Number),
-  fallbackStride: Schema.optional(Schema.Number),
+  activationDistance: Schema.optional(Schema.Finite),
+  fallbackStride: Schema.optional(Schema.Finite),
   lockAxis: Schema.optional(Schema.Boolean),
   gap: Schema.optional(Schema.String),
   handle: Schema.optional(Schema.Boolean),
@@ -80,9 +80,9 @@ export const SortableProps = Schema.Struct({
   selectedIds: Schema.optional(Schema.Array(Schema.String)),
   portalOverlay: Schema.optional(Schema.Boolean),
   autoScroll: Schema.optional(Schema.Boolean),
-  virtualItemHeight: Schema.optional(Schema.Number),
-  virtualViewportHeight: Schema.optional(Schema.Number),
-  virtualOverscan: Schema.optional(Schema.Number),
+  virtualItemHeight: Schema.optional(Schema.Finite),
+  virtualViewportHeight: Schema.optional(Schema.Finite),
+  virtualOverscan: Schema.optional(Schema.Finite),
   screenReaderInstructions: Schema.optional(Schema.String)
 })
 

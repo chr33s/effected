@@ -37,10 +37,10 @@ export const SortableTreeModel = Schema.Struct({
   session: DragSessionSchema,
   activeId: Schema.NullOr(Schema.String),
   overId: Schema.NullOr(Schema.String),
-  projectedDepth: Schema.Number,
+  projectedDepth: Schema.Finite,
   projectedParentId: Schema.NullOr(Schema.String),
   itemRects: Schema.Record(Schema.String, SlotSchema),
-  pressedAt: Schema.Number,
+  pressedAt: Schema.Finite,
   reduceMotion: Schema.Boolean,
   announcement: Schema.String
 })
@@ -48,8 +48,8 @@ export const SortableTreeModel = Schema.Struct({
 export const SortableTreeProps = Schema.Struct({
   items: Schema.optional(Schema.Array(TreeItemSchema)),
   controlled: Schema.optional(Schema.Boolean),
-  indentationWidth: Schema.optional(Schema.Number),
-  activationDistance: Schema.optional(Schema.Number),
+  indentationWidth: Schema.optional(Schema.Finite),
+  activationDistance: Schema.optional(Schema.Finite),
   feedback: Schema.optional(FeedbackModeSchema),
   portalOverlay: Schema.optional(Schema.Boolean),
   disabled: Schema.optional(Schema.Boolean),
@@ -59,25 +59,25 @@ export const SortableTreeProps = Schema.Struct({
 export const SortableTreeMessage = UiSchema.TaggedEnum({
   Pressed: {
     id: Schema.String,
-    x: Schema.Number,
-    y: Schema.Number,
+    x: Schema.Finite,
+    y: Schema.Finite,
     pointerType: Schema.optional(Schema.String),
-    timeStamp: Schema.optional(Schema.Number)
+    timeStamp: Schema.optional(Schema.Finite)
   },
   Moved: {
-    x: Schema.Number,
-    y: Schema.Number,
-    timeStamp: Schema.optional(Schema.Number)
+    x: Schema.Finite,
+    y: Schema.Finite,
+    timeStamp: Schema.optional(Schema.Finite)
   },
   Released: {},
   Cancelled: {},
   Picked: { id: Schema.String },
-  SteppedRow: { delta: Schema.Number },
-  SteppedDepth: { delta: Schema.Number },
-  DelayElapsed: { epoch: Schema.Number },
+  SteppedRow: { delta: Schema.Finite },
+  SteppedDepth: { delta: Schema.Finite },
+  DelayElapsed: { epoch: Schema.Finite },
   ToggledCollapse: { id: Schema.String },
-  Measured: { epoch: Schema.Number, id: Schema.String, rect: Schema.NullOr(SlotSchema) },
-  Settled: { generation: Schema.Number },
+  Measured: { epoch: Schema.Finite, id: Schema.String, rect: Schema.NullOr(SlotSchema) },
+  Settled: { generation: Schema.Finite },
   ChangedMotion: { reduce: Schema.Boolean },
   Ignored: {}
 })
@@ -93,19 +93,19 @@ export const SortableTreeEvents = UiSchema.TaggedEnum({
   },
   DragStarted: {
     id: Schema.String,
-    depth: Schema.Number,
+    depth: Schema.Finite,
     input: Schema.Literals(["pointer", "keyboard"])
   },
   DragMoved: {
     id: Schema.String,
     overId: Schema.String,
-    depth: Schema.Number,
+    depth: Schema.Finite,
     parentId: Schema.NullOr(Schema.String)
   },
   DragEnded: {
     items: Schema.Array(TreeItemSchema),
     id: Schema.String,
-    depth: Schema.Number,
+    depth: Schema.Finite,
     parentId: Schema.NullOr(Schema.String)
   },
   DragCancelled: { id: Schema.String }

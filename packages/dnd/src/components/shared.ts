@@ -27,8 +27,8 @@ export const ScrollTo = Command.make(
   {
     args: {
       ref: Renderer.Ref,
-      left: Schema.Number,
-      top: Schema.Number
+      left: Schema.Finite,
+      top: Schema.Finite
     }
   },
   ({ left, ref, top }) =>

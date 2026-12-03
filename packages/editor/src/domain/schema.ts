@@ -5,7 +5,7 @@
 import { Schema } from "effect"
 import type { ElementNode, Mark, Node, Position, Selection, TextNode } from "./node.ts"
 
-export const AttrValueSchema = Schema.Union([Schema.String, Schema.Number])
+export const AttrValueSchema = Schema.Union([Schema.String, Schema.Finite])
 
 export const AttrsSchema = Schema.Record(Schema.String, AttrValueSchema)
 
@@ -41,14 +41,14 @@ export const DocSchema: Schema.Codec<ElementNode> = Schema.suspend(() =>
 )
 
 export const PositionSchema: Schema.Codec<Position> = Schema.Struct({
-  path: Schema.Array(Schema.Number),
-  offset: Schema.Number
+  path: Schema.Array(Schema.Finite),
+  offset: Schema.Finite
 })
 
 export const SelectionSchema: Schema.Codec<Selection> = Schema.Struct({
   anchor: PositionSchema,
   head: PositionSchema,
-  nodePath: Schema.optional(Schema.Array(Schema.Number))
+  nodePath: Schema.optional(Schema.Array(Schema.Finite))
 })
 
 export const SnapshotSchema = Schema.Struct({
