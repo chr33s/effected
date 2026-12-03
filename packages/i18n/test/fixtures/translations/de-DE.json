@@ -1,0 +1,82 @@
+{
+  "fb-locale": "de-DE",
+  "translations": {
+    "KkdqMf8BDSIFb8fiiV3tag==": {
+      "description": "Inbox page heading",
+      "tokens": [],
+      "translations": [
+        {
+          "translation": "Posteingang",
+          "variations": {}
+        }
+      ],
+      "types": []
+    },
+    "SdZUfWWd/exr4a68PnG9Ag==": {
+      "description": "Greeting with the viewer name",
+      "tokens": [],
+      "translations": [
+        {
+          "translation": "Hallo {name}!",
+          "variations": {}
+        }
+      ],
+      "types": []
+    },
+    "fHLrwKlyp9B3RLJCboNpgg==": {
+      "description": "Unread message count in the inbox",
+      "tokens": ["count"],
+      "translations": [
+        {
+          "translation": "Du hast {count} ungelesene Nachrichten.",
+          "variations": {}
+        }
+      ],
+      "types": [28]
+    },
+    "amw7a8dRcGrm8uf2Ivq0rw==": {
+      "description": "Unread message count in the inbox",
+      "tokens": [],
+      "translations": [
+        {
+          "translation": "Du hast 1 ungelesene Nachricht.",
+          "variations": {}
+        }
+      ],
+      "types": []
+    },
+    "llc8zWAqWWwEONrp6G8PgA==": {
+      "description": "Help sentence; the param is a link",
+      "tokens": [],
+      "translations": [
+        {
+          "translation": "Lies die {link}, um loszulegen.",
+          "variations": {}
+        }
+      ],
+      "types": []
+    },
+    "Q0BsMJIa6F+FhamIMOmIcA==": {
+      "description": "Link label inside the help sentence",
+      "tokens": [],
+      "translations": [
+        {
+          "translation": "Anleitung",
+          "variations": {}
+        }
+      ],
+      "types": []
+    },
+    "MbvePNKX62cFnhocXLsITA==": {
+      "description": "Language switch button label",
+      "tokens": [],
+      "translations": [
+        {
+          "translation": "Auf Deutsch umschalten",
+          "variations": {}
+        }
+      ],
+      "types": []
+    }
+  }
+}

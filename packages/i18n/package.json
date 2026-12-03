@@ -1,0 +1,40 @@
+{
+  "name": "@chr33s/effected-i18n",
+  "version": "0.1.0",
+  "description": "Native i18n for Effect and @effect/ui: fbtee-compatible strings, catalogs and tooling, no React",
+  "license": "MIT",
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./schema": {
+      "source": "./src/domain/schema.ts",
+      "types": "./dist/domain/schema.d.ts",
+      "import": "./dist/domain/schema.js"
+    },
+    "./src/*": "./src/*"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --import ./test/fbtee-register.ts --test test/**/*.test.ts"
+  },
+  "devDependencies": {
+    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@main",
+    "@nkzw/fbtee-compiler": "^6.0.1",
+    "effect": "^4.2.0"
+  },
+  "peerDependencies": {
+    "@effect/ui": "*",
+    "effect": "^4.2.0"
+  }
+}
