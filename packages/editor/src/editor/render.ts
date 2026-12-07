@@ -1,5 +1,6 @@
 import type { View } from "@effect/ui"
 import type { Html } from "@effect/ui/html"
+import { Predicate } from "effect"
 import {
   codePoints,
   collectTextblocks,
@@ -97,7 +98,7 @@ const inlineDecorationClasses = (
   const classes: Array<string> = []
   for (const dec of decorations) {
     if (
-      dec._tag === "Inline" &&
+      Predicate.isTagged(dec, "Inline") &&
       dec.className !== undefined &&
       pathEqual(dec.path, path) &&
       offset >= dec.from &&
@@ -120,7 +121,7 @@ const widgetDecorationsAt = (
     const dec = decorations[index]
     if (
       dec !== undefined &&
-      dec._tag === "Widget" &&
+      Predicate.isTagged(dec, "Widget") &&
       pathEqual(dec.path, path) &&
       dec.offset === offset
     ) {
@@ -142,7 +143,11 @@ const nodeDecorationClasses = (
 ): ReadonlyArray<string> => {
   const classes: Array<string> = []
   for (const dec of decorations) {
-    if (dec._tag === "Node" && dec.className !== undefined && pathEqual(dec.path, path)) {
+    if (
+      Predicate.isTagged(dec, "Node") &&
+      dec.className !== undefined &&
+      pathEqual(dec.path, path)
+    ) {
       classes.push(dec.className)
     }
   }

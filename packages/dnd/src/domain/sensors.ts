@@ -1,3 +1,4 @@
+import { Match } from "effect"
 import { distanceBetween, rectCenter } from "./geometry.ts"
 import type { Axis, Point, Rect } from "./schema.ts"
 
@@ -162,6 +163,14 @@ export function matchSensor(
   return undefined
 }
 
+/** `1` for the forward key, `-1` for the backward key, `0` otherwise. */
+const arrowDelta = (key: string, forward: string, backward: string): number =>
+  Match.value(key).pipe(
+    Match.when(forward, () => 1),
+    Match.when(backward, () => -1),
+    Match.orElse(() => 0)
+  )
+
 /** Standard 1D list keyboard navigation (`ArrowUp`/`ArrowDown` or `ArrowLeft`/`ArrowRight`, plus `Home`/`End`). */
 export const sortableKeyboardCoordinates: KeyboardCoordinateGetter = ({
   key,
@@ -179,9 +188,9 @@ export const sortableKeyboardCoordinates: KeyboardCoordinateGetter = ({
   }
   let delta: number
   if (axis === "horizontal") {
-    delta = key === "ArrowRight" ? 1 : key === "ArrowLeft" ? -1 : 0
+    delta = arrowDelta(key, "ArrowRight", "ArrowLeft")
   } else if (axis === "vertical") {
-    delta = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0
+    delta = arrowDelta(key, "ArrowDown", "ArrowUp")
   } else {
     delta =
       key === "ArrowRight" || key === "ArrowDown"

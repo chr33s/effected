@@ -65,7 +65,15 @@ import type { Direction, InputRule } from "../domain/edit.ts"
 import { fromHTML } from "../domain/html.ts"
 import { fromJSON, isCollapsed, isSafeHref } from "../domain/node.ts"
 import type { Attrs, ElementNode, Position } from "../domain/node.ts"
-import { Extension, Mark, Node, editOutcome, isActive, snapshot } from "../domain/runtime.ts"
+import {
+  Extension,
+  Mark,
+  Node,
+  Outcome,
+  editOutcome,
+  isActive,
+  snapshot
+} from "../domain/runtime.ts"
 import type { Args, ArgValue, Command, Extension as ExtensionShape } from "../domain/runtime.ts"
 
 const asString = (value: ArgValue | undefined): string | undefined =>
@@ -358,24 +366,22 @@ export const History: ExtensionShape = Extension.define({
       if (previous === undefined) {
         return null
       }
-      return {
-        _tag: "Restore",
+      return Outcome.Restore({
         state: {
           ...previous,
           undo: state.undo.slice(0, -1),
           redo: [...state.redo, snapshot(state)]
         }
-      }
+      })
     },
     redo: ({ state }) => {
       const next = state.redo.at(-1)
       if (next === undefined) {
         return null
       }
-      return {
-        _tag: "Restore",
+      return Outcome.Restore({
         state: { ...next, undo: [...state.undo, snapshot(state)], redo: state.redo.slice(0, -1) }
-      }
+      })
     }
   },
   shortcuts: {

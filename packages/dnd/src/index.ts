@@ -94,7 +94,8 @@ export {
   step,
   strategyShifts
 } from "./domain/drag.ts"
-export type { DragEvent, DragOptions, DragTransition, Outcome, Point } from "./domain/drag.ts"
+export { DragEvent, DragTransition } from "./domain/drag.ts"
+export type { DragOptions, Outcome, Point } from "./domain/drag.ts"
 
 export {
   applyScrollCompensation,
@@ -115,15 +116,15 @@ export {
   findItemLocation,
   idleContainersDrag,
   moveBetweenContainers,
+  MultiContainerEvent,
+  MultiContainerTransition,
   stepContainers
 } from "./domain/containers.ts"
 export type {
   ItemLocation,
   MultiContainerDragState,
-  MultiContainerEvent,
   MultiContainerOptions,
-  MultiContainerOutcome,
-  MultiContainerTransition
+  MultiContainerOutcome
 } from "./domain/containers.ts"
 
 export {

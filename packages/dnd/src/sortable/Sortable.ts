@@ -1,6 +1,6 @@
 import type { View } from "@effect/ui"
 import { Html, HtmlCommand, HtmlSubscription } from "@effect/ui/html"
-import { Schema } from "effect"
+import { Match, Predicate, Schema } from "effect"
 import { renderDragOverlay } from "../components/DragOverlay.ts"
 import {
   commonDragSubscriptions,
@@ -15,6 +15,7 @@ import type { CollisionDetection } from "../domain/collision.ts"
 import {
   DEFAULT_ACTIVATION,
   DEFAULT_STRIDE,
+  DragEvent,
   filled,
   idleDrag,
   isActivePhase,
@@ -23,7 +24,7 @@ import {
   step,
   strategyShifts
 } from "../domain/drag.ts"
-import type { DragEvent, DragOptions, DragTransition, Outcome } from "../domain/drag.ts"
+import type { DragOptions, DragTransition, Outcome } from "../domain/drag.ts"
 import type { Modifier } from "../domain/modifiers.ts"
 import {
   AxisSchema,
@@ -205,8 +206,8 @@ function mapTransition(
   announcements: Announcements
 ): MappedTransition | undefined {
   const total = nextItems.length
-  switch (transition._tag) {
-    case "Pending": {
+  return Match.typeTags<DragTransition, MappedTransition | undefined>()({
+    Pending: (transition) => {
       const held = previousItems[transition.index]
       return held === undefined
         ? undefined
@@ -217,8 +218,8 @@ function mapTransition(
               sensor: transition.sensor
             })
           }
-    }
-    case "Aborted": {
+    },
+    Aborted: (transition) => {
       const held = previousItems[transition.index]
       return held === undefined
         ? undefined
@@ -229,8 +230,8 @@ function mapTransition(
               reason: transition.reason
             })
           }
-    }
-    case "Started": {
+    },
+    Started: (transition) => {
       const held = previousItems[transition.index]
       return held === undefined
         ? undefined
@@ -242,8 +243,8 @@ function mapTransition(
             }),
             announcement: announcements.onDragStart(held, transition.index, total)
           }
-    }
-    case "Moved": {
+    },
+    Moved: (transition) => {
       const held = previousItems[transition.from]
       const target = previousItems[transition.over]
       return held === undefined || target === undefined
@@ -256,8 +257,8 @@ function mapTransition(
             }),
             announcement: announcements.onDragOver(held, target, transition.over, total)
           }
-    }
-    case "Dropped": {
+    },
+    Dropped: (transition) => {
       const held = previousItems[transition.from]
       return held === undefined
         ? undefined
@@ -271,8 +272,8 @@ function mapTransition(
             }),
             announcement: announcements.onDragEnd(held, transition.from, transition.to, total)
           }
-    }
-    case "Cancelled": {
+    },
+    Cancelled: (transition) => {
       const held = previousItems[transition.index]
       return held === undefined
         ? undefined
@@ -281,7 +282,7 @@ function mapTransition(
             announcement: announcements.onDragCancel(held, transition.index, total)
           }
     }
-  }
+  })(transition)
 }
 
 /**
@@ -379,7 +380,7 @@ export const createSortable = (options: CreateSortableOptions = {}) => {
               announcement = mapped.announcement
             }
           }
-          if (transition._tag === "Dropped" && !transition.pointer) {
+          if (Predicate.isTagged(transition, "Dropped") && !transition.pointer) {
             keyboardDropIndex = transition.to
           }
         }
@@ -389,8 +390,8 @@ export const createSortable = (options: CreateSortableOptions = {}) => {
           drag: outcome.drag,
           reduceMotion: $.model.reduceMotion,
           announcement,
-          scrollTop: event._tag === "Scrolled" ? event.scrollTop : $.model.scrollTop,
-          scrollLeft: event._tag === "Scrolled" ? event.scrollLeft : $.model.scrollLeft,
+          scrollTop: Predicate.isTagged(event, "Scrolled") ? event.scrollTop : $.model.scrollTop,
+          scrollLeft: Predicate.isTagged(event, "Scrolled") ? event.scrollLeft : $.model.scrollLeft,
           listRect: outcome.drag.phase === "idle" ? null : $.model.listRect
         })
         for (const ev of emitted) {
@@ -432,7 +433,7 @@ export const createSortable = (options: CreateSortableOptions = {}) => {
               : HtmlCommand.focus(Row.at(keyboardDropIndex), () => SortableMessage.Ignored())
           )
         }
-        if (event._tag === "Nudged" || event._tag === "Jumped") {
+        if (Predicate.isTagged(event, "Nudged") || Predicate.isTagged(event, "Jumped")) {
           return next.run(
             HtmlCommand.scrollIntoView(Row.at(outcome.drag.over), () => SortableMessage.Ignored(), {
               block: "nearest",
@@ -446,13 +447,17 @@ export const createSortable = (options: CreateSortableOptions = {}) => {
       const follow = (event: DragEvent<SortableItem>) => {
         const before = $.model.drag
         const baseItems = currentItems()
-        const activeIndex =
-          event._tag === "Pressed" || event._tag === "Picked" ? event.index : before.from
-        const sensorName =
-          event._tag === "Pressed" ? (event.pointerType ?? "pointer") : before.sensor
+        const picked =
+          Predicate.isTagged(event, "Pressed") || Predicate.isTagged(event, "Picked")
+            ? event
+            : undefined
+        const activeIndex = picked !== undefined ? picked.index : before.from
+        const sensorName = Predicate.isTagged(event, "Pressed")
+          ? (event.pointerType ?? "pointer")
+          : before.sensor
         const activeSelected =
-          event._tag === "Pressed" || event._tag === "Picked"
-            ? (event.selectedIds ?? $.props.selectedIds)
+          picked !== undefined
+            ? (picked.selectedIds ?? $.props.selectedIds)
             : before.selectedIds.length > 1
               ? before.selectedIds
               : $.props.selectedIds
@@ -489,25 +494,26 @@ export const createSortable = (options: CreateSortableOptions = {}) => {
           if (matched === undefined) {
             return $
           }
-          return follow({
-            _tag: "Pressed",
-            index: ev.index,
-            x: ev.x,
-            y: ev.y,
-            pointerType: matched.type,
-            timeStamp: ev.timeStamp,
-            scrollX: $.model.scrollLeft,
-            scrollY: $.model.scrollTop,
-            selectedIds: ev.selectedIds
-          })
+          return follow(
+            DragEvent.Pressed({
+              index: ev.index,
+              x: ev.x,
+              y: ev.y,
+              pointerType: matched.type,
+              timeStamp: ev.timeStamp,
+              scrollX: $.model.scrollLeft,
+              scrollY: $.model.scrollTop,
+              selectedIds: ev.selectedIds
+            })
+          )
         },
-        Moved: (ev) => follow({ _tag: "Moved", x: ev.x, y: ev.y, timeStamp: ev.timeStamp }),
+        Moved: (ev) => follow(DragEvent.Moved({ x: ev.x, y: ev.y, timeStamp: ev.timeStamp })),
         Released: (ev) => follow(ev),
         Cancelled: (ev) => follow(ev),
         Picked: (ev) =>
           $.model.drag.phase === "idle" && isItemDisabled(ev.index)
             ? $
-            : follow({ _tag: "Picked", index: ev.index, selectedIds: ev.selectedIds }),
+            : follow(DragEvent.Picked({ index: ev.index, selectedIds: ev.selectedIds })),
         Nudged: (ev) => follow(ev),
         Jumped: (ev) => follow(ev),
         DelayElapsed: (ev) => follow(ev),
@@ -551,11 +557,9 @@ export const createSortable = (options: CreateSortableOptions = {}) => {
           }
           const nextLeft = $.model.scrollLeft + delta.x
           const nextTop = $.model.scrollTop + delta.y
-          return follow({
-            _tag: "Scrolled",
-            scrollLeft: nextLeft,
-            scrollTop: nextTop
-          }).run(scrollTo(List, nextLeft, nextTop, () => SortableMessage.Ignored()))
+          return follow(DragEvent.Scrolled({ scrollLeft: nextLeft, scrollTop: nextTop })).run(
+            scrollTo(List, nextLeft, nextTop, () => SortableMessage.Ignored())
+          )
         },
         Scrolled: (ev) => follow(ev),
         Measured: ({ epoch, index, rect }) => {
@@ -584,7 +588,7 @@ export const createSortable = (options: CreateSortableOptions = {}) => {
             let currentOutcome = step(
               $.model.items,
               before,
-              { _tag: "Measured", epoch, index, rect },
+              DragEvent.Measured({ epoch, index, rect }),
               dragOptions
             )
             transitions.push(...currentOutcome.transitions)
@@ -596,12 +600,11 @@ export const createSortable = (options: CreateSortableOptions = {}) => {
                 currentOutcome = step(
                   $.model.items,
                   currentOutcome.drag,
-                  {
-                    _tag: "Measured",
+                  DragEvent.Measured({
                     epoch,
                     index: i,
                     rect: virtualSlotAt(i, $.props.virtualItemHeight, origin, $.model.scrollTop)
-                  },
+                  }),
                   dragOptions
                 )
                 transitions.push(...currentOutcome.transitions)
@@ -611,15 +614,15 @@ export const createSortable = (options: CreateSortableOptions = {}) => {
               $.model.items,
               before,
               { ...currentOutcome, transitions },
-              { _tag: "Measured", epoch, index, rect }
+              DragEvent.Measured({ epoch, index, rect })
             )
           }
-          return follow({ _tag: "Measured", epoch, index, rect })
+          return follow(DragEvent.Measured({ epoch, index, rect }))
         },
         MeasuredList: ({ epoch, rect }) =>
           epoch === $.model.drag.epoch ? $.evolve({ listRect: rect }) : $,
         Settled: ({ generation }) =>
-          generation === $.model.drag.generation ? follow({ _tag: "Settled" }) : $,
+          generation === $.model.drag.generation ? follow(DragEvent.Settled()) : $,
         ChangedMotion: ({ reduce }) => $.evolve({ reduceMotion: reduce }),
         Ignored: () => $
       })

@@ -45,11 +45,12 @@ export const GenderConst = {
 } as const
 export type GenderConst = (typeof GenderConst)[keyof typeof GenderConst]
 
-export const toIntlGender = (gender: Gender): IntlGender =>
-  gender === "male" ? 1 : gender === "female" ? 2 : 3
+const intlGenders: Readonly<Record<Gender, IntlGender>> = { male: 1, female: 2, unknown: 3 }
+
+export const toIntlGender = (gender: Gender): IntlGender => intlGenders[gender]
 
 const asIntlGender = (value: number | undefined): IntlGender =>
-  value === 1 ? 1 : value === 2 ? 2 : 3
+  value === 1 || value === 2 ? value : 3
 
 // ---------------------------------------------------------------------------
 // Compiled-call shapes
@@ -618,6 +619,13 @@ export function createRuntime<M = never>(options: RuntimeOptions): FbteeRuntime<
   const fbs: FbsAPI = make(toFbs)
 
   // fbtee's built-in list strings, with the hashes its catalogs use.
+  /** Pattern and hash for joining two non-final list items, per delimiter. */
+  const listSeparators: Readonly<Record<Delimiter, readonly [pattern: string, hk: string]>> = {
+    semicolon: ["{previous items}; {following items}", "3uo8du"],
+    bullet: ["{previous items} • {following items}", "1UOVWD"],
+    comma: ["{previous items}, {following items}", "4DAMgG"]
+  }
+
   const pair = (
     pattern: string,
     hk: string,
@@ -648,12 +656,8 @@ export function createRuntime<M = never>(options: RuntimeOptions): FbteeRuntime<
         ["previous items", output],
         ["following items", item]
       ] as const
-      output =
-        delimiter === "semicolon"
-          ? pair("{previous items}; {following items}", "3uo8du", ...args)
-          : delimiter === "bullet"
-            ? pair("{previous items} • {following items}", "1UOVWD", ...args)
-            : pair("{previous items}, {following items}", "4DAMgG", ...args)
+      const [pattern, hk] = listSeparators[delimiter]
+      output = pair(pattern, hk, ...args)
     }
     const serial = opts?.serialComma === true && delimiter === "comma" && items.length > 2
     const head = ["list of items", output] as const
@@ -670,11 +674,12 @@ export function createRuntime<M = never>(options: RuntimeOptions): FbteeRuntime<
           : pair("{list of items} or {last item}", "3q8AmB", head, tail)
       }
       case "none": {
-        return delimiter === "semicolon"
-          ? pair("{previous items}; {last item}", "4zJcb", ["previous items", output], tail)
-          : delimiter === "bullet"
-            ? pair("{list of items} • {last item}", "1wKCx", head, tail)
-            : pair("{list of items}, {last item}", "3Q0iaX", head, tail)
+        if (delimiter === "semicolon") {
+          return pair("{previous items}; {last item}", "4zJcb", ["previous items", output], tail)
+        }
+        return delimiter === "bullet"
+          ? pair("{list of items} • {last item}", "1wKCx", head, tail)
+          : pair("{list of items}, {last item}", "3Q0iaX", head, tail)
       }
     }
   }

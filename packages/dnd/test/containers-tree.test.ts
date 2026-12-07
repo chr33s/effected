@@ -18,6 +18,7 @@ import {
   stepContainers
 } from "../src/index.ts"
 import type { Container, TreeNode } from "../src/index.ts"
+import { MultiContainerEvent } from "../src/domain/containers.ts"
 
 const sampleContainers: ReadonlyArray<Container> = [
   {
@@ -87,46 +88,61 @@ describe("multi-container engine", () => {
   })
 
   it("steps through keyboard cross-container movement", () => {
-    const picked = stepContainers(sampleContainers, idleContainersDrag, {
-      _tag: "Picked",
-      itemId: "t1"
-    })
+    const picked = stepContainers(
+      sampleContainers,
+      idleContainersDrag,
+      MultiContainerEvent.Picked({
+        itemId: "t1"
+      })
+    )
     assert.equal(picked.drag.session.phase, "dragging")
     assert.equal(picked.drag.overContainerId, "todo")
 
-    const crossed = stepContainers(sampleContainers, picked.drag, {
-      _tag: "MovedStep",
-      deltaX: 1,
-      deltaY: 0
-    })
+    const crossed = stepContainers(
+      sampleContainers,
+      picked.drag,
+      MultiContainerEvent.MovedStep({
+        deltaX: 1,
+        deltaY: 0
+      })
+    )
     assert.equal(crossed.drag.overContainerId, "done")
     assert.equal(crossed.drag.overIndex, 0)
 
     // Keyboard MovedStep updates session offsets when item/container rects exist
-    const measuredPicked = stepContainers(sampleContainers, picked.drag, {
-      _tag: "MeasuredItem",
-      epoch: picked.drag.session.epoch,
-      itemId: "t1",
-      rect: { top: 20, left: 10, width: 100, height: 40 }
-    }).drag
-    const measuredDone = stepContainers(sampleContainers, measuredPicked, {
-      _tag: "MeasuredContainer",
-      epoch: measuredPicked.session.epoch,
-      containerId: "done",
-      rect: { top: 20, left: 210, width: 100, height: 200 }
-    }).drag
-    const crossedMeasured = stepContainers(sampleContainers, measuredDone, {
-      _tag: "MovedStep",
-      deltaX: 1,
-      deltaY: 0
-    })
+    const measuredPicked = stepContainers(
+      sampleContainers,
+      picked.drag,
+      MultiContainerEvent.MeasuredItem({
+        epoch: picked.drag.session.epoch,
+        itemId: "t1",
+        rect: { top: 20, left: 10, width: 100, height: 40 }
+      })
+    ).drag
+    const measuredDone = stepContainers(
+      sampleContainers,
+      measuredPicked,
+      MultiContainerEvent.MeasuredContainer({
+        epoch: measuredPicked.session.epoch,
+        containerId: "done",
+        rect: { top: 20, left: 210, width: 100, height: 200 }
+      })
+    ).drag
+    const crossedMeasured = stepContainers(
+      sampleContainers,
+      measuredDone,
+      MultiContainerEvent.MovedStep({
+        deltaX: 1,
+        deltaY: 0
+      })
+    )
     assert.equal(crossedMeasured.drag.session.x, 200)
     assert.equal(crossedMeasured.drag.session.y, 0)
 
     const dropped = stepContainers(
       sampleContainers,
       crossed.drag,
-      { _tag: "Picked", itemId: "t1" },
+      MultiContainerEvent.Picked({ itemId: "t1" }),
       { reduceMotion: true }
     )
     assert.equal(dropped.containers[0]!.items.length, 1)
@@ -150,61 +166,82 @@ describe("multi-container engine", () => {
     const blocked = stepContainers(
       twoCols,
       idleContainersDrag,
-      { _tag: "Pressed", itemId: "a1", x: 10, y: 10 },
+      MultiContainerEvent.Pressed({ itemId: "a1", x: 10, y: 10 }),
       { onBeforeDragStart: () => false }
     )
     assert.equal(blocked.transitions[0]?._tag, "Aborted")
 
-    let state = stepContainers(twoCols, idleContainersDrag, {
-      _tag: "Pressed",
-      itemId: "a1",
-      x: 50,
-      y: 25
-    })
+    let state = stepContainers(
+      twoCols,
+      idleContainersDrag,
+      MultiContainerEvent.Pressed({
+        itemId: "a1",
+        x: 50,
+        y: 25
+      })
+    )
     assert.equal(state.transitions[0]?._tag, "Pending")
 
     const epoch = state.drag.session.epoch
-    state = stepContainers(twoCols, state.drag, {
-      _tag: "MeasuredContainer",
-      epoch,
-      containerId: "left",
-      rect: { top: 0, left: 0, width: 120, height: 200 }
-    })
-    state = stepContainers(twoCols, state.drag, {
-      _tag: "MeasuredContainer",
-      epoch,
-      containerId: "right",
-      rect: { top: 0, left: 200, width: 120, height: 200 }
-    })
-    state = stepContainers(twoCols, state.drag, {
-      _tag: "MeasuredItem",
-      epoch,
-      itemId: "a1",
-      rect: { top: 10, left: 10, width: 100, height: 40 }
-    })
-    state = stepContainers(twoCols, state.drag, {
-      _tag: "MeasuredItem",
-      epoch,
-      itemId: "b1",
-      rect: { top: 10, left: 210, width: 100, height: 40 }
-    })
-    state = stepContainers(twoCols, state.drag, {
-      _tag: "MeasuredItem",
-      epoch,
-      itemId: "b2",
-      rect: { top: 60, left: 210, width: 100, height: 40 }
-    })
+    state = stepContainers(
+      twoCols,
+      state.drag,
+      MultiContainerEvent.MeasuredContainer({
+        epoch,
+        containerId: "left",
+        rect: { top: 0, left: 0, width: 120, height: 200 }
+      })
+    )
+    state = stepContainers(
+      twoCols,
+      state.drag,
+      MultiContainerEvent.MeasuredContainer({
+        epoch,
+        containerId: "right",
+        rect: { top: 0, left: 200, width: 120, height: 200 }
+      })
+    )
+    state = stepContainers(
+      twoCols,
+      state.drag,
+      MultiContainerEvent.MeasuredItem({
+        epoch,
+        itemId: "a1",
+        rect: { top: 10, left: 10, width: 100, height: 40 }
+      })
+    )
+    state = stepContainers(
+      twoCols,
+      state.drag,
+      MultiContainerEvent.MeasuredItem({
+        epoch,
+        itemId: "b1",
+        rect: { top: 10, left: 210, width: 100, height: 40 }
+      })
+    )
+    state = stepContainers(
+      twoCols,
+      state.drag,
+      MultiContainerEvent.MeasuredItem({
+        epoch,
+        itemId: "b2",
+        rect: { top: 60, left: 210, width: 100, height: 40 }
+      })
+    )
 
     // Drag past the bottom half of b2 in right column -> overIndex === 2 (append)
-    const moved = stepContainers(twoCols, state.drag, {
-      _tag: "Moved",
-      x: 250,
-      y: 120
-    })
+    const moved = stepContainers(
+      twoCols,
+      state.drag,
+      MultiContainerEvent.Moved({
+        x: 250,
+        y: 120
+      })
+    )
     assert.equal(moved.drag.overContainerId, "right")
     assert.equal(moved.drag.overIndex, 2)
 
-    const settling = stepContainers(twoCols, moved.drag, { _tag: "Released" })
+    const settling = stepContainers(twoCols, moved.drag, MultiContainerEvent.Released())
     assert.equal(settling.drag.session.phase, "dropping")
     assert.equal(settling.drag.session.x, 200)
     assert.equal(settling.drag.session.y, 90)

@@ -1,3 +1,4 @@
+import { Data } from "effect"
 import { acceptsPayload, closestCenter } from "./collision.ts"
 import type { ActiveDescriptor, CollisionDetection, DroppableContainer } from "./collision.ts"
 import { translateRect } from "./geometry.ts"
@@ -44,76 +45,75 @@ export const idleContainersDrag: MultiContainerDragState = {
   pressedAt: 0
 }
 
-export type MultiContainerEvent =
-  | {
-      readonly _tag: "Pressed"
-      readonly itemId: string
-      readonly x: number
-      readonly y: number
-      readonly pointerType?: string | undefined
-      readonly timeStamp?: number | undefined
-    }
-  | {
-      readonly _tag: "Moved"
-      readonly x: number
-      readonly y: number
-      readonly timeStamp?: number | undefined
-    }
-  | { readonly _tag: "Released" }
-  | { readonly _tag: "Cancelled" }
-  | { readonly _tag: "Picked"; readonly itemId: string }
-  | { readonly _tag: "MovedStep"; readonly deltaY: number; readonly deltaX: number }
-  | { readonly _tag: "DelayElapsed"; readonly epoch: number }
-  | {
-      readonly _tag: "MeasuredContainer"
-      readonly epoch: number
-      readonly containerId: string
-      readonly rect: Rect | null
-    }
-  | {
-      readonly _tag: "MeasuredItem"
-      readonly epoch: number
-      readonly itemId: string
-      readonly rect: Rect | null
-    }
-  | { readonly _tag: "Settled" }
+export type MultiContainerEvent = Data.TaggedEnum<{
+  Pressed: {
+    readonly itemId: string
+    readonly x: number
+    readonly y: number
+    readonly pointerType?: string | undefined
+    readonly timeStamp?: number | undefined
+  }
+  Moved: {
+    readonly x: number
+    readonly y: number
+    readonly timeStamp?: number | undefined
+  }
+  Released: Record<never, never>
+  Cancelled: Record<never, never>
+  Picked: { readonly itemId: string }
+  MovedStep: { readonly deltaY: number; readonly deltaX: number }
+  DelayElapsed: { readonly epoch: number }
+  MeasuredContainer: {
+    readonly epoch: number
+    readonly containerId: string
+    readonly rect: Rect | null
+  }
+  MeasuredItem: {
+    readonly epoch: number
+    readonly itemId: string
+    readonly rect: Rect | null
+  }
+  Settled: Record<never, never>
+}>
 
-export type MultiContainerTransition =
-  | {
-      readonly _tag: "Pending"
-      readonly itemId: string
-      readonly containerId: string
-      readonly sensor: string
-    }
-  | {
-      readonly _tag: "Aborted"
-      readonly itemId: string
-      readonly containerId: string
-      readonly reason: "tolerance" | "released" | "beforeDragStart"
-    }
-  | {
-      readonly _tag: "Started"
-      readonly itemId: string
-      readonly containerId: string
-      readonly input: "pointer" | "keyboard"
-    }
-  | {
-      readonly _tag: "MovedOver"
-      readonly itemId: string
-      readonly overContainerId: string
-      readonly overIndex: number
-    }
-  | {
-      readonly _tag: "Ended"
-      readonly itemId: string
-      readonly fromContainerId: string
-      readonly toContainerId: string
-      readonly fromIndex: number
-      readonly toIndex: number
-      readonly moved: boolean
-      readonly pointer: boolean
-    }
-  | { readonly _tag: "Cancelled"; readonly itemId: string; readonly containerId: string }
+/** Constructors and matchers for {@link MultiContainerEvent}. */
+export const MultiContainerEvent = Data.taggedEnum<MultiContainerEvent>()
+
+export type MultiContainerTransition = Data.TaggedEnum<{
+  Pending: {
+    readonly itemId: string
+    readonly containerId: string
+    readonly sensor: string
+  }
+  Aborted: {
+    readonly itemId: string
+    readonly containerId: string
+    readonly reason: "tolerance" | "released" | "beforeDragStart"
+  }
+  Started: {
+    readonly itemId: string
+    readonly containerId: string
+    readonly input: "pointer" | "keyboard"
+  }
+  MovedOver: {
+    readonly itemId: string
+    readonly overContainerId: string
+    readonly overIndex: number
+  }
+  Ended: {
+    readonly itemId: string
+    readonly fromContainerId: string
+    readonly toContainerId: string
+    readonly fromIndex: number
+    readonly toIndex: number
+    readonly moved: boolean
+    readonly pointer: boolean
+  }
+  Cancelled: { readonly itemId: string; readonly containerId: string }
+}>
+
+/** Constructors and matchers for {@link MultiContainerTransition}. */
+export const MultiContainerTransition = Data.taggedEnum<MultiContainerTransition>()
 
 export interface MultiContainerOutcome {
   readonly containers: ReadonlyArray<Container>
@@ -385,12 +385,11 @@ function reEvaluateMeasuredContainers(
     containers,
     transitions: changed
       ? [
-          {
-            _tag: "MovedOver",
+          MultiContainerTransition.MovedOver({
             itemId: drag.activeId,
             overContainerId: target.overContainerId,
             overIndex: target.overIndex
-          }
+          })
         ]
       : noMultiTransitions,
     drag: {
@@ -410,8 +409,8 @@ export function stepContainers(
   const reduceMotion = options.reduceMotion ?? false
   const collisionDetection = options.collisionDetection ?? closestCenter
 
-  switch (event._tag) {
-    case "Pressed": {
+  return MultiContainerEvent.$match(event, {
+    Pressed: (event): MultiContainerOutcome => {
       if (drag.session.phase !== "idle") {
         return { containers, drag, transitions: noMultiTransitions }
       }
@@ -436,12 +435,11 @@ export function stepContainers(
           containers,
           drag,
           transitions: [
-            {
-              _tag: "Aborted",
+            MultiContainerTransition.Aborted({
               itemId: event.itemId,
               containerId: location.containerId,
               reason: "beforeDragStart"
-            }
+            })
           ]
         }
       }
@@ -450,12 +448,11 @@ export function stepContainers(
         containers,
         followUp: "measure",
         transitions: [
-          {
-            _tag: "Pending",
+          MultiContainerTransition.Pending({
             itemId: event.itemId,
             containerId: location.containerId,
             sensor
-          }
+          })
         ],
         drag: {
           ...idleContainersDrag,
@@ -468,8 +465,8 @@ export function stepContainers(
           pressedAt: event.timeStamp ?? 0
         }
       }
-    }
-    case "Moved": {
+    },
+    Moved: (event): MultiContainerOutcome => {
       const elapsedMs =
         event.timeStamp !== undefined && drag.pressedAt > 0
           ? Math.max(0, event.timeStamp - drag.pressedAt)
@@ -490,12 +487,11 @@ export function stepContainers(
         const transitions: ReadonlyArray<MultiContainerTransition> =
           drag.activeId !== null && drag.sourceContainerId !== null
             ? [
-                {
-                  _tag: "Aborted",
+                MultiContainerTransition.Aborted({
                   itemId: drag.activeId,
                   containerId: drag.sourceContainerId,
                   reason: "tolerance"
-                }
+                })
               ]
             : noMultiTransitions
         return { containers, drag: restContainers(drag), transitions }
@@ -527,23 +523,25 @@ export function stepContainers(
         drag.activeId !== null &&
         drag.sourceContainerId !== null
       ) {
-        transitions.push({
-          _tag: "Started",
-          itemId: drag.activeId,
-          containerId: drag.sourceContainerId,
-          input: "pointer"
-        })
+        transitions.push(
+          MultiContainerTransition.Started({
+            itemId: drag.activeId,
+            containerId: drag.sourceContainerId,
+            input: "pointer"
+          })
+        )
       }
       if (
         drag.activeId !== null &&
         (target.overContainerId !== drag.overContainerId || target.overIndex !== drag.overIndex)
       ) {
-        transitions.push({
-          _tag: "MovedOver",
-          itemId: drag.activeId,
-          overContainerId: target.overContainerId,
-          overIndex: target.overIndex
-        })
+        transitions.push(
+          MultiContainerTransition.MovedOver({
+            itemId: drag.activeId,
+            overContainerId: target.overContainerId,
+            overIndex: target.overIndex
+          })
+        )
       }
       return {
         containers,
@@ -555,8 +553,8 @@ export function stepContainers(
           overIndex: target.overIndex
         }
       }
-    }
-    case "DelayElapsed": {
+    },
+    DelayElapsed: (event): MultiContainerOutcome => {
       const activated = activateDelaySession(drag.session, event.epoch)
       if (activated === undefined || drag.activeId === null || drag.sourceContainerId === null) {
         return { containers, drag, transitions: noMultiTransitions }
@@ -564,17 +562,16 @@ export function stepContainers(
       return {
         containers,
         transitions: [
-          {
-            _tag: "Started",
+          MultiContainerTransition.Started({
             itemId: drag.activeId,
             containerId: drag.sourceContainerId,
             input: "pointer"
-          }
+          })
         ],
         drag: { ...drag, session: activated }
       }
-    }
-    case "Picked": {
+    },
+    Picked: (event): MultiContainerOutcome => {
       if (drag.session.phase === "idle") {
         const location = findItemLocation(containers, event.itemId)
         if (location === undefined) {
@@ -597,12 +594,11 @@ export function stepContainers(
             containers,
             drag,
             transitions: [
-              {
-                _tag: "Aborted",
+              MultiContainerTransition.Aborted({
                 itemId: event.itemId,
                 containerId: location.containerId,
                 reason: "beforeDragStart"
-              }
+              })
             ]
           }
         }
@@ -610,12 +606,11 @@ export function stepContainers(
           containers,
           followUp: "measure",
           transitions: [
-            {
-              _tag: "Started",
+            MultiContainerTransition.Started({
               itemId: event.itemId,
               containerId: location.containerId,
               input: "keyboard"
-            }
+            })
           ],
           drag: {
             ...idleContainersDrag,
@@ -636,8 +631,8 @@ export function stepContainers(
         return commitMultiDrop(containers, drag, reduceMotion)
       }
       return { containers, drag, transitions: noMultiTransitions }
-    }
-    case "MovedStep": {
+    },
+    MovedStep: (event): MultiContainerOutcome => {
       if (drag.session.phase !== "dragging" || drag.session.pointer || drag.activeId === null) {
         return { containers, drag, transitions: noMultiTransitions }
       }
@@ -693,20 +688,19 @@ export function stepContainers(
       return {
         containers,
         transitions: [
-          {
-            _tag: "MovedOver",
+          MultiContainerTransition.MovedOver({
             itemId: drag.activeId,
             overContainerId: nextCid,
             overIndex: nextIndex
-          }
+          })
         ],
         drag: {
           ...nextDrag,
           session: { ...drag.session, x: place.x, y: place.y }
         }
       }
-    }
-    case "Released": {
+    },
+    Released: (event): MultiContainerOutcome => {
       if (!drag.session.pointer) {
         return { containers, drag, transitions: noMultiTransitions }
       }
@@ -714,12 +708,11 @@ export function stepContainers(
         const transitions: ReadonlyArray<MultiContainerTransition> =
           drag.activeId !== null && drag.sourceContainerId !== null
             ? [
-                {
-                  _tag: "Aborted",
+                MultiContainerTransition.Aborted({
                   itemId: drag.activeId,
                   containerId: drag.sourceContainerId,
                   reason: "released"
-                }
+                })
               ]
             : noMultiTransitions
         return { containers, drag: restContainers(drag), transitions }
@@ -728,8 +721,8 @@ export function stepContainers(
         return { containers, drag, transitions: noMultiTransitions }
       }
       return commitMultiDrop(containers, drag, reduceMotion)
-    }
-    case "Cancelled": {
+    },
+    Cancelled: (event): MultiContainerOutcome => {
       if (drag.session.phase === "idle" || drag.session.phase === "restoring") {
         return { containers, drag, transitions: noMultiTransitions }
       }
@@ -739,11 +732,10 @@ export function stepContainers(
       const transitions: ReadonlyArray<MultiContainerTransition> =
         drag.activeId !== null && drag.sourceContainerId !== null
           ? [
-              {
-                _tag: "Cancelled",
+              MultiContainerTransition.Cancelled({
                 itemId: drag.activeId,
                 containerId: drag.sourceContainerId
-              }
+              })
             ]
           : noMultiTransitions
       if (reduceMotion) {
@@ -760,8 +752,8 @@ export function stepContainers(
           overIndex: drag.sourceIndex
         }
       }
-    }
-    case "MeasuredContainer": {
+    },
+    MeasuredContainer: (event): MultiContainerOutcome => {
       if (event.epoch !== drag.session.epoch || event.rect === null) {
         return { containers, drag, transitions: noMultiTransitions }
       }
@@ -776,8 +768,8 @@ export function stepContainers(
         },
         collisionDetection
       )
-    }
-    case "MeasuredItem": {
+    },
+    MeasuredItem: (event): MultiContainerOutcome => {
       if (event.epoch !== drag.session.epoch || event.rect === null) {
         return { containers, drag, transitions: noMultiTransitions }
       }
@@ -792,8 +784,8 @@ export function stepContainers(
         },
         collisionDetection
       )
-    }
-    case "Settled": {
+    },
+    Settled: (event): MultiContainerOutcome => {
       if (drag.session.phase === "dropping") {
         return finalizeMultiDrop(containers, drag)
       }
@@ -802,7 +794,7 @@ export function stepContainers(
       }
       return { containers, drag, transitions: noMultiTransitions }
     }
-  }
+  })
 }
 
 function commitMultiDrop(
@@ -842,8 +834,7 @@ function finalizeMultiDrop(
   const transitions: ReadonlyArray<MultiContainerTransition> =
     drag.activeId !== null
       ? [
-          {
-            _tag: "Ended",
+          MultiContainerTransition.Ended({
             itemId: drag.activeId,
             fromContainerId: fromCid,
             toContainerId: toCid,
@@ -851,7 +842,7 @@ function finalizeMultiDrop(
             toIndex: drag.overIndex,
             moved,
             pointer: drag.session.pointer
-          }
+          })
         ]
       : noMultiTransitions
   return {

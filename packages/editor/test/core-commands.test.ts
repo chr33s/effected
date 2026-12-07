@@ -4,6 +4,7 @@ import { HtmlLocator, HtmlScene } from "@effect/ui/html/testing"
 import { Effect } from "effect"
 import {
   Bold,
+  Decoration,
   Editor,
   EditorEvents,
   Extension,
@@ -35,7 +36,7 @@ import {
   text,
   toHTML
 } from "../src/index.ts"
-import type { Decoration, EditorPlugin } from "../src/index.ts"
+import type { EditorPlugin } from "../src/index.ts"
 
 const schema = buildSchema(StarterKit)
 
@@ -118,15 +119,14 @@ describe("core architecture: configure, plugins, decorations, storage, excludes,
       name: "guard",
       filterTransaction: (tr) => !plainText(tr.after.doc).includes("FORBIDDEN"),
       decorations: (state): ReadonlyArray<Decoration> => [
-        { _tag: "Inline", path: [0], from: 0, to: 2, className: "search-hit" },
-        { _tag: "Node", path: [0], className: "active-block" },
-        {
-          _tag: "Widget",
+        Decoration.Inline({ path: [0], from: 0, to: 2, className: "search-hit" }),
+        Decoration.Node({ path: [0], className: "active-block" }),
+        Decoration.Widget({
           path: [0],
           offset: state.selection.head.offset,
           className: "pin",
           text: "*"
-        }
+        })
       ]
     }
     const Guard = Extension.define({ name: "guard", plugins: [plugin] })
@@ -373,7 +373,7 @@ describe("Editor component: decorations, nodeViews, drop, and node selection", (
         {
           name: "highlight-first",
           decorations: (): ReadonlyArray<Decoration> => [
-            { _tag: "Widget", path: [0], offset: 0, className: "badge", text: "!" }
+            Decoration.Widget({ path: [0], offset: 0, className: "badge", text: "!" })
           ]
         }
       ]

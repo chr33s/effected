@@ -2,21 +2,23 @@
   "name": "@chr33s/effected",
   "private": true,
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "tools/*"
   ],
   "type": "module",
   "scripts": {
     "build": "npm run build --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
-    "lint": "oxlint",
-    "lint:fix": "oxlint --fix",
+    "lint": "oxlint --disable-nested-config",
+    "lint:fix": "oxlint --disable-nested-config --fix",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
     "check": "npm run format:check && npm run lint && npm run typecheck && npm run test && npm run build",
     "prepare": "effect-tsgo patch --typescript --oxlint"
   },
   "devDependencies": {
+    "@chr33s/effected-anti-slop": "*",
     "@cloudflare/oxlint-config": "0.2.0",
     "@effect/tsgo": "0.74.3",
     "@types/node": "^26.6.11",

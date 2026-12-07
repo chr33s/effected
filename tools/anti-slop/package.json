@@ -1,0 +1,56 @@
+{
+  "name": "@chr33s/effected-anti-slop",
+  "version": "0.1.0",
+  "description": "Effect rules from anti-slop, as an Oxlint addon for @cloudflare/oxlint-config.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chr33s/effected.git",
+    "directory": "tools/anti-slop"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./plugin": {
+      "types": "./dist/plugin.d.ts",
+      "default": "./dist/plugin.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && npm run typecheck && node --test src/rules/*.test.ts test/*.test.mjs",
+    "prepare": "npm run build"
+  },
+  "devDependencies": {
+    "@cloudflare/oxlint-config": "0.2.0",
+    "@oxlint/plugins": "1.96.0",
+    "@types/node": "^26.6.11",
+    "oxlint": "1.96.0",
+    "typescript": "^7.0.2"
+  },
+  "peerDependencies": {
+    "@oxlint/plugins": ">=1.94.0",
+    "oxlint": ">=1.94.0"
+  },
+  "peerDependenciesMeta": {
+    "@oxlint/plugins": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

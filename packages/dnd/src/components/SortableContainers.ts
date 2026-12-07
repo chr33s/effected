@@ -4,11 +4,8 @@ import { Html, HtmlCommand } from "@effect/ui/html"
 import { Schema } from "effect"
 import type { CollisionDetection } from "../domain/collision.ts"
 import { findItemLocation, idleContainersDrag, stepContainers } from "../domain/containers.ts"
-import type {
-  MultiContainerEvent,
-  MultiContainerOptions,
-  MultiContainerTransition
-} from "../domain/containers.ts"
+import { MultiContainerEvent, MultiContainerTransition } from "../domain/containers.ts"
+import type { MultiContainerOptions } from "../domain/containers.ts"
 import { isActivePhase } from "../domain/drag.ts"
 import type { Modifier } from "../domain/modifiers.ts"
 import {
@@ -159,63 +156,57 @@ function mapMultiTransition(
   t: MultiContainerTransition,
   nextContainers: ReadonlyArray<Container>
 ): MappedMultiTransition {
-  switch (t._tag) {
-    case "Pending":
-      return {
-        event: SortableContainersEvents.DragPending({
-          itemId: t.itemId,
-          containerId: t.containerId,
-          sensor: t.sensor
-        })
-      }
-    case "Aborted":
-      return {
-        event: SortableContainersEvents.DragAborted({
-          itemId: t.itemId,
-          containerId: t.containerId,
-          reason: t.reason
-        })
-      }
-    case "Started":
-      return {
-        event: SortableContainersEvents.DragStarted({
-          itemId: t.itemId,
-          containerId: t.containerId,
-          input: t.input
-        }),
-        announcement: `Picked up ${t.itemId} in ${t.containerId}.`
-      }
-    case "MovedOver":
-      return {
-        event: SortableContainersEvents.DragOver({
-          itemId: t.itemId,
-          overContainerId: t.overContainerId,
-          overIndex: t.overIndex
-        }),
-        announcement: `${t.itemId} over ${t.overContainerId} position ${t.overIndex + 1}.`
-      }
-    case "Ended":
-      return {
-        event: SortableContainersEvents.DragEnded({
-          containers: nextContainers,
-          itemId: t.itemId,
-          fromContainerId: t.fromContainerId,
-          toContainerId: t.toContainerId,
-          fromIndex: t.fromIndex,
-          toIndex: t.toIndex,
-          moved: t.moved
-        }),
-        announcement: `Dropped ${t.itemId} in ${t.toContainerId} at position ${t.toIndex + 1}.`
-      }
-    case "Cancelled":
-      return {
-        event: SortableContainersEvents.DragCancelled({
-          itemId: t.itemId,
-          containerId: t.containerId
-        }),
-        announcement: `Cancelled dragging ${t.itemId}.`
-      }
-  }
+  return MultiContainerTransition.$match(t, {
+    Pending: (t): MappedMultiTransition => ({
+      event: SortableContainersEvents.DragPending({
+        itemId: t.itemId,
+        containerId: t.containerId,
+        sensor: t.sensor
+      })
+    }),
+    Aborted: (t): MappedMultiTransition => ({
+      event: SortableContainersEvents.DragAborted({
+        itemId: t.itemId,
+        containerId: t.containerId,
+        reason: t.reason
+      })
+    }),
+    Started: (t): MappedMultiTransition => ({
+      event: SortableContainersEvents.DragStarted({
+        itemId: t.itemId,
+        containerId: t.containerId,
+        input: t.input
+      }),
+      announcement: `Picked up ${t.itemId} in ${t.containerId}.`
+    }),
+    MovedOver: (t): MappedMultiTransition => ({
+      event: SortableContainersEvents.DragOver({
+        itemId: t.itemId,
+        overContainerId: t.overContainerId,
+        overIndex: t.overIndex
+      }),
+      announcement: `${t.itemId} over ${t.overContainerId} position ${t.overIndex + 1}.`
+    }),
+    Ended: (t): MappedMultiTransition => ({
+      event: SortableContainersEvents.DragEnded({
+        containers: nextContainers,
+        itemId: t.itemId,
+        fromContainerId: t.fromContainerId,
+        toContainerId: t.toContainerId,
+        fromIndex: t.fromIndex,
+        toIndex: t.toIndex,
+        moved: t.moved
+      }),
+      announcement: `Dropped ${t.itemId} in ${t.toContainerId} at position ${t.toIndex + 1}.`
+    }),
+    Cancelled: (t): MappedMultiTransition => ({
+      event: SortableContainersEvents.DragCancelled({
+        itemId: t.itemId,
+        containerId: t.containerId
+      }),
+      announcement: `Cancelled dragging ${t.itemId}.`
+    })
+  })
 }
 
 const defaultContainerItemRender: NonNullable<CreateSortableContainersOptions["renderItem"]> = (
@@ -262,8 +253,9 @@ export const createSortableContainers = (options: CreateSortableContainersOption
 
       const follow = (event: MultiContainerEvent) => {
         const baseContainers = currentContainers()
-        const sensorName =
-          event._tag === "Pressed" ? (event.pointerType ?? "pointer") : $.model.drag.session.sensor
+        const sensorName = MultiContainerEvent.$is("Pressed")(event)
+          ? (event.pointerType ?? "pointer")
+          : $.model.drag.session.sensor
         const matched = sensors.find((s) => s.type === sensorName)
         const outcome = stepContainers(baseContainers, $.model.drag, event, {
           collisionDetection: options.collisionDetection,
@@ -283,7 +275,7 @@ export const createSortableContainers = (options: CreateSortableContainersOption
           if (mapped.announcement !== undefined) {
             announcement = mapped.announcement
           }
-          if (t._tag === "Ended" && !t.pointer) {
+          if (MultiContainerTransition.$is("Ended")(t) && !t.pointer) {
             keyboardDropId = t.itemId
           }
         }
@@ -367,7 +359,9 @@ export const createSortableContainers = (options: CreateSortableContainersOption
         MeasuredContainer: (ev) => follow(ev),
         MeasuredItem: (ev) => follow(ev),
         Settled: ({ generation }) =>
-          generation === $.model.drag.session.generation ? follow({ _tag: "Settled" }) : $,
+          generation === $.model.drag.session.generation
+            ? follow(MultiContainerEvent.Settled())
+            : $,
         ChangedMotion: ({ reduce }) => $.evolve({ reduceMotion: reduce }),
         Ignored: () => $
       })

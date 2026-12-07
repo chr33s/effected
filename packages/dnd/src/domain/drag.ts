@@ -1,3 +1,4 @@
+import { Data, Match } from "effect"
 import { closestCenter } from "./collision.ts"
 import type { CollisionDetection, DroppableContainer } from "./collision.ts"
 import {
@@ -87,61 +88,67 @@ export const idleDrag: DragState = {
   selectedIds: []
 }
 
-export type DragEvent<T = unknown> =
-  | {
-      readonly _tag: "Pressed"
-      readonly index: number
-      readonly x: number
-      readonly y: number
-      readonly pointerType?: string | undefined
-      readonly timeStamp?: number | undefined
-      readonly selectedIds?: ReadonlyArray<string> | undefined
-      readonly scrollX?: number | undefined
-      readonly scrollY?: number | undefined
-    }
-  | {
-      readonly _tag: "Moved"
-      readonly x: number
-      readonly y: number
-      readonly timeStamp?: number | undefined
-    }
-  | { readonly _tag: "Released" }
-  | { readonly _tag: "Cancelled" }
-  | {
-      readonly _tag: "Picked"
-      readonly index: number
-      readonly selectedIds?: ReadonlyArray<string> | undefined
-    }
-  | { readonly _tag: "Nudged"; readonly delta: number }
-  | { readonly _tag: "Jumped"; readonly over: number }
-  | { readonly _tag: "DelayElapsed"; readonly epoch: number }
-  | { readonly _tag: "Scrolled"; readonly scrollLeft: number; readonly scrollTop: number }
-  | { readonly _tag: "SyncedItems"; readonly items: ReadonlyArray<T> }
-  | {
-      readonly _tag: "Measured"
-      readonly epoch: number
-      readonly index: number
-      readonly rect: Slot | null
-    }
-  | { readonly _tag: "Settled" }
+export type DragEvent<T = unknown> = Data.TaggedEnum<{
+  Pressed: {
+    readonly index: number
+    readonly x: number
+    readonly y: number
+    readonly pointerType?: string | undefined
+    readonly timeStamp?: number | undefined
+    readonly selectedIds?: ReadonlyArray<string> | undefined
+    readonly scrollX?: number | undefined
+    readonly scrollY?: number | undefined
+  }
+  Moved: {
+    readonly x: number
+    readonly y: number
+    readonly timeStamp?: number | undefined
+  }
+  Released: Record<never, never>
+  Cancelled: Record<never, never>
+  Picked: {
+    readonly index: number
+    readonly selectedIds?: ReadonlyArray<string> | undefined
+  }
+  Nudged: { readonly delta: number }
+  Jumped: { readonly over: number }
+  DelayElapsed: { readonly epoch: number }
+  Scrolled: { readonly scrollLeft: number; readonly scrollTop: number }
+  SyncedItems: { readonly items: ReadonlyArray<T> }
+  Measured: {
+    readonly epoch: number
+    readonly index: number
+    readonly rect: Slot | null
+  }
+  Settled: Record<never, never>
+}>
 
-export type DragTransition =
-  | { readonly _tag: "Pending"; readonly index: number; readonly sensor: string }
-  | {
-      readonly _tag: "Aborted"
-      readonly index: number
-      readonly reason: "tolerance" | "released" | "beforeDragStart"
-    }
-  | { readonly _tag: "Started"; readonly index: number; readonly input: "pointer" | "keyboard" }
-  | { readonly _tag: "Moved"; readonly from: number; readonly over: number }
-  | {
-      readonly _tag: "Dropped"
-      readonly from: number
-      readonly to: number
-      readonly moved: boolean
-      readonly pointer: boolean
-    }
-  | { readonly _tag: "Cancelled"; readonly index: number }
+interface DragEventDefinition extends Data.TaggedEnum.WithGenerics<1> {
+  readonly taggedEnum: DragEvent<this["A"]>
+}
+
+/** Constructors for {@link DragEvent} variants, e.g. `DragEvent.Nudged({ delta: 1 })`. */
+export const DragEvent = Data.taggedEnum<DragEventDefinition>()
+
+export type DragTransition = Data.TaggedEnum<{
+  Pending: { readonly index: number; readonly sensor: string }
+  Aborted: {
+    readonly index: number
+    readonly reason: "tolerance" | "released" | "beforeDragStart"
+  }
+  Started: { readonly index: number; readonly input: "pointer" | "keyboard" }
+  Moved: { readonly from: number; readonly over: number }
+  Dropped: {
+    readonly from: number
+    readonly to: number
+    readonly moved: boolean
+    readonly pointer: boolean
+  }
+  Cancelled: { readonly index: number }
+}>
+
+/** Constructors for {@link DragTransition} variants, e.g. `DragTransition.Moved({ from, over })`. */
+export const DragTransition = Data.taggedEnum<DragTransition>()
 
 export interface Outcome<T> {
   readonly items: ReadonlyArray<T>
@@ -408,11 +415,12 @@ export function strategyShifts(
 
   const resolvedStrategy =
     strategy ??
-    (axis === "horizontal"
-      ? horizontalListSortingStrategy
-      : axis === "both"
-        ? rectSortingStrategy
-        : verticalListSortingStrategy)
+    Match.value(axis).pipe(
+      Match.when("horizontal", () => horizontalListSortingStrategy),
+      Match.when("both", () => rectSortingStrategy),
+      Match.when("vertical", () => verticalListSortingStrategy),
+      Match.exhaustive
+    )
   const activeNodeRect = slots[from] ?? null
   return slots.map(
     (_, index) =>
@@ -585,13 +593,12 @@ function beginDrop<T>(
       items: nextItems,
       drag: rest(drag),
       transitions: [
-        {
-          _tag: "Dropped",
+        DragTransition.Dropped({
           from: drag.from,
           to: drag.over,
           moved,
           pointer: drag.pointer
-        }
+        })
       ]
     }
   }
@@ -620,8 +627,33 @@ export function step<T>(
   const reduceMotion = options?.reduceMotion ?? false
   const disabled = options?.disabled ?? false
 
-  switch (event._tag) {
-    case "Pressed": {
+  const moveKeyboardOver = (rawOver: number): Outcome<T> => {
+    if (drag.phase !== "dragging" || drag.pointer) {
+      return hold(items, drag)
+    }
+    const maxIndex = Math.max(0, items.length - 1)
+    const over = Math.min(maxIndex, Math.max(0, rawOver))
+    if (over === drag.over) {
+      return hold(items, drag)
+    }
+    return {
+      items,
+      transitions: [DragTransition.Moved({ from: drag.from, over })],
+      drag: {
+        ...drag,
+        over,
+        ...landing(drag.slots, drag.from, over, {
+          axis,
+          fallbackStride,
+          strategy: options?.strategy,
+          selectedIndices: options?.selectedIndices
+        })
+      }
+    }
+  }
+
+  return Match.typeTags<DragEvent<T>, Outcome<T>>()({
+    Pressed: (event) => {
       if (disabled || drag.phase !== "idle" || event.index < 0 || event.index >= items.length) {
         return hold(items, drag)
       }
@@ -630,7 +662,7 @@ export function step<T>(
         !options.onBeforeDragStart({ index: event.index, input: "pointer" })
       ) {
         return hold(items, drag, [
-          { _tag: "Aborted", index: event.index, reason: "beforeDragStart" }
+          DragTransition.Aborted({ index: event.index, reason: "beforeDragStart" })
         ])
       }
       const sensor = event.pointerType ?? "pointer"
@@ -638,7 +670,7 @@ export function step<T>(
       return {
         items,
         followUp: "measure",
-        transitions: [{ _tag: "Pending", index: event.index, sensor }],
+        transitions: [DragTransition.Pending({ index: event.index, sensor })],
         drag: {
           ...nextSession,
           from: event.index,
@@ -652,8 +684,8 @@ export function step<T>(
           selectedIds: event.selectedIds ? [...event.selectedIds] : []
         }
       }
-    }
-    case "Moved": {
+    },
+    Moved: (event) => {
       const elapsedMs =
         event.timeStamp !== undefined && drag.pressedAt > 0
           ? Math.max(0, event.timeStamp - drag.pressedAt)
@@ -674,7 +706,9 @@ export function step<T>(
         return hold(items, drag)
       }
       if (moveResult.status === "aborted") {
-        return hold(items, rest(drag), [{ _tag: "Aborted", index: drag.from, reason: "tolerance" }])
+        return hold(items, rest(drag), [
+          DragTransition.Aborted({ index: drag.from, reason: "tolerance" })
+        ])
       }
       const x = lockAxis && axis === "vertical" ? 0 : moveResult.session.x
       const y = lockAxis && axis === "horizontal" ? 0 : moveResult.session.y
@@ -691,12 +725,12 @@ export function step<T>(
       )
       const transitions: Array<DragTransition> = []
       if (moveResult.status === "started") {
-        transitions.push({ _tag: "Started", index: drag.from, input: "pointer" })
+        transitions.push(DragTransition.Started({ index: drag.from, input: "pointer" }))
         if (over !== drag.from) {
-          transitions.push({ _tag: "Moved", from: drag.from, over })
+          transitions.push(DragTransition.Moved({ from: drag.from, over }))
         }
       } else if (over !== drag.over) {
-        transitions.push({ _tag: "Moved", from: drag.from, over })
+        transitions.push(DragTransition.Moved({ from: drag.from, over }))
       }
       const nextDrag = withSession({ ...drag, over }, { ...moveResult.session, x, y })
       if (
@@ -706,38 +740,42 @@ export function step<T>(
         return { items, transitions, followUp: "measure", drag: nextDrag }
       }
       return { items, transitions, drag: nextDrag }
-    }
-    case "DelayElapsed": {
+    },
+    DelayElapsed: (event) => {
       const activated = activateDelaySession(sessionOf(drag), event.epoch)
       if (activated === undefined) {
         return hold(items, drag)
       }
       return {
         items,
-        transitions: [{ _tag: "Started", index: drag.from, input: "pointer" }],
+        transitions: [DragTransition.Started({ index: drag.from, input: "pointer" })],
         drag: withSession(drag, activated)
       }
-    }
-    case "Released": {
+    },
+    Released: () => {
       if (!drag.pointer) {
         return hold(items, drag)
       }
       if (drag.phase === "pressed") {
-        return hold(items, rest(drag), [{ _tag: "Aborted", index: drag.from, reason: "released" }])
+        return hold(items, rest(drag), [
+          DragTransition.Aborted({ index: drag.from, reason: "released" })
+        ])
       }
       if (drag.phase !== "dragging") {
         return hold(items, drag)
       }
       return beginDrop(items, drag, axis, fallbackStride, reduceMotion, options)
-    }
-    case "Cancelled": {
+    },
+    Cancelled: () => {
       if (drag.phase === "idle" || drag.phase === "restoring") {
         return hold(items, drag)
       }
       if (drag.phase === "pressed") {
         return hold(items, rest(drag))
       }
-      const cancelled: ReadonlyArray<DragTransition> = [{ _tag: "Cancelled", index: drag.from }]
+      const cancelled: ReadonlyArray<DragTransition> = [
+        DragTransition.Cancelled({ index: drag.from })
+      ]
       if (reduceMotion || (drag.x === 0 && drag.y === 0 && drag.over === drag.from)) {
         return hold(items, rest(drag), cancelled)
       }
@@ -750,8 +788,8 @@ export function step<T>(
           beginSettleSession(sessionOf(drag), "restoring")
         )
       }
-    }
-    case "Picked": {
+    },
+    Picked: (event) => {
       if (drag.phase === "idle") {
         if (disabled || event.index < 0 || event.index >= items.length) {
           return hold(items, drag)
@@ -761,13 +799,13 @@ export function step<T>(
           !options.onBeforeDragStart({ index: event.index, input: "keyboard" })
         ) {
           return hold(items, drag, [
-            { _tag: "Aborted", index: event.index, reason: "beforeDragStart" }
+            DragTransition.Aborted({ index: event.index, reason: "beforeDragStart" })
           ])
         }
         return {
           items,
           followUp: "measure",
-          transitions: [{ _tag: "Started", index: event.index, input: "keyboard" }],
+          transitions: [DragTransition.Started({ index: event.index, input: "keyboard" })],
           drag: {
             ...startKeyboardSession(sessionOf(drag)),
             from: event.index,
@@ -786,34 +824,10 @@ export function step<T>(
         return beginDrop(items, drag, axis, fallbackStride, reduceMotion, options)
       }
       return hold(items, drag)
-    }
-    case "Nudged":
-    case "Jumped": {
-      if (drag.phase !== "dragging" || drag.pointer) {
-        return hold(items, drag)
-      }
-      const maxIndex = Math.max(0, items.length - 1)
-      const rawOver = event._tag === "Nudged" ? drag.over + event.delta : event.over
-      const over = Math.min(maxIndex, Math.max(0, rawOver))
-      if (over === drag.over) {
-        return hold(items, drag)
-      }
-      return {
-        items,
-        transitions: [{ _tag: "Moved", from: drag.from, over }],
-        drag: {
-          ...drag,
-          over,
-          ...landing(drag.slots, drag.from, over, {
-            axis,
-            fallbackStride,
-            strategy: options?.strategy,
-            selectedIndices: options?.selectedIndices
-          })
-        }
-      }
-    }
-    case "Scrolled": {
+    },
+    Nudged: (event) => moveKeyboardOver(drag.over + event.delta),
+    Jumped: (event) => moveKeyboardOver(event.over),
+    Scrolled: (event) => {
       if (drag.phase !== "pressed" && drag.phase !== "dragging") {
         return hold(items, drag)
       }
@@ -836,19 +850,19 @@ export function step<T>(
         options?.collisionDetection
       )
       const transitions: ReadonlyArray<DragTransition> =
-        over !== drag.over ? [{ _tag: "Moved", from: drag.from, over }] : noTransitions
+        over !== drag.over ? [DragTransition.Moved({ from: drag.from, over })] : noTransitions
       if (options?.measuringStrategy === "whileDragging") {
         return { items, drag: { ...nextDrag, over }, transitions, followUp: "measure" }
       }
       return { items, drag: { ...nextDrag, over }, transitions }
-    }
-    case "SyncedItems": {
+    },
+    SyncedItems: (event) => {
       if (drag.phase !== "idle") {
         return { items: event.items, drag: rest(drag), transitions: noTransitions }
       }
       return hold(event.items, drag)
-    }
-    case "Measured": {
+    },
+    Measured: (event) => {
       if (
         event.epoch !== drag.epoch ||
         event.rect === null ||
@@ -909,24 +923,23 @@ export function step<T>(
           })
       const transitions: ReadonlyArray<DragTransition> =
         drag.pointer && drag.phase === "dragging" && over !== drag.over
-          ? [{ _tag: "Moved", from: drag.from, over }]
+          ? [DragTransition.Moved({ from: drag.from, over })]
           : noTransitions
       return { items, drag: { ...drag, slots, over, ...place }, transitions }
-    }
-    case "Settled": {
+    },
+    Settled: () => {
       if (drag.phase === "dropping") {
         const nextItems = commitReorder(items, drag, options)
         return {
           items: nextItems,
           drag: rest(drag),
           transitions: [
-            {
-              _tag: "Dropped",
+            DragTransition.Dropped({
               from: drag.from,
               to: drag.over,
               moved: didOrderChange(items, nextItems),
               pointer: drag.pointer
-            }
+            })
           ]
         }
       }
@@ -935,7 +948,7 @@ export function step<T>(
       }
       return hold(items, drag)
     }
-  }
+  })(event)
 }
 
 export { closestCenter }

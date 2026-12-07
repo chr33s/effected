@@ -5,6 +5,7 @@
  * (`can`, `isActive`, `getAttributes`).
  */
 
+import { Data, Predicate } from "effect"
 import type { EditContext, InputRule } from "./edit.ts"
 import type {
   FromHTMLOptions,
@@ -67,9 +68,13 @@ export type ArgValue =
 
 export type Args = Readonly<Record<string, ArgValue>>
 
-export type Outcome =
-  | { readonly _tag: "Edit"; readonly edit: Edit; readonly history: "record" | "skip" }
-  | { readonly _tag: "Restore"; readonly state: EditorState }
+export type Outcome = Data.TaggedEnum<{
+  Edit: { readonly edit: Edit; readonly history: "record" | "skip" }
+  Restore: { readonly state: EditorState }
+}>
+
+/** Constructors for command outcomes, e.g. `Outcome.Restore({ state })`. */
+export const Outcome = Data.taggedEnum<Outcome>()
 
 export interface CommandContext {
   readonly state: EditorState
@@ -99,26 +104,27 @@ export interface Transaction {
   readonly selectionChanged: boolean
 }
 
-export type Decoration =
-  | {
-      readonly _tag: "Inline"
-      readonly path: ReadonlyArray<number>
-      readonly from: number
-      readonly to: number
-      readonly className?: string
-    }
-  | {
-      readonly _tag: "Node"
-      readonly path: ReadonlyArray<number>
-      readonly className?: string
-    }
-  | {
-      readonly _tag: "Widget"
-      readonly path: ReadonlyArray<number>
-      readonly offset: number
-      readonly className?: string
-      readonly text?: string
-    }
+export type Decoration = Data.TaggedEnum<{
+  Inline: {
+    readonly path: ReadonlyArray<number>
+    readonly from: number
+    readonly to: number
+    readonly className?: string
+  }
+  Node: {
+    readonly path: ReadonlyArray<number>
+    readonly className?: string
+  }
+  Widget: {
+    readonly path: ReadonlyArray<number>
+    readonly offset: number
+    readonly className?: string
+    readonly text?: string
+  }
+}>
+
+/** Constructors for plugin decorations, e.g. `Decoration.Node({ path, className })`. */
+export const Decoration = Data.taggedEnum<Decoration>()
 
 export interface EditorPlugin {
   readonly name: string
@@ -452,7 +458,7 @@ export const snapshot = (state: EditorState): Snapshot => ({
 export const editOutcome = (
   result: Edit | null,
   history: "record" | "skip" = "record"
-): Outcome | null => (result === null ? null : { _tag: "Edit", edit: result, history })
+): Outcome | null => (result === null ? null : Outcome.Edit({ edit: result, history }))
 
 /** Command combinator: returns the first non-null outcome from a list of commands. */
 export const first =
@@ -482,7 +488,7 @@ export const forEach =
       if (outcome === null) {
         return null
       }
-      if (outcome._tag === "Restore") {
+      if (Predicate.isTagged(outcome, "Restore")) {
         current = outcome.state
       } else {
         current = { ...current, ...outcome.edit }
@@ -491,11 +497,10 @@ export const forEach =
         }
       }
     }
-    return {
-      _tag: "Edit",
+    return Outcome.Edit({
       edit: { doc: current.doc, selection: current.selection, storedMarks: current.storedMarks },
       history: record ? "record" : "skip"
-    }
+    })
   }
 
 const sameEdit = (state: EditorState, edit: Edit): boolean =>
@@ -568,7 +573,7 @@ export const applyOutcome = (
   outcome: Outcome,
   historyLimit = 100
 ): EditorState => {
-  if (outcome._tag === "Restore") {
+  if (Predicate.isTagged(outcome, "Restore")) {
     return outcome.state
   }
   if (sameEdit(state, outcome.edit)) {
@@ -659,7 +664,7 @@ export const dispatch = (
     return null
   }
   const next =
-    outcome._tag === "Edit" &&
+    Predicate.isTagged(outcome, "Edit") &&
     outcome.history === "record" &&
     joinsTyping(schema, state, outcome.edit)
       ? { ...outcome.edit, undo: state.undo, redo: [] }
@@ -689,7 +694,7 @@ export const chain = (
     if (outcome === null) {
       return null
     }
-    if (outcome._tag === "Restore") {
+    if (Predicate.isTagged(outcome, "Restore")) {
       current = outcome.state
       base = current
       record = false
@@ -703,15 +708,14 @@ export const chain = (
   const next = record
     ? applyOutcome(
         base,
-        {
-          _tag: "Edit",
+        Outcome.Edit({
           edit: {
             doc: current.doc,
             selection: current.selection,
             storedMarks: current.storedMarks
           },
           history: "record"
-        },
+        }),
         schema.historyLimit
       )
     : current
