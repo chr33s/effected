@@ -1,0 +1,673 @@
+import assert from "node:assert/strict"
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import { describe, it } from "node:test"
+import { Effect, Layer, Predicate, Schema } from "effect"
+import { Account } from "../src/account.ts"
+import type { CloudflareApi } from "../src/account.ts"
+import { Cloudflare } from "../src/cloudflare.ts"
+import { reconcile } from "../src/reconcile.ts"
+import { runStack } from "../src/stack.ts"
+import { Stage } from "../src/stage.ts"
+import { fakeApi, files, httpError } from "./fake-api.ts"
+import { StateResources } from "../src/state-model.ts"
+import type { StateResource } from "../src/state-model.ts"
+
+const origin = "postgres://user:secret@db.internal:5432/app"
+
+const parseEntries = (text: string): ReadonlyArray<StateResource> => {
+  const parsed: unknown = JSON.parse(text)
+  if (typeof parsed !== "object" || parsed === null || !("resources" in parsed)) {
+    return []
+  }
+  return Schema.decodeUnknownSync(StateResources)(parsed.resources)
+}
+
+const program = Effect.gen(function* () {
+  const uploads = yield* Cloudflare.R2.bucket("Uploads")
+  const cache = yield* Cloudflare.KV.namespace("Cache")
+  const db = yield* Cloudflare.D1.database("AppDB", { migrations: "./migrations" })
+  const jobs = yield* Cloudflare.Queues.queue("Jobs", { messageRetentionSeconds: 3600 })
+  const pg = yield* Cloudflare.Hyperdrive.of("Pg", { origin })
+  const token = yield* Cloudflare.Secret.of("ApiToken")
+  const hourly = yield* Cloudflare.Cron.of("Hourly", { schedule: "0 * * * *" })
+  const route = yield* Cloudflare.Route.of("ApiRoute", {
+    pattern: "api.example.com/*",
+    zone: "example.com"
+  })
+  const web = yield* Cloudflare.Assets.of("Web", { directory: "./dist" })
+  const counter = yield* Cloudflare.DurableObject.of("Counter", {
+    className: "Counter",
+    sqlite: true
+  })
+  const ai = yield* Cloudflare.Ai.of("Ai")
+  const browser = yield* Cloudflare.Browser.of("Browser")
+  const images = yield* Cloudflare.Images.of("Images")
+  const mail = yield* Cloudflare.Email.of("Mail", { destinationAddress: "ops@example.com" })
+  const limiter = yield* Cloudflare.RateLimit.of("Limiter", {
+    namespaceId: "1001",
+    limit: 100,
+    period: 60
+  })
+  const api = yield* Cloudflare.Worker.of("Api", {
+    entrypoint: "./src/index.ts",
+    bindings: {
+      Uploads: uploads,
+      Cache: cache,
+      DB: db,
+      Jobs: jobs,
+      Pg: pg,
+      Counter: counter,
+      Ai: ai,
+      Browser: browser,
+      Images: images,
+      Mail: mail,
+      Limiter: limiter
+    },
+    assets: web,
+    crons: [hourly],
+    routes: [route],
+    secrets: [token],
+    consumes: [jobs]
+  })
+  return { uploads, cache, db, jobs, api }
+})
+
+describe("reconcile", () => {
+  it("plans without writing state or calling the api", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    const layer = Layer.mergeAll(
+      Account.layer(api.client, "account"),
+      Stage.layer({ app: "shop", name: "staging" })
+    )
+    const { report } = await Effect.runPromise(
+      runStack(program, { cwd, mode: "plan" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer))
+      )
+    )
+    assert.deepEqual(report, { created: 5, updated: 0, deleted: 0 })
+    assert.equal(api.buckets.size, 0)
+    await assert.rejects(() => readFile(path.join(cwd, "cloudflare.config.ts"), "utf8"))
+    await assert.rejects(() =>
+      readFile(path.join(cwd, ".effected-cf", "shop", "staging.json"), "utf8")
+    )
+  })
+
+  it("applies account resources, then updates and deletes from state", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    const layer = Layer.mergeAll(
+      Account.layer(api.client, "account"),
+      Stage.layer({ app: "shop", name: "staging" })
+    )
+    const first = await Effect.runPromise(
+      runStack(program, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer))
+      )
+    )
+    assert.deepEqual(first.report, { created: 5, updated: 0, deleted: 0 })
+    assert.equal(api.buckets.has("shop-uploads-staging"), true)
+    assert.equal(api.queues.get("queue-1")?.retention, 3600)
+
+    const state = await readFile(path.join(cwd, ".effected-cf", "shop", "staging.json"), "utf8")
+    const config = await readFile(path.join(cwd, "cloudflare.config.ts"), "utf8")
+    assert.equal(state.includes("postgres://"), false)
+    assert.equal(state.includes("user:secret"), false)
+    assert.equal(config.includes("postgres://"), false)
+    assert.equal(config.includes("user:secret"), false)
+    assert.match(config, /bindings\.r2\(\{ name: "shop-uploads-staging" \}\)/)
+    assert.match(config, /bindings\.kv\(\{ id: "kv-shop-cache-staging" \}\)/)
+    assert.match(
+      config,
+      /bindings\.d1\(\{ id: "d1-shop-appdb-staging", name: "shop-appdb-staging" \}\)/
+    )
+    assert.match(config, /bindings\.queue\(\{ name: "shop-jobs-staging" \}\)/)
+    assert.match(config, /bindings\.hyperdrive\(\{ id: "hyperdrive-shop-pg-staging" \}\)/)
+    assert.match(config, /Counter: exports\.durableObject\(\{ storage: "sqlite" \}\)/)
+    assert.match(
+      config,
+      /bindings\.durableObject\(\{ worker: "shop-api-staging", exportName: "Counter" \}\)/
+    )
+    assert.match(config, /Ai: bindings\.ai\(\)/)
+    assert.match(config, /Browser: bindings\.browser\(\)/)
+    assert.match(config, /Images: bindings\.images\(\)/)
+    assert.match(config, /bindings\.sendEmail\(\{ destinationAddress: "ops@example\.com" \}\)/)
+    assert.match(
+      config,
+      /bindings\.rateLimit\(\{ namespace: "1001", simple: \{ limit: 100, period: 60 \} \}\)/
+    )
+    assert.match(config, /triggers\.queue\(\{ name: "shop-jobs-staging" \}\)/)
+    assert.equal(config.includes("Not emitted"), false)
+    assert.match(config, /ApiToken: bindings\.secret\(\)/)
+    assert.match(config, /triggers\.scheduled\(\{ schedule: "0 \* \* \* \*" \}\)/)
+    assert.match(
+      config,
+      /triggers\.fetch\(\{ pattern: "api\.example\.com\/\*", zone: "example\.com" \}\)/
+    )
+    assert.match(config, /directory: "\.\/dist"/)
+
+    const second = await Effect.runPromise(
+      runStack(program, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer))
+      )
+    )
+    assert.deepEqual(second.report, { created: 0, updated: 0, deleted: 0 })
+
+    const retained = Effect.gen(function* () {
+      const uploads = yield* Cloudflare.R2.bucket("Uploads")
+      const cache = yield* Cloudflare.KV.namespace("Cache")
+      const db = yield* Cloudflare.D1.database("AppDB")
+      const jobs = yield* Cloudflare.Queues.queue("Jobs", { messageRetentionSeconds: 7200 })
+      yield* Cloudflare.Hyperdrive.of("Pg", { origin })
+      yield* Cloudflare.Worker.of("Api", {
+        entrypoint: "./src/index.ts",
+        bindings: { Uploads: uploads, Cache: cache, DB: db, Jobs: jobs }
+      })
+    })
+    const third = await Effect.runPromise(
+      runStack(retained, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer))
+      )
+    )
+    assert.deepEqual(third.report, { created: 0, updated: 1, deleted: 0 })
+    assert.equal(api.queues.get("queue-1")?.retention, 7200)
+
+    const moved = Cloudflare.R2.bucket("Uploads", { locationHint: "enam" })
+    const moveError = await Effect.runPromise(
+      runStack(moved, { cwd, mode: "plan" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer)),
+        Effect.flip
+      )
+    )
+    assert.equal(moveError._tag, "@chr33s/effected-cf/AccountOperationFailed")
+    assert.equal(api.buckets.has("shop-uploads-staging"), true)
+
+    const withoutQueue = Effect.gen(function* () {
+      yield* Cloudflare.R2.bucket("Uploads")
+      yield* Cloudflare.KV.namespace("Cache")
+      yield* Cloudflare.D1.database("AppDB")
+      yield* Cloudflare.Hyperdrive.of("Pg", { origin })
+    })
+    const fourth = await Effect.runPromise(
+      runStack(withoutQueue, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer))
+      )
+    )
+    assert.deepEqual(fourth.report, { created: 0, updated: 0, deleted: 1 })
+    assert.equal(api.queues.size, 0)
+    const after = await readFile(path.join(cwd, ".effected-cf", "shop", "staging.json"), "utf8")
+    assert.equal(after.includes("shop-jobs-staging"), false)
+  })
+
+  it("adopts an existing bucket instead of failing the create", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    await api.client.r2.buckets.create({ account_id: "account", name: "shop-uploads-staging" })
+    const layer = Layer.mergeAll(
+      Account.layer(api.client, "account"),
+      Stage.layer({ app: "shop", name: "staging" })
+    )
+    const stack = Cloudflare.R2.bucket("Uploads", { adopt: true })
+    const { report } = await Effect.runPromise(
+      runStack(stack, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer))
+      )
+    )
+    assert.deepEqual(report, { created: 0, updated: 0, deleted: 0 })
+    const state = await readFile(path.join(cwd, ".effected-cf", "shop", "staging.json"), "utf8")
+    assert.match(state, /shop-uploads-staging/)
+  })
+
+  it("refuses a queue retention Cloudflare will not accept", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    for (const invalid of [1, Number.NaN, 120.5]) {
+      const stack = Cloudflare.Queues.queue("Jobs", { messageRetentionSeconds: invalid })
+      const error = await Effect.runPromise(
+        runStack(stack, { cwd, mode: "plan" }).pipe(
+          Effect.provide(Layer.mergeAll(files(cwd), Stage.layer({ app: "shop", name: "staging" }))),
+          Effect.flip
+        )
+      )
+      assert.equal(error._tag, "@chr33s/effected-cf/ResourceRejected")
+    }
+  })
+
+  it("refuses to clear queue retention after it has been set", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    const layer = Layer.mergeAll(
+      Account.layer(api.client, "account"),
+      Stage.layer({ app: "shop", name: "staging" })
+    )
+    const created = Cloudflare.Queues.queue("Jobs", { messageRetentionSeconds: 3600 })
+    await Effect.runPromise(
+      runStack(created, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer))
+      )
+    )
+    const cleared = Cloudflare.Queues.queue("Jobs")
+    const error = await Effect.runPromise(
+      runStack(cleared, { cwd, mode: "plan" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer)),
+        Effect.flip
+      )
+    )
+    assert.equal(error._tag, "@chr33s/effected-cf/AccountOperationFailed")
+    assert.equal(api.queues.get("queue-1")?.retention, 3600)
+  })
+
+  it("refuses to apply without an account client", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const stack = Cloudflare.R2.bucket("Uploads")
+    const error = await Effect.runPromise(
+      runStack(stack, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), Stage.layer({ app: "shop", name: "staging" }))),
+        Effect.flip
+      )
+    )
+    assert.equal(error._tag, "@chr33s/effected-cf/MissingAccount")
+  })
+
+  it("rejects an R2 name Cloudflare will not accept", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const stack = Cloudflare.R2.bucket("My_Bucket")
+    const error = await Effect.runPromise(
+      runStack(stack, { cwd, mode: "plan" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), Stage.layer({ app: "shop", name: "staging" }))),
+        Effect.flip
+      )
+    )
+    assert.equal(error._tag, "@chr33s/effected-cf/ResourceRejected")
+  })
+
+  it("rejects a hyperdrive origin that is not a database connection string", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    for (const badOrigin of [
+      "postgres://db.internal/app",
+      "postgres://user:secret@db.internal:0/app"
+    ]) {
+      const stack = Cloudflare.Hyperdrive.of("Pg", { origin: badOrigin })
+      const error = await Effect.runPromise(
+        runStack(stack, { cwd, mode: "plan" }).pipe(
+          Effect.provide(Layer.mergeAll(files(cwd), Stage.layer({ app: "shop", name: "staging" }))),
+          Effect.flip
+        )
+      )
+      assert.equal(error._tag, "@chr33s/effected-cf/ResourceRejected")
+      assert.equal(JSON.stringify(error).includes("db.internal"), false)
+    }
+  })
+
+  it("decodes percent-encoded Hyperdrive credentials and supports updates", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    const layer = Layer.mergeAll(
+      Account.layer(api.client, "account"),
+      Stage.layer({ app: "shop", name: "staging" })
+    )
+    const encoded = "postgres://app%20user:p%40ss%23word@db.internal:5432/my%20db"
+    const first = await Effect.runPromise(
+      runStack(Cloudflare.Hyperdrive.of("Pg", { origin: encoded }), { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer))
+      )
+    )
+    assert.deepEqual(first.report, { created: 1, updated: 0, deleted: 0 })
+    const stored = api.configs.get("hyperdrive-shop-pg-staging")
+    assert.equal(stored?.origin.user, "app user")
+    assert.equal(stored?.origin.password, "p@ss#word")
+    assert.equal(stored?.origin.database, "my db")
+
+    const rotated = "postgres://app%20user:new%2Fpass@db.internal:5432/my%20db"
+    const second = await Effect.runPromise(
+      runStack(Cloudflare.Hyperdrive.of("Pg", { origin: rotated }), { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer))
+      )
+    )
+    assert.deepEqual(second.report, { created: 0, updated: 1, deleted: 0 })
+    assert.equal(api.configs.get("hyperdrive-shop-pg-staging")?.origin.password, "new/pass")
+  })
+
+  it("persists partial state when apply fails partway through", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    const failingClient: CloudflareApi = {
+      ...api.client,
+      kv: {
+        namespaces: {
+          ...api.client.kv.namespaces,
+          create: async () => {
+            throw httpError(500)
+          }
+        }
+      }
+    }
+    const stack = Effect.gen(function* () {
+      yield* Cloudflare.R2.bucket("Uploads")
+      yield* Cloudflare.KV.namespace("Cache")
+    })
+    const layer = Layer.mergeAll(
+      Account.layer(failingClient, "account"),
+      Stage.layer({ app: "shop", name: "staging" })
+    )
+    const error = await Effect.runPromise(
+      runStack(stack, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer)),
+        Effect.flip
+      )
+    )
+    assert.equal(error._tag, "@chr33s/effected-cf/AccountOperationFailed")
+    const state = await readFile(path.join(cwd, ".effected-cf", "shop", "staging.json"), "utf8")
+    const entries = parseEntries(state)
+    assert.deepEqual(
+      entries.map((entry) => [entry.physicalName, entry.pending === true]),
+      [
+        ["shop-cache-staging", true],
+        ["shop-uploads-staging", false]
+      ]
+    )
+  })
+
+  it("reports logicalName on delete failure and ignores 404 deletes", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    const layer = Layer.mergeAll(
+      Account.layer(api.client, "account"),
+      Stage.layer({ app: "shop", name: "staging" })
+    )
+    const initial = Effect.gen(function* () {
+      yield* Cloudflare.D1.database("AppDB")
+      yield* Cloudflare.R2.bucket("Uploads")
+    })
+    await Effect.runPromise(
+      runStack(initial, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer))
+      )
+    )
+    api.databases.delete("d1-shop-appdb-staging")
+    const failingDeleteClient: CloudflareApi = {
+      ...api.client,
+      r2: {
+        buckets: {
+          ...api.client.r2.buckets,
+          delete: async () => {
+            throw httpError(500)
+          }
+        }
+      }
+    }
+    const failLayer = Layer.mergeAll(
+      Account.layer(failingDeleteClient, "account"),
+      Stage.layer({ app: "shop", name: "staging" })
+    )
+    const error = await Effect.runPromise(
+      runStack(Effect.void, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), failLayer)),
+        Effect.flip
+      )
+    )
+    assert.equal(Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed"), true)
+    if (Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed")) {
+      assert.equal(error.logicalName, "Uploads")
+      assert.equal(error.operation, "delete")
+    }
+    const state = await readFile(path.join(cwd, ".effected-cf", "shop", "staging.json"), "utf8")
+    assert.equal(state.includes("shop-appdb-staging"), false)
+    assert.match(state, /shop-uploads-staging/)
+  })
+
+  it("rejects invalid rate limit limits and duplicate worker env keys", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    for (const badLimit of [0, -5, Number.NaN, 1.5]) {
+      const stack = Cloudflare.RateLimit.of("Limiter", {
+        namespaceId: "1001",
+        limit: badLimit,
+        period: 60
+      })
+      const error = await Effect.runPromise(
+        runStack(stack, { cwd, mode: "plan" }).pipe(
+          Effect.provide(Layer.mergeAll(files(cwd), Stage.layer({ app: "shop", name: "staging" }))),
+          Effect.flip
+        )
+      )
+      assert.equal(error._tag, "@chr33s/effected-cf/ResourceRejected")
+    }
+
+    const api = fakeApi()
+    const layer = Layer.mergeAll(
+      Account.layer(api.client, "account"),
+      Stage.layer({ app: "shop", name: "staging" })
+    )
+    const colliding = Effect.gen(function* () {
+      const uploads = yield* Cloudflare.R2.bucket("Uploads")
+      const secret = yield* Cloudflare.Secret.of("Uploads")
+      yield* Cloudflare.Worker.of("Api", {
+        entrypoint: "./src/index.ts",
+        bindings: { Uploads: uploads },
+        secrets: [secret]
+      })
+    })
+    const collisionError = await Effect.runPromise(
+      runStack(colliding, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer)),
+        Effect.flip
+      )
+    )
+    assert.equal(collisionError._tag, "@chr33s/effected-cf/InvalidInput")
+  })
+
+  it("rejects invalid stage names", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const error = await Effect.runPromise(
+      runStack(Cloudflare.R2.bucket("Uploads"), { cwd, mode: "plan" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), Stage.layer({ app: "shop", name: "../escape" }))),
+        Effect.flip
+      )
+    )
+    assert.equal(error._tag, "@chr33s/effected-cf/InvalidInput")
+  })
+
+  it("refuses to apply more than one worker", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    const stack = Effect.gen(function* () {
+      yield* Cloudflare.R2.bucket("Uploads")
+      yield* Cloudflare.Worker.of("Api", { entrypoint: "./src/api.ts" })
+      yield* Cloudflare.Worker.of("Tail", { entrypoint: "./src/tail.ts" })
+    })
+    const layer = Layer.mergeAll(
+      Account.layer(api.client, "account"),
+      Stage.layer({ app: "shop", name: "staging" })
+    )
+    const error = await Effect.runPromise(
+      runStack(stack, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer)),
+        Effect.flip
+      )
+    )
+    assert.equal(error._tag, "@chr33s/effected-cf/MultipleWorkers")
+    assert.equal(api.buckets.size, 0)
+  })
+
+  it("adopts existing KV, D1, Queue, and Hyperdrive resources", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    await api.client.kv.namespaces.create({ account_id: "account", title: "shop-cache-staging" })
+    await api.client.d1.database.create({ account_id: "account", name: "shop-appdb-staging" })
+    await api.client.queues.create({ account_id: "account", queue_name: "shop-jobs-staging" })
+    await api.client.hyperdrive.configs.create({
+      account_id: "account",
+      name: "shop-pg-staging",
+      origin: {
+        database: "old",
+        host: "old.internal",
+        password: "old",
+        port: 5432,
+        scheme: "postgres",
+        user: "old"
+      }
+    })
+    const layer = Layer.mergeAll(
+      Account.layer(api.client, "account"),
+      Stage.layer({ app: "shop", name: "staging" })
+    )
+    const stack = Effect.gen(function* () {
+      yield* Cloudflare.KV.namespace("Cache", { adopt: true })
+      yield* Cloudflare.D1.database("AppDB", { adopt: true })
+      yield* Cloudflare.Queues.queue("Jobs", { messageRetentionSeconds: 7200, adopt: true })
+      yield* Cloudflare.Hyperdrive.of("Pg", { origin, adopt: true })
+    })
+    const { report } = await Effect.runPromise(
+      runStack(stack, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer))
+      )
+    )
+    assert.deepEqual(report, { created: 0, updated: 0, deleted: 0 })
+    assert.equal(api.queues.get("queue-1")?.retention, 7200)
+    assert.equal(api.configs.get("hyperdrive-shop-pg-staging")?.origin.host, "db.internal")
+  })
+
+  it("does not mask non-conflict KV 400 errors as adoption failures", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    let listCalled = false
+    const badRequestClient: CloudflareApi = {
+      ...api.client,
+      kv: {
+        namespaces: {
+          ...api.client.kv.namespaces,
+          create: async () => {
+            throw Object.assign(new Error("invalid account id"), {
+              status: 400,
+              errors: [{ code: 10_000, message: "invalid account id" }]
+            })
+          },
+          async *list() {
+            listCalled = true
+            yield* api.namespaces.values()
+          }
+        }
+      }
+    }
+    const layer = Layer.mergeAll(
+      Account.layer(badRequestClient, "account"),
+      Stage.layer({ app: "shop", name: "staging" })
+    )
+    const error = await Effect.runPromise(
+      runStack(Cloudflare.KV.namespace("Cache"), { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer)),
+        Effect.flip
+      )
+    )
+    assert.equal(listCalled, false)
+    assert.equal(Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed"), true)
+    if (Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed")) {
+      assert.match(error.message, /invalid account id/)
+    }
+  })
+
+  it("rejects an invalid R2 locationHint during plan", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const error = await Effect.runPromise(
+      reconcile(
+        [
+          {
+            kind: "r2",
+            logicalName: "Uploads",
+            physicalName: "shop-uploads-staging",
+            props: { locationHint: "us-east-1" }
+          }
+        ],
+        { app: "shop", stage: "staging" },
+        { cwd, mode: "plan" }
+      ).pipe(Effect.provide(files(cwd)), Effect.flip)
+    )
+    assert.equal(error._tag, "@chr33s/effected-cf/ResourceRejected")
+  })
+
+  it("sanitizes newlines in skipped binding comments and rejects conflicting DO storage", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    const layer = Layer.mergeAll(
+      Account.layer(api.client, "account"),
+      Stage.layer({ app: "shop", name: "staging" })
+    )
+
+    const skippedNewline = Effect.gen(function* () {
+      const gw = yield* Cloudflare.AiGateway.of("Gw")
+      yield* Cloudflare.Worker.of("Api", {
+        entrypoint: "./src/index.ts",
+        bindings: { "Bad\nName": gw }
+      })
+    })
+    await Effect.runPromise(
+      runStack(skippedNewline, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer))
+      )
+    )
+    const config = await readFile(path.join(cwd, "cloudflare.config.ts"), "utf8")
+    assert.match(config, /\/\/ Not emitted: Bad Name \(aiGateway\)\./)
+    assert.equal(config.includes("\nName (aiGateway)"), false)
+
+    const conflictingDo = Effect.gen(function* () {
+      const a = yield* Cloudflare.DurableObject.of("A", { className: "Counter", sqlite: true })
+      const b = yield* Cloudflare.DurableObject.of("B", { className: "Counter", sqlite: false })
+      yield* Cloudflare.Worker.of("Api", {
+        entrypoint: "./src/index.ts",
+        bindings: { A: a, B: b }
+      })
+    })
+    const doError = await Effect.runPromise(
+      runStack(conflictingDo, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer)),
+        Effect.flip
+      )
+    )
+    assert.equal(doError._tag, "@chr33s/effected-cf/InvalidInput")
+  })
+
+  it("rejects corrupted state files and leaves no temp files after atomic write", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const stateDir = path.join(cwd, ".effected-cf", "shop")
+    await mkdir(stateDir, { recursive: true })
+
+    await writeFile(path.join(stateDir, "staging.json"), "{not-json")
+    const parseError = await Effect.runPromise(
+      runStack(Cloudflare.R2.bucket("Uploads"), { cwd, mode: "plan" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), Stage.layer({ app: "shop", name: "staging" }))),
+        Effect.flip
+      )
+    )
+    assert.equal(parseError._tag, "@chr33s/effected-cf/StateError")
+
+    await writeFile(
+      path.join(stateDir, "staging.json"),
+      JSON.stringify({ stage: "staging", resources: [{ kind: "invalid" }] })
+    )
+    const schemaError = await Effect.runPromise(
+      runStack(Cloudflare.R2.bucket("Uploads"), { cwd, mode: "plan" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), Stage.layer({ app: "shop", name: "staging" }))),
+        Effect.flip
+      )
+    )
+    assert.equal(schemaError._tag, "@chr33s/effected-cf/StateError")
+
+    await writeFile(
+      path.join(stateDir, "staging.json"),
+      JSON.stringify({ app: "shop", stage: "staging", version: "v1", resources: [] })
+    )
+    const api = fakeApi()
+    const layer = Layer.mergeAll(
+      Account.layer(api.client, "account"),
+      Stage.layer({ app: "shop", name: "staging" })
+    )
+    await Effect.runPromise(
+      runStack(Cloudflare.R2.bucket("Uploads"), { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer))
+      )
+    )
+    const entries = await readdir(stateDir)
+    assert.deepEqual(entries, ["staging.json"])
+  })
+})

@@ -1,0 +1,185 @@
+import { NodeServices } from "@effect/platform-node"
+import { Effect, Layer } from "effect"
+import type { CloudflareApi } from "../src/account.ts"
+import type { D1StateOptions } from "../src/d1-state.ts"
+import { D1StateStore, FileStateStore } from "../src/index.ts"
+import { StateStore } from "../src/state-model.ts"
+
+export const httpError = (status: number) =>
+  Object.assign(new Error(`status ${status}`), { status })
+
+export const fakeApi = () => {
+  const buckets = new Map<string, { readonly name: string }>()
+  const namespaces = new Map<string, { readonly id: string; readonly title: string }>()
+  const databases = new Map<string, { readonly uuid: string; readonly name: string }>()
+  const queues = new Map<
+    string,
+    { readonly queue_id: string; readonly queue_name: string; retention: number | undefined }
+  >()
+  let queueCounter = 0
+  const configs = new Map<
+    string,
+    {
+      readonly id: string
+      readonly name: string
+      origin: {
+        readonly database: string
+        readonly host: string
+        readonly password: string
+        readonly port: number
+        readonly scheme: "postgres" | "postgresql" | "mysql"
+        readonly user: string
+      }
+    }
+  >()
+  const deleted: Array<string> = []
+  const client: CloudflareApi = {
+    r2: {
+      buckets: {
+        create: async (params) => {
+          if (buckets.has(params.name)) {
+            throw httpError(409)
+          }
+          const bucket = { name: params.name }
+          buckets.set(params.name, bucket)
+          return bucket
+        },
+        list: async () => ({ buckets: [...buckets.values()] }),
+        delete: async (name) => {
+          if (!buckets.has(name)) {
+            throw httpError(404)
+          }
+          buckets.delete(name)
+          deleted.push(`r2:${name}`)
+        }
+      }
+    },
+    kv: {
+      namespaces: {
+        create: async (params) => {
+          for (const namespace of namespaces.values()) {
+            if (namespace.title === params.title) {
+              throw httpError(400)
+            }
+          }
+          const namespace = { id: `kv-${params.title}`, title: params.title }
+          namespaces.set(namespace.id, namespace)
+          return namespace
+        },
+        async *list() {
+          yield* namespaces.values()
+        },
+        delete: async (id) => {
+          if (!namespaces.has(id)) {
+            throw httpError(404)
+          }
+          namespaces.delete(id)
+          deleted.push(`kv:${id}`)
+        }
+      }
+    },
+    d1: {
+      database: {
+        create: async (params) => {
+          for (const database of databases.values()) {
+            if (database.name === params.name) {
+              throw httpError(409)
+            }
+          }
+          const database = { uuid: `d1-${params.name}`, name: params.name }
+          databases.set(database.uuid, database)
+          return database
+        },
+        async *list() {
+          yield* databases.values()
+        },
+        delete: async (id) => {
+          if (!databases.has(id)) {
+            throw httpError(404)
+          }
+          databases.delete(id)
+          deleted.push(`d1:${id}`)
+        }
+      }
+    },
+    queues: {
+      create: async (params) => {
+        for (const queue of queues.values()) {
+          if (queue.queue_name === params.queue_name) {
+            throw httpError(409)
+          }
+        }
+        queueCounter += 1
+        const queue = {
+          queue_id: `queue-${queueCounter}`,
+          queue_name: params.queue_name,
+          retention: params.settings?.message_retention_period
+        }
+        queues.set(queue.queue_id, queue)
+        return queue
+      },
+      async *list() {
+        yield* queues.values()
+      },
+      delete: async (id) => {
+        if (!queues.has(id)) {
+          throw httpError(404)
+        }
+        queues.delete(id)
+        deleted.push(`queue:${id}`)
+      },
+      edit: async (id, params) => {
+        const queue = queues.get(id)
+        if (queue === undefined) {
+          throw httpError(404)
+        }
+        queue.retention = params.settings?.message_retention_period
+      }
+    },
+    hyperdrive: {
+      configs: {
+        create: async (params) => {
+          for (const config of configs.values()) {
+            if (config.name === params.name) {
+              throw httpError(409)
+            }
+          }
+          const config = {
+            id: `hyperdrive-${params.name}`,
+            name: params.name,
+            origin: params.origin
+          }
+          configs.set(config.id, config)
+          return { id: config.id }
+        },
+        async *list() {
+          yield* configs.values()
+        },
+        update: async (id, params) => {
+          const config = configs.get(id)
+          if (config === undefined) {
+            throw httpError(404)
+          }
+          config.origin = params.origin
+        },
+        delete: async (id) => {
+          if (!configs.has(id)) {
+            throw httpError(404)
+          }
+          configs.delete(id)
+          deleted.push(`hyperdrive:${id}`)
+        }
+      }
+    }
+  }
+  return { client, buckets, namespaces, databases, queues, configs, deleted }
+}
+
+export const files = (cwd: string) =>
+  FileStateStore.layer(cwd).pipe(Layer.provideMerge(NodeServices.layer))
+
+export const fileStore = (cwd: string) =>
+  Effect.runPromise(Effect.service(StateStore).pipe(Effect.provide(files(cwd))))
+
+export const d1Store = (options: D1StateOptions) =>
+  Effect.runPromise(Effect.service(StateStore).pipe(Effect.provide(D1StateStore.layer(options))))

@@ -1,0 +1,106 @@
+import { Clock, Context, Effect, Random, Schema } from "effect"
+import { InvalidInput, StateError, StateLocked } from "./errors.ts"
+import type { StateConflict } from "./errors.ts"
+import { stageKeyProblem } from "./stage.ts"
+
+export const StateResource = Schema.Struct({
+  kind: Schema.Literals(["d1", "hyperdrive", "kv", "queue", "r2"]),
+  logicalName: Schema.String,
+  physicalName: Schema.String,
+  /** Empty while `pending` is true. */
+  cloudflareId: Schema.String,
+  propsHash: Schema.String,
+  /** Set before create. Lets a later apply adopt the name. */
+  pending: Schema.optionalKey(Schema.Boolean)
+})
+export type StateResource = typeof StateResource.Type
+
+export const StateResources = Schema.Array(StateResource)
+
+export interface StageKey {
+  readonly app: string
+  readonly stage: string
+}
+
+export interface StateSnapshot {
+  readonly resources: ReadonlyArray<StateResource>
+  /** `undefined` before the first write. */
+  readonly version: string | undefined
+}
+
+export const ClaimedName = Schema.Struct({
+  app: Schema.String,
+  stage: Schema.String,
+  kind: Schema.String,
+  physicalName: Schema.String
+})
+export type ClaimedName = typeof ClaimedName.Type
+
+export interface StateStoreApi {
+  readonly read: (key: StageKey) => Effect.Effect<StateSnapshot, InvalidInput | StateError>
+  /** Fails with `StateConflict` unless the stored version is `expected`. */
+  readonly write: (
+    key: StageKey,
+    resources: ReadonlyArray<StateResource>,
+    expected: string | undefined
+  ) => Effect.Effect<string, InvalidInput | StateError | StateConflict>
+  /** Takes or renews the lock. */
+  readonly lock: (
+    key: StageKey,
+    owner: string,
+    ttlMs: number
+  ) => Effect.Effect<void, InvalidInput | StateError | StateLocked>
+  readonly unlock: (key: StageKey, owner: string) => Effect.Effect<void, InvalidInput | StateError>
+  readonly forceUnlock: (key: StageKey) => Effect.Effect<void, InvalidInput | StateError>
+  /** Names held by other apps and stages in this store. */
+  readonly claimed: (key: StageKey) => Effect.Effect<ReadonlyArray<ClaimedName>, StateError>
+  /** Resources the store itself uses. Stacks cannot declare them. */
+  readonly reserved: ReadonlyArray<{
+    readonly kind: StateResource["kind"]
+    readonly physicalName: string
+  }>
+}
+
+/** Where stage state is kept. Provide `FileStateStore.layer` or `D1StateStore.layer`. */
+export class StateStore extends Context.Service<StateStore, StateStoreApi>()(
+  "@chr33s/effected-cf/StateStore"
+) {}
+
+export const sortResources = (
+  resources: ReadonlyArray<StateResource>
+): ReadonlyArray<StateResource> =>
+  [...resources].sort((left, right) =>
+    `${left.kind}:${left.logicalName}`.localeCompare(`${right.kind}:${right.logicalName}`)
+  )
+
+export const failWith = (message: string) => (cause: unknown) =>
+  new StateError({
+    message: cause instanceof Error ? `${message}: ${cause.message}` : message,
+    cause
+  })
+
+export const lockedError = (key: StageKey, owner: string, expiresAt: number) =>
+  new StateLocked({
+    owner,
+    expiresAt,
+    message: `state for ${key.app}/${key.stage} is locked by ${owner} until ${new Date(expiresAt).toISOString()}`
+  })
+
+export const checkKey = (key: StageKey): Effect.Effect<void, InvalidInput> => {
+  const problem = stageKeyProblem(key)
+  return problem === undefined ? Effect.void : Effect.fail(new InvalidInput({ message: problem }))
+}
+
+export const checkTtl = (ttlMs: number): Effect.Effect<void, InvalidInput> =>
+  Number.isFinite(ttlMs)
+    ? Effect.void
+    : Effect.fail(new InvalidInput({ message: "lock ttl must be a finite number of milliseconds" }))
+
+/** From `Random`, so a seed makes it repeatable. */
+export const randomId = Effect.forEach(Array.from({ length: 16 }), () =>
+  Random.nextIntBetween(0, 255)
+).pipe(Effect.map((bytes) => bytes.map((byte) => byte.toString(16).padStart(2, "0")).join("")))
+
+export const now = Clock.currentTimeMillis
+
+export const decodeResourcesJson = Schema.decodeUnknownEffect(Schema.fromJsonString(StateResources))

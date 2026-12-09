@@ -1,0 +1,231 @@
+import assert from "node:assert/strict"
+import { mkdtemp, readdir } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import { describe, it } from "node:test"
+import { Effect } from "effect"
+import {
+  canonicalProps,
+  parseOrigin,
+  physicalNameProblem,
+  retentionOutOfRange
+} from "../src/canonical.ts"
+import type { Resource } from "../src/resource.ts"
+import type { StateResource } from "../src/state-model.ts"
+import { fileStore } from "./fake-api.ts"
+
+/** Deterministic PRNG (Mulberry32) so property tests are reproducible. */
+const createRng = (seed: number) => {
+  let state = seed >>> 0
+  const next = (): number => {
+    state = (state + 0x6d_2b_79_f5) >>> 0
+    let t = Math.imul(state ^ (state >>> 15), 1 | state)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296
+  }
+  const int = (min: number, max: number): number => Math.floor(next() * (max - min + 1)) + min
+  const pick = <A>(items: ReadonlyArray<A>): A => {
+    const item = items[int(0, items.length - 1)]
+    if (item === undefined) {
+      throw new Error("empty array")
+    }
+    return item
+  }
+  const stringFrom = (alphabet: string, minLen: number, maxLen: number): string => {
+    const length = int(minLen, maxLen)
+    let out = ""
+    for (let index = 0; index < length; index += 1) {
+      out += alphabet[int(0, alphabet.length - 1)] ?? ""
+    }
+    return out
+  }
+  const shuffle = <A>(items: ReadonlyArray<A>): Array<A> => {
+    const copy = [...items]
+    for (let index = copy.length - 1; index > 0; index -= 1) {
+      const swap = int(0, index)
+      const current = copy[index]
+      const target = copy[swap]
+      if (current !== undefined && target !== undefined) {
+        copy[index] = target
+        copy[swap] = current
+      }
+    }
+    return copy
+  }
+  return { next, int, pick, stringFrom, shuffle }
+}
+
+const credentialAlphabet =
+  "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@:/#%?+ -_!"
+const databaseAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789-_ %#"
+const hostAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+const lowerNum = "abcdefghijklmnopqrstuvwxyz0123456789"
+const lowerNumHyphen = "abcdefghijklmnopqrstuvwxyz0123456789-"
+
+describe("canonical properties", () => {
+  it("parseOrigin round-trips percent-encoded credentials, databases, schemes, and ports", () => {
+    const rng = createRng(0x1a_2b_3c_4d)
+    const schemes = ["postgres", "postgresql", "mysql"] as const
+    for (let trial = 0; trial < 200; trial += 1) {
+      const scheme = rng.pick(schemes)
+      const user = rng.stringFrom(credentialAlphabet, 1, 20)
+      const password = rng.stringFrom(credentialAlphabet, 1, 24)
+      const host = `${rng.stringFrom(hostAlphabet, 1, 10)}.internal`
+      const database = rng.stringFrom(databaseAlphabet, 1, 16)
+      const explicitPort = rng.int(0, 1) === 1
+      const port = explicitPort ? rng.int(1, 65_535) : scheme === "mysql" ? 3306 : 5432
+      const portPart = explicitPort ? `:${port}` : ""
+      const url = `${scheme}://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${host}${portPart}/${encodeURIComponent(database)}`
+      const parsed = parseOrigin(url)
+      assert.deepEqual(parsed, {
+        scheme,
+        user,
+        password,
+        host,
+        port,
+        database
+      })
+    }
+  })
+
+  it("parseOrigin rejects malformed percent-encoding, invalid ports, and unsupported schemes", () => {
+    assert.equal(parseOrigin("postgres://user:bad%ZZ@db.internal:5432/app"), undefined)
+    assert.equal(parseOrigin("postgres://user:pass@db.internal:0/app"), undefined)
+    assert.equal(parseOrigin("postgres://user:pass@db.internal:65536/app"), undefined)
+    assert.equal(parseOrigin("http://user:pass@db.internal:5432/app"), undefined)
+    assert.equal(parseOrigin("postgres://user:pass@db.internal:5432/a/b"), undefined)
+    assert.deepEqual(parseOrigin("mysql://u:p@db.internal/mydb")?.port, 3306)
+  })
+
+  it("canonicalProps is invariant under key permutation at arbitrary nesting", () => {
+    const rng = createRng(0x55_aa_12_34)
+    const keys = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"]
+    for (let trial = 0; trial < 100; trial += 1) {
+      const entries = keys.map((key) => [key, rng.int(0, 1000)] as const)
+      const nestedEntries = keys.map((key) => [key, rng.stringFrom(lowerNum, 1, 6)] as const)
+      const makeProps = () => {
+        const inner: Record<string, string> = {}
+        const outer: Record<string, number | Record<string, string>> = {}
+        for (const [k, v] of rng.shuffle(nestedEntries)) {
+          inner[k] = v
+        }
+        for (const [k, v] of rng.shuffle(entries)) {
+          outer[k] = v
+        }
+        outer["nested"] = inner
+        return outer
+      }
+      const left: Resource = {
+        kind: "worker",
+        logicalName: "Api",
+        physicalName: "api-dev",
+        props: makeProps()
+      }
+      const right: Resource = {
+        kind: "worker",
+        logicalName: "Api",
+        physicalName: "api-dev",
+        props: makeProps()
+      }
+      assert.equal(canonicalProps(left), canonicalProps(right))
+    }
+  })
+
+  it("physicalNameProblem accepts all valid R2 and DNS names and rejects invalid ones", () => {
+    const rng = createRng(0x99_88_77_66)
+    for (let trial = 0; trial < 200; trial += 1) {
+      const middleLen = rng.int(1, 61)
+      const validR2 =
+        rng.stringFrom(lowerNum, 1, 1) +
+        rng.stringFrom(lowerNumHyphen, middleLen, middleLen) +
+        rng.stringFrom(lowerNum, 1, 1)
+      assert.equal(physicalNameProblem("r2", validR2), undefined, validR2)
+      assert.equal(physicalNameProblem("queue", validR2), undefined, validR2)
+      assert.equal(physicalNameProblem("hyperdrive", validR2), undefined, validR2)
+      assert.equal(physicalNameProblem("worker", validR2), undefined, validR2)
+    }
+
+    for (let trial = 0; trial < 50; trial += 1) {
+      const short = rng.stringFrom(lowerNum, 1, 2)
+      assert.notEqual(physicalNameProblem("r2", short), undefined)
+      assert.equal(physicalNameProblem("queue", short), undefined)
+      assert.equal(physicalNameProblem("worker", short), undefined)
+
+      const leadingHyphen = `-${rng.stringFrom(lowerNum, 2, 10)}`
+      assert.notEqual(physicalNameProblem("r2", leadingHyphen), undefined)
+      assert.notEqual(physicalNameProblem("queue", leadingHyphen), undefined)
+
+      const trailingHyphen = `${rng.stringFrom(lowerNum, 2, 10)}-`
+      assert.notEqual(physicalNameProblem("r2", trailingHyphen), undefined)
+      assert.notEqual(physicalNameProblem("worker", trailingHyphen), undefined)
+
+      const tooLong = rng.stringFrom(lowerNum, 64, 70)
+      assert.notEqual(physicalNameProblem("r2", tooLong), undefined)
+      assert.notEqual(physicalNameProblem("hyperdrive", tooLong), undefined)
+    }
+  })
+
+  it("retentionOutOfRange accepts integers in [60, 1_209_600] and rejects everything else", () => {
+    const rng = createRng(0x42_42_42_42)
+    assert.equal(retentionOutOfRange(60), false)
+    assert.equal(retentionOutOfRange(1_209_600), false)
+    assert.equal(retentionOutOfRange(59), true)
+    assert.equal(retentionOutOfRange(1_209_601), true)
+    assert.equal(retentionOutOfRange(Number.NaN), true)
+    assert.equal(retentionOutOfRange(Number.POSITIVE_INFINITY), true)
+    assert.equal(retentionOutOfRange(Number.NEGATIVE_INFINITY), true)
+
+    for (let trial = 0; trial < 200; trial += 1) {
+      const valid = rng.int(60, 1_209_600)
+      assert.equal(retentionOutOfRange(valid), false)
+      assert.equal(retentionOutOfRange(valid + 0.5), true)
+      const tooLow = rng.int(-10_000, 59)
+      assert.equal(retentionOutOfRange(tooLow), true)
+      const tooHigh = rng.int(1_209_601, 5_000_000)
+      assert.equal(retentionOutOfRange(tooHigh), true)
+    }
+  })
+
+  it("the file store round-trips arbitrary resource sets in deterministic order", async () => {
+    const rng = createRng(0xde_ad_be_ef)
+    const kinds = ["d1", "hyperdrive", "kv", "queue", "r2"] as const
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-prop-"))
+    const store = await fileStore(cwd)
+    const key = { app: "shop", stage: "staging" }
+    let version: string | undefined
+
+    for (let trial = 0; trial < 25; trial += 1) {
+      const count = rng.int(0, 12)
+      const seen = new Set<string>()
+      const resources: Array<StateResource> = []
+      for (let index = 0; index < count; index += 1) {
+        const kind = rng.pick(kinds)
+        const logicalName = `Res${rng.int(0, 99)}`
+        const key = `${kind}:${logicalName}`
+        if (seen.has(key)) {
+          continue
+        }
+        seen.add(key)
+        resources.push({
+          kind,
+          logicalName,
+          physicalName: `${logicalName.toLowerCase()}-staging`,
+          cloudflareId: `id-${index}`,
+          propsHash: "{}"
+        })
+      }
+
+      const shuffled = rng.shuffle(resources)
+      version = await Effect.runPromise(store.write(key, shuffled, version))
+      const loaded = await Effect.runPromise(store.read(key))
+
+      const expected = [...resources].sort((left, right) =>
+        `${left.kind}:${left.logicalName}`.localeCompare(`${right.kind}:${right.logicalName}`)
+      )
+      assert.deepEqual(loaded, { resources: expected, version })
+    }
+
+    const files = await readdir(path.join(cwd, ".effected-cf", "shop"))
+    assert.deepEqual(files, ["staging.json"])
+  })
+})
