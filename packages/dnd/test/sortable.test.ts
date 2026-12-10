@@ -1,18 +1,27 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
-import { HtmlCommand } from "@effect/ui/html"
-import { HtmlLocator, HtmlScene } from "@effect/ui/html/testing"
-import { Locator } from "@effect/ui/testing"
-import { Effect, Option } from "effect"
+import { Effect, Layer, Option, Predicate, Schema } from "effect"
+import type { Scope } from "effect"
+import { TestClock } from "effect/testing"
+import { UiSchema } from "effect/ui"
+import { Html, HtmlCommand } from "effect/ui/html"
+import { HtmlLocator, HtmlPlay, HtmlScene } from "effect/ui/html/testing"
+import { DirectionProvider } from "effect/ui/kit"
+import { Locator, Story, TestHost } from "effect/ui/testing"
 import {
+  DndItemSchema,
   ScrollTo,
   Sortable,
+  SortableAnnouncement,
   SortableEvents,
+  SortableMessage,
   TouchSensor,
   createSortable,
-  defaultScreenReaderInstructions
+  defaultScreenReaderInstructions,
+  idleDrag,
+  reorderMultiple
 } from "../src/index.ts"
-import type { SortableItem } from "../src/index.ts"
+import type { SortableComponent, SortableItem, SortableParts, SortableProps } from "../src/index.ts"
 
 const sampleItems: ReadonlyArray<SortableItem> = [
   { id: "alpha", label: "Alpha", description: "First item" },
@@ -48,87 +57,172 @@ const pointer = (x: number, y: number, pointerType: "mouse" | "touch" = "mouse")
 
 const byId = (id: string) => Locator.attr("data-id", id)
 const overlayLocator = Locator.attr("data-overlay", "true")
+const rootLocator = Locator.attr("data-axis")
 
-describe("Sortable component", () => {
-  it("renders seed items with accessible labels, descriptions, and aria-describedby instructions", () => {
-    Effect.gen(function* () {
-      const s = yield* HtmlScene.make(Sortable, {
-        items: sampleItems,
-        ariaLabel: "Backlog"
+/** How a consumer might phrase the status, in its own language. */
+const phrase = (
+  announcement: SortableAnnouncement | undefined,
+  label: (id: string) => string
+): string =>
+  announcement === undefined
+    ? ""
+    : SortableAnnouncement.match(announcement, {
+        PickedUp: ({ count, id, position }) =>
+          `Picked up ${label(id)}. Position ${position} of ${count}.`,
+        Moved: ({ count, id, position }) =>
+          `${label(id)} moved to position ${position} of ${count}.`,
+        Dropped: ({ count, id, position }) =>
+          `Dropped ${label(id)} at position ${position} of ${count}.`,
+        Cancelled: ({ count, id, position }) =>
+          `Cancelled dragging ${label(id)}. Returned to position ${position} of ${count}.`
       })
 
-      s.expect(HtmlLocator.role("list", { name: "Backlog" })).toExist()
+/** A consumer's closure: the parts applied to its own markup. */
+const draw = <Msg>(sortable: SortableParts, h: Html.H<Msg>, handle = false) => {
+  const label = (id: string) => sortable.visible.find((item) => item.id === id)?.label ?? id
+  return sortable.root(h.div).children(
+    sortable.list(h.ul.attr("aria-label", "Tasks")).children(
+      sortable.visible.map((item) =>
+        sortable
+          .item({ element: h.li, id: item.id })
+          .children(
+            handle &&
+              sortable
+                .handle({ element: h.button, id: item.id })
+                .attr("aria-label", `Drag ${item.label}`)
+                .children("⋮⋮"),
+            h.span.children(item.label),
+            item.description !== undefined && h.span.children(item.description)
+          )
+      ),
+      sortable.overlayVisible &&
+        sortable.active !== undefined &&
+        sortable
+          .overlay(h.div)
+          .children(
+            sortable.active.label,
+            sortable.count > 1 && sortable.badge(h.span).children(String(sortable.count))
+          )
+    ),
+    sortable.description(h.div).children(defaultScreenReaderInstructions),
+    sortable.status(h.div).children(phrase(sortable.announcement, label))
+  )
+}
+
+const scene = (component: SortableComponent, props: SortableProps, handle = false) =>
+  HtmlScene.make(component, props, {
+    elements: Html,
+    view: (sortable, h) => draw(sortable, h, handle)
+  })
+
+// A parent that owns the order and applies `Reordered`.
+const TaskListMessage = UiSchema.TaggedEnum({
+  ReorderedTasks: {
+    from: Schema.Finite,
+    to: Schema.Finite,
+    indices: Schema.Array(Schema.Finite)
+  }
+})
+
+const makeTaskList = (component: SortableComponent) =>
+  Html.component({
+    name: "TaskList",
+    model: Schema.Struct({ tasks: Schema.Array(DndItemSchema) }),
+    message: TaskListMessage
+  }).make({
+    init: () => ({ tasks: sampleItems }),
+    update: {
+      ReorderedTasks: ($, { from, indices, to }) =>
+        $.evolve({ tasks: (tasks) => reorderMultiple(tasks, indices, from, to) })
+    },
+    view: (h, model) =>
+      component(h, {
+        props: { items: model.tasks },
+        onEmit: (event) =>
+          Predicate.isTagged(event, "Reordered")
+            ? TaskListMessage.ReorderedTasks({
+                from: event.from,
+                to: event.to,
+                indices: event.indices
+              })
+            : undefined,
+        view: (sortable) => draw(sortable, h)
+      })
+  })
+
+const runPlay = <A, E>(effect: Effect.Effect<A, E, TestHost.TestHost | Scope.Scope>) =>
+  effect.pipe(
+    Effect.scoped,
+    Effect.provide(TestClock.layer().pipe(Layer.provideMerge(TestHost.layer()))),
+    Effect.runPromise
+  )
+
+describe("Sortable component", () => {
+  it("applies item, list, description and status parts to the consumer's markup", () => {
+    Effect.gen(function* () {
+      const s = yield* scene(Sortable, { items: sampleItems })
+
+      s.expect(HtmlLocator.role("list", { name: "Tasks" })).toExist()
       s.expect(byId("alpha")).toHaveText("AlphaFirst item")
-      s.expect(byId("alpha")).toHaveAttribute("aria-describedby", "Sortable-instructions")
-      s.expect(Locator.attr("id", "Sortable-instructions")).toHaveText(
-        defaultScreenReaderInstructions
-      )
-      s.expect(byId("beta")).toHaveText("BetaSecond item")
+      s.expect(byId("alpha")).toHaveAttribute("aria-roledescription", "sortable")
+      s.expect(byId("alpha")).toHaveAttribute("tabindex", "0")
       s.expect(byId("gamma")).toHaveText("Gamma")
+      const describedBy = s.get(byId("alpha")).attrs?.["aria-describedby"]
+      assert.ok(describedBy !== undefined && describedBy !== "")
+      s.expect(Locator.attr("id", describedBy)).toHaveText(defaultScreenReaderInstructions)
+      s.expect(HtmlLocator.role("status")).toHaveAttribute("aria-live", "polite")
     }).pipe(Effect.scoped, Effect.runSync)
   })
 
-  it("reorders via pointer drag with measured boxes and emits lifecycle events", () => {
+  it("asks the parent to reorder after a pointer drag, and leaves the order to it", () => {
     Effect.gen(function* () {
-      const s = yield* HtmlScene.make(Sortable, {
-        items: sampleItems,
-        ariaLabel: "Tasks"
-      })
-
+      const s = yield* scene(Sortable, { items: sampleItems })
       const first = byId("alpha")
 
       s.fire(first, "pointerdown", pointer(20, 20))
-        .emitted(SortableEvents.DragPending({ id: "alpha", index: 0, sensor: "pointer" }))
+        .emitted(SortableEvents.HeldItem({ id: "alpha", index: 0, sensor: "pointer" }))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[0]))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[1]))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[2]))
 
       s.fire(first, "pointermove", pointer(20, 100))
-        .emitted(SortableEvents.DragStarted({ id: "alpha", index: 0, input: "pointer" }))
-        .emitted(SortableEvents.DragMoved({ id: "alpha", from: 0, over: 1 }))
+        .emitted(SortableEvents.StartedDrag({ id: "alpha", index: 0, input: "pointer" }))
+        .emitted(SortableEvents.MovedOver({ id: "alpha", from: 0, over: 1 }))
 
-      s.expect(overlayLocator)
-        .toExist()
-        .expect(overlayLocator)
-        .toHaveAttribute("aria-hidden", "true")
-        .expect(overlayLocator)
-        .toHaveStyle({
-          top: "0px",
-          left: "10px",
-          width: "240px",
-          height: "48px",
-          "--dnd-translate": "0px 80px"
-        })
-
+      s.expect(overlayLocator).toHaveAttribute("aria-hidden", "true")
+      s.expect(overlayLocator).toHaveText("Alpha")
+      s.expect(overlayLocator).toHaveStyle({
+        top: "0px",
+        left: "10px",
+        width: "240px",
+        height: "48px",
+        "--dnd-translate": "0px 80px"
+      })
       s.expect(first).toHaveAttribute("data-placeholder", "true")
+      s.expect(rootLocator).toHaveAttribute("data-phase", "dragging")
 
       s.fire(first, "pointerup", { ...pointer(20, 100), buttons: 0 })
         .resolve(HtmlCommand.WaitForAnimations, { found: true })
-        .emitted(
-          SortableEvents.DragEnded({
-            items: [sampleItems[1]!, sampleItems[0]!, sampleItems[2]!],
-            id: "alpha",
-            from: 0,
-            to: 1,
-            moved: true
-          })
-        )
+        .emitted(SortableEvents.Dropped({ id: "alpha", from: 0, to: 1 }))
+        .emitted(SortableEvents.Reordered({ from: 0, to: 1, indices: [0] }))
 
       s.expect(overlayLocator).toBeAbsent()
       s.expect(HtmlLocator.role("status")).toHaveText("Dropped Alpha at position 2 of 3.")
+      // The parent hasn't applied the reorder, so the rows keep its order.
+      assert.deepStrictEqual(
+        s.all(Locator.attr("data-id")).map((node) => node.attrs?.["data-id"]),
+        ["alpha", "beta", "gamma"]
+      )
     }).pipe(Effect.scoped, Effect.runSync)
   })
 
   it("reorders via keyboard with Space, ArrowDown, End, and restores focus on drop", () => {
     Effect.gen(function* () {
-      const s = yield* HtmlScene.make(Sortable, {
-        items: sampleItems
-      })
-
+      const s = yield* scene(Sortable, { items: sampleItems })
       const first = byId("alpha")
 
       s.keydown(first, " ")
-        .emitted(SortableEvents.DragStarted({ id: "alpha", index: 0, input: "keyboard" }))
+        .emitted(SortableEvents.StartedDrag({ id: "alpha", index: 0, input: "keyboard" }))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[0]))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[1]))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[2]))
@@ -136,48 +230,38 @@ describe("Sortable component", () => {
       s.expect(HtmlLocator.role("status")).toHaveText("Picked up Alpha. Position 1 of 3.")
 
       s.keydown(first, "ArrowDown")
-        .emitted(SortableEvents.DragMoved({ id: "alpha", from: 0, over: 1 }))
+        .emitted(SortableEvents.MovedOver({ id: "alpha", from: 0, over: 1 }))
         .resolve(HtmlCommand.ScrollIntoView, { found: true })
 
       s.keydown(first, "End")
-        .emitted(SortableEvents.DragMoved({ id: "alpha", from: 0, over: 2 }))
+        .emitted(SortableEvents.MovedOver({ id: "alpha", from: 0, over: 2 }))
         .resolve(HtmlCommand.ScrollIntoView, { found: true })
 
       s.keydown(first, " ")
         .resolve(HtmlCommand.WaitForAnimations, { found: true })
-        .emitted(
-          SortableEvents.DragEnded({
-            items: [sampleItems[1]!, sampleItems[2]!, sampleItems[0]!],
-            id: "alpha",
-            from: 0,
-            to: 2,
-            moved: true
-          })
-        )
+        .emitted(SortableEvents.Dropped({ id: "alpha", from: 0, to: 2 }))
+        .emitted(SortableEvents.Reordered({ from: 0, to: 2, indices: [0] }))
         .resolve(HtmlCommand.Focus, { found: true })
     }).pipe(Effect.scoped, Effect.runSync)
   })
 
-  it("cancels an active drag on Escape without reordering", () => {
+  it("cancels an active drag on Escape without asking for a reorder", () => {
     Effect.gen(function* () {
-      const s = yield* HtmlScene.make(Sortable, {
-        items: sampleItems
-      })
-
+      const s = yield* scene(Sortable, { items: sampleItems })
       const first = byId("alpha")
 
       s.keydown(first, " ")
-        .emitted(SortableEvents.DragStarted({ id: "alpha", index: 0, input: "keyboard" }))
+        .emitted(SortableEvents.StartedDrag({ id: "alpha", index: 0, input: "keyboard" }))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[0]))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[1]))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[2]))
 
       s.keydown(first, "ArrowDown")
-        .emitted(SortableEvents.DragMoved({ id: "alpha", from: 0, over: 1 }))
+        .emitted(SortableEvents.MovedOver({ id: "alpha", from: 0, over: 1 }))
         .resolve(HtmlCommand.ScrollIntoView, { found: true })
 
       s.keydown(first, "Escape")
-        .emitted(SortableEvents.DragCancelled({ id: "alpha", index: 0 }))
+        .emitted(SortableEvents.CancelledDrag({ id: "alpha", index: 0 }))
         .resolve(HtmlCommand.WaitForAnimations, { found: true })
 
       s.expect(overlayLocator).toBeAbsent()
@@ -187,36 +271,43 @@ describe("Sortable component", () => {
     }).pipe(Effect.scoped, Effect.runSync)
   })
 
-  it("supports horizontal axis with ArrowRight and ArrowLeft", () => {
+  it("supports a horizontal axis, swapped right to left under a DirectionProvider", () => {
     Effect.gen(function* () {
-      const s = yield* HtmlScene.make(Sortable, {
+      const s = yield* scene(Sortable, {
         items: sampleItems,
         axis: "horizontal",
         fallbackStride: 100
       })
-
-      const root = Locator.className("effected-dnd")
-      s.expect(root).toHaveAttribute("data-axis", "horizontal")
+      s.expect(rootLocator).toHaveAttribute("data-axis", "horizontal")
 
       const first = byId("alpha")
       s.keydown(first, " ")
-        .emitted(SortableEvents.DragStarted({ id: "alpha", index: 0, input: "keyboard" }))
+        .emitted(SortableEvents.StartedDrag({ id: "alpha", index: 0, input: "keyboard" }))
         .resolve(HtmlCommand.Measure, Option.none())
         .resolve(HtmlCommand.Measure, Option.none())
         .resolve(HtmlCommand.Measure, Option.none())
 
       s.keydown(first, "ArrowRight")
-        .emitted(SortableEvents.DragMoved({ id: "alpha", from: 0, over: 1 }))
+        .emitted(SortableEvents.MovedOver({ id: "alpha", from: 0, over: 1 }))
         .resolve(HtmlCommand.ScrollIntoView, { found: true })
 
       s.expect(first).toHaveStyle({ "--dnd-shift": "100px 0" })
       s.expect(byId("beta")).toHaveStyle({ "--dnd-shift": "-100px 0" })
+
+      // Right to left, ArrowLeft moves forward.
+      s.shared(DirectionProvider, { direction: "rtl" })
+      s.keydown(first, "ArrowLeft")
+        .emitted(SortableEvents.MovedOver({ id: "alpha", from: 0, over: 2 }))
+        .resolve(HtmlCommand.ScrollIntoView, { found: true })
+      s.keydown(first, "Escape")
+        .emitted(SortableEvents.CancelledDrag({ id: "alpha", index: 0 }))
+        .resolve(HtmlCommand.WaitForAnimations, { found: true })
     }).pipe(Effect.scoped, Effect.runSync)
   })
 
   it("prevents dragging when the list or individual item is disabled", () => {
     Effect.gen(function* () {
-      const s = yield* HtmlScene.make(Sortable, {
+      const s = yield* scene(Sortable, {
         items: [
           { id: "locked", label: "Locked", disabled: true },
           { id: "open", label: "Open" }
@@ -226,46 +317,44 @@ describe("Sortable component", () => {
       const locked = byId("locked")
       s.expect(locked).toHaveAttribute("aria-disabled", "true")
       s.keydown(locked, " ").expectIgnored()
-      s.expect(Locator.className("effected-dnd")).toHaveAttribute("data-phase", "idle")
+      s.expect(rootLocator).toHaveAttribute("data-phase", "idle")
     }).pipe(Effect.scoped, Effect.runSync)
 
     Effect.gen(function* () {
-      const s = yield* HtmlScene.make(Sortable, {
-        items: sampleItems,
-        disabled: true
-      })
-
-      const first = byId("alpha")
-      s.fire(first, "pointerdown", pointer(10, 10)).expectIgnored()
-      s.expect(Locator.className("effected-dnd")).toHaveAttribute("data-phase", "idle")
+      const s = yield* scene(Sortable, { items: sampleItems, disabled: true })
+      s.fire(byId("alpha"), "pointerdown", pointer(10, 10)).expectIgnored()
+      s.expect(rootLocator).toHaveAttribute("data-phase", "idle")
     }).pipe(Effect.scoped, Effect.runSync)
   })
 
-  it("supports drag handles, controlled items sync, multi-select badge, and feedback modes", () => {
+  it("supports drag handles, a multi-select batch reorder, feedback modes and new items from the parent", () => {
     Effect.gen(function* () {
-      const s = yield* HtmlScene.make(Sortable, {
-        items: sampleItems,
-        controlled: true,
-        handle: true,
-        selectedIds: ["alpha", "beta"],
-        feedback: "clone",
-        portalOverlay: true
-      })
+      const s = yield* scene(
+        Sortable,
+        {
+          items: sampleItems,
+          handle: true,
+          selectedIds: ["alpha", "beta"],
+          feedback: "clone",
+          portalOverlay: true
+        },
+        true
+      )
 
-      // Row itself is not focusable/draggable when `handle: true`
+      // The row itself is not focusable or draggable with `handle: true`.
       s.expect(byId("alpha")).toHaveAttribute("tabindex", false)
 
-      // Handle activates the drag and overlay renders multi-item badge
       const handle = Locator.inside(byId("alpha"), Locator.attr("data-handle", "true"))
+      s.expect(handle).toHaveAttribute("type", "button")
       s.fire(handle, "pointerdown", pointer(10, 10))
-        .emitted(SortableEvents.DragPending({ id: "alpha", index: 0, sensor: "pointer" }))
+        .emitted(SortableEvents.HeldItem({ id: "alpha", index: 0, sensor: "pointer" }))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[0]))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[1]))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[2]))
 
       s.fire(handle, "pointermove", pointer(10, 160))
-        .emitted(SortableEvents.DragStarted({ id: "alpha", index: 0, input: "pointer" }))
-        .emitted(SortableEvents.DragMoved({ id: "alpha", from: 0, over: 2 }))
+        .emitted(SortableEvents.StartedDrag({ id: "alpha", index: 0, input: "pointer" }))
+        .emitted(SortableEvents.MovedOver({ id: "alpha", from: 0, over: 2 }))
 
       s.expect(overlayLocator).toHaveAttribute("popover", "manual")
       s.expect(Locator.attr("data-badge", "true")).toHaveText("2")
@@ -273,115 +362,107 @@ describe("Sortable component", () => {
 
       s.fire(handle, "pointerup", { ...pointer(10, 160), buttons: 0 })
         .resolve(HtmlCommand.WaitForAnimations, { found: true })
-        .emitted(
-          SortableEvents.DragEnded({
-            items: [sampleItems[2]!, sampleItems[0]!, sampleItems[1]!],
-            id: "alpha",
-            from: 0,
-            to: 2,
-            moved: true
-          })
-        )
+        .emitted(SortableEvents.Dropped({ id: "alpha", from: 0, to: 2 }))
+        .emitted(SortableEvents.Reordered({ from: 0, to: 2, indices: [0, 1] }))
+      assert.deepStrictEqual(
+        reorderMultiple(sampleItems, [0, 1], 0, 2).map((item) => item.id),
+        ["gamma", "alpha", "beta"]
+      )
 
-      // Controlled prop update syncs externally (including cycling B -> A -> B)
-      const listB = [{ id: "delta", label: "Delta" }]
-      s.props({
-        items: listB,
-        controlled: true,
-        handle: true
-      })
+      // The parent's next items show as they are, with no copy kept inside.
+      s.props({ items: [{ id: "delta", label: "Delta" }], handle: true })
       s.expect(byId("delta")).toHaveText("⋮⋮Delta")
-
-      // Cycling back to original list A still updates cleanly
-      s.props({
-        items: sampleItems,
-        controlled: true,
-        handle: true
-      })
+      s.props({ items: sampleItems, handle: true })
       s.expect(byId("alpha")).toExist()
       s.expect(byId("delta")).toBeAbsent()
 
-      // Keyboard drop on a handle-mode list restores focus to the handle button
+      // A keyboard drop on a handle restores focus to the handle.
       const alphaHandle = Locator.inside(byId("alpha"), Locator.attr("data-handle", "true"))
       s.keydown(alphaHandle, " ")
-        .emitted(SortableEvents.DragStarted({ id: "alpha", index: 0, input: "keyboard" }))
+        .emitted(SortableEvents.StartedDrag({ id: "alpha", index: 0, input: "keyboard" }))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[0]))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[1]))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[2]))
 
       s.keydown(alphaHandle, "ArrowDown")
-        .emitted(SortableEvents.DragMoved({ id: "alpha", from: 0, over: 1 }))
+        .emitted(SortableEvents.MovedOver({ id: "alpha", from: 0, over: 1 }))
         .resolve(HtmlCommand.ScrollIntoView, { found: true })
 
       s.keydown(alphaHandle, " ")
         .resolve(HtmlCommand.WaitForAnimations, { found: true })
-        .emitted(
-          SortableEvents.DragEnded({
-            items: [sampleItems[1]!, sampleItems[0]!, sampleItems[2]!],
-            id: "alpha",
-            from: 0,
-            to: 1,
-            moved: true
-          })
-        )
+        .emitted(SortableEvents.Dropped({ id: "alpha", from: 0, to: 1 }))
+        .emitted(SortableEvents.Reordered({ from: 0, to: 1, indices: [0] }))
         .resolve(HtmlCommand.Focus, { found: true })
+    }).pipe(Effect.scoped, Effect.runSync)
+  })
+
+  it("ends a drag whose items the parent changed under it", () => {
+    Effect.gen(function* () {
+      const s = yield* scene(Sortable, { items: sampleItems })
+
+      s.keydown(byId("beta"), " ")
+        .emitted(SortableEvents.StartedDrag({ id: "beta", index: 1, input: "keyboard" }))
+        .resolve(HtmlCommand.Measure, Option.some(sampleRects[0]))
+        .resolve(HtmlCommand.Measure, Option.some(sampleRects[1]))
+        .resolve(HtmlCommand.Measure, Option.some(sampleRects[2]))
+
+      // `alpha` is removed: index 1 is now `gamma`, so the session can't go on.
+      s.props({ items: [sampleItems[1]!, sampleItems[2]!] })
+      s.expect(rootLocator).toHaveAttribute("data-phase", "idle")
+      assert.ok(s.current.subscriptions().includes("changedProps"))
+      s.subscription("changedProps", SortableMessage.ChangedProps()).emitted(
+        SortableEvents.CancelledDrag({ id: "beta", index: 1 })
+      )
+      assert.ok(!s.current.subscriptions().includes("changedProps"))
     }).pipe(Effect.scoped, Effect.runSync)
   })
 
   it("supports feedback: move in-place dragging and auto-scroll DOM commands", () => {
     Effect.gen(function* () {
-      const s = yield* HtmlScene.make(Sortable, {
-        items: sampleItems,
-        feedback: "move",
-        autoScroll: true
-      })
+      const s = yield* scene(Sortable, { items: sampleItems, feedback: "move", autoScroll: true })
 
       const first = byId("alpha")
       s.fire(first, "pointerdown", pointer(20, 20))
-        .emitted(SortableEvents.DragPending({ id: "alpha", index: 0, sensor: "pointer" }))
+        .emitted(SortableEvents.HeldItem({ id: "alpha", index: 0, sensor: "pointer" }))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[0]))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[1]))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[2]))
         .resolve(HtmlCommand.Measure, Option.some(rect(0, 0, 260, 120)))
 
       s.fire(first, "pointermove", pointer(20, 110))
-        .emitted(SortableEvents.DragStarted({ id: "alpha", index: 0, input: "pointer" }))
-        .emitted(SortableEvents.DragMoved({ id: "alpha", from: 0, over: 1 }))
+        .emitted(SortableEvents.StartedDrag({ id: "alpha", index: 0, input: "pointer" }))
+        .emitted(SortableEvents.MovedOver({ id: "alpha", from: 0, over: 1 }))
 
       s.expect(overlayLocator).toBeAbsent()
       s.expect(first).toHaveAttribute("class", /effected-dnd-moving-item/)
       s.expect(first).toHaveStyle({ "--dnd-shift": "0px 90px" })
 
-      // AutoScroll animation frame near bottom edge triggers ScrollTo DOM command
+      // An animation frame near the bottom edge scrolls the list.
       s.frame(16).resolve(ScrollTo, { found: true })
     }).pipe(Effect.scoped, Effect.runSync)
   })
 
-  it("supports 2D grid sorting, onBeforeDragStart cancellation, virtualization, and TouchSensor delay", () => {
+  it("supports 2D grid sorting, onBeforeDragStart cancellation, and virtualization", () => {
     const Guarded = createSortable({
       name: "Guarded",
       onBeforeDragStart: ({ index }) => index !== 0
     })
 
     Effect.gen(function* () {
-      const s = yield* HtmlScene.make(Guarded, {
-        items: sampleItems,
-        axis: "both"
-      })
-
+      const s = yield* scene(Guarded, { items: sampleItems, axis: "both" })
       s.fire(byId("alpha"), "pointerdown", pointer(10, 10)).emitted(
-        SortableEvents.DragAborted({ id: "alpha", index: 0, reason: "beforeDragStart" })
+        SortableEvents.AbortedDrag({ id: "alpha", index: 0, reason: "beforeDragStart" })
       )
-      s.expect(Locator.className("effected-dnd")).toHaveAttribute("data-axis", "both")
+      s.expect(rootLocator).toHaveAttribute("data-axis", "both")
     }).pipe(Effect.scoped, Effect.runSync)
 
-    // Virtualized list renders only the visible slice + overscan and still completes drag
+    // A virtualized list renders only the visible slice and overscan, and still drags.
     const manyItems: ReadonlyArray<SortableItem> = Array.from({ length: 50 }, (_, i) => ({
       id: `row-${i}`,
       label: `Row ${i}`
     }))
     Effect.gen(function* () {
-      const s = yield* HtmlScene.make(Sortable, {
+      const s = yield* scene(Sortable, {
         items: manyItems,
         virtualItemHeight: 40,
         virtualViewportHeight: 120,
@@ -394,72 +475,154 @@ describe("Sortable component", () => {
       s.expect(byId("row-20")).toBeAbsent()
 
       s.fire(byId("row-0"), "pointerdown", pointer(10, 10))
-        .emitted(SortableEvents.DragPending({ id: "row-0", index: 0, sensor: "pointer" }))
+        .emitted(SortableEvents.HeldItem({ id: "row-0", index: 0, sensor: "pointer" }))
         .resolve(HtmlCommand.Measure, Option.some(rect(0, 0, 200, 40)))
         .resolve(HtmlCommand.Measure, Option.some(rect(40, 0, 200, 40)))
         .resolve(HtmlCommand.Measure, Option.some(rect(80, 0, 200, 40)))
         .resolve(HtmlCommand.Measure, Option.some(rect(120, 0, 200, 40)))
 
       s.fire(byId("row-0"), "pointermove", pointer(10, 90))
-        .emitted(SortableEvents.DragStarted({ id: "row-0", index: 0, input: "pointer" }))
-        .emitted(SortableEvents.DragMoved({ id: "row-0", from: 0, over: 1 }))
-    }).pipe(Effect.scoped, Effect.runSync)
-
-    // TouchSensor delay constraint emits DragPending then activates after delay
-    const TouchSortable = createSortable({
-      name: "TouchSortable",
-      sensors: [TouchSensor({ activationConstraint: { delay: 200, tolerance: 5 } })]
-    })
-    Effect.gen(function* () {
-      const s = yield* HtmlScene.make(TouchSortable, { items: sampleItems })
-      s.fire(byId("alpha"), "pointerdown", pointer(10, 10, "touch"))
-        .emitted(SortableEvents.DragPending({ id: "alpha", index: 0, sensor: "touch" }))
-        .resolve(HtmlCommand.Measure, Option.some(sampleRects[0]))
-        .resolve(HtmlCommand.Measure, Option.some(sampleRects[1]))
-        .resolve(HtmlCommand.Measure, Option.some(sampleRects[2]))
-      assert.ok(true)
+        .emitted(SortableEvents.StartedDrag({ id: "row-0", index: 0, input: "pointer" }))
+        .emitted(SortableEvents.MovedOver({ id: "row-0", from: 0, over: 1 }))
     }).pipe(Effect.scoped, Effect.runSync)
   })
 
-  it("supports createSortable with custom renderer, classPrefix, announcements, and lockAxis prop", () => {
-    const CustomSortable = createSortable({
-      name: "CustomSortable",
-      classPrefix: "board",
-      renderItem: (h, item, ctx) =>
-        h.strong
-          .class("custom-card")
-          .attr("data-index", String(ctx.index))
-          .children(`[${item.id}] ${item.label}`),
-      announcements: {
-        onDragStart: (item) => `Lifted ${item.label}`
+  it("moves the virtual window as the list scrolls between drags", () => {
+    Effect.gen(function* () {
+      const s = yield* scene(Sortable, {
+        items: Array.from({ length: 20 }, (_, i) => ({ id: `row-${i}`, label: `Row ${i}` })),
+        virtualItemHeight: 40,
+        virtualViewportHeight: 80,
+        virtualOverscan: 0
+      })
+      const list = Locator.attr("data-virtualized", "true")
+      s.expect(list).toHaveAttribute("data-virtual-start", "0")
+      s.fire(list, "scroll", { top: 200, left: 0 })
+      s.expect(list).toHaveAttribute("data-virtual-start", "5")
+      s.expect(byId("row-5")).toExist()
+      s.expect(byId("row-0")).toBeAbsent()
+    }).pipe(Effect.scoped, Effect.runSync)
+  })
+
+  it("moves a keyboard drag down a grid with the default sensors", () => {
+    const grid = Array.from({ length: 4 }, (_, i) => ({ id: `cell-${i}`, label: `Cell ${i}` }))
+    Effect.gen(function* () {
+      const s = yield* scene(Sortable, { items: grid, axis: "both" })
+      const first = byId("cell-0")
+      s.keydown(first, " ")
+        .emitted(SortableEvents.StartedDrag({ id: "cell-0", index: 0, input: "keyboard" }))
+        .resolve(HtmlCommand.Measure, Option.some(rect(0, 0, 100, 100)))
+        .resolve(HtmlCommand.Measure, Option.some(rect(0, 110, 100, 100)))
+        .resolve(HtmlCommand.Measure, Option.some(rect(110, 0, 100, 100)))
+        .resolve(HtmlCommand.Measure, Option.some(rect(110, 110, 100, 100)))
+      s.keydown(first, "ArrowDown")
+        .emitted(SortableEvents.MovedOver({ id: "cell-0", from: 0, over: 2 }))
+        .resolve(HtmlCommand.ScrollIntoView, { found: true })
+    }).pipe(Effect.scoped, Effect.runSync)
+  })
+
+  it("computes the parts' values from the Model and props", () => {
+    const sortable = Story.parts(Sortable, {
+      props: {
+        items: Array.from({ length: 20 }, (_, i) => ({ id: `row-${i}`, label: `Row ${i}` })),
+        virtualItemHeight: 40,
+        virtualViewportHeight: 80,
+        virtualOverscan: 0
+      },
+      model: {
+        drag: idleDrag,
+        activeId: null,
+        reduceMotion: false,
+        announcement: SortableAnnouncement.Dropped({
+          id: "row-3",
+          from: 4,
+          position: 6,
+          count: 20
+        }),
+        scrollTop: 200,
+        scrollLeft: 0,
+        listRect: null
       }
     })
+    assert.deepStrictEqual(
+      sortable.visible.map((item) => item.id),
+      ["row-5", "row-6"]
+    )
+    assert.equal(sortable.phase, "idle")
+    assert.equal(sortable.dragging, false)
+    assert.equal(sortable.active, undefined)
+    assert.equal(sortable.overlayVisible, false)
+    assert.deepStrictEqual(
+      sortable.announcement,
+      SortableAnnouncement.Dropped({ id: "row-3", from: 4, position: 6, count: 20 })
+    )
+  })
+
+  it("activates a TouchSensor drag once its delay elapses on the clock", async () => {
+    const TouchList = makeTaskList(
+      createSortable({
+        name: "TouchSortable",
+        sensors: [TouchSensor({ activationConstraint: { delay: 200, tolerance: 5 } })]
+      })
+    )
+
+    await runPlay(
+      Effect.gen(function* () {
+        const play = yield* HtmlPlay.make(TouchList, {})
+        yield* play.fire(byId("alpha"), "pointerdown", pointer(10, 10, "touch"))
+        yield* play.expect(rootLocator).toHaveAttribute("data-phase", "pressed")
+
+        // A move within the tolerance before the delay neither starts nor aborts the drag.
+        yield* play.fire(byId("alpha"), "pointermove", pointer(12, 12, "touch"))
+        yield* TestClock.adjust("199 millis")
+        yield* play.expect(rootLocator).toHaveAttribute("data-phase", "pressed")
+
+        yield* TestClock.adjust("1 millis")
+        yield* play.expect(rootLocator).toHaveAttribute("data-phase", "dragging")
+        yield* play.expect(byId("alpha")).toHaveAttribute("data-dragging", "true")
+      })
+    )
+  })
+
+  it("lets the parent apply Reordered, so the rows follow its order", async () => {
+    const TaskList = makeTaskList(Sortable)
+
+    await runPlay(
+      Effect.gen(function* () {
+        const play = yield* HtmlPlay.make(TaskList, {})
+        yield* play.keydown(byId("alpha"), " ")
+        yield* play.keydown(byId("alpha"), "ArrowDown")
+        yield* play.keydown(byId("alpha"), " ")
+        yield* play.expect(rootLocator).toHaveAttribute("data-phase", "idle")
+        yield* play
+          .expect(HtmlLocator.role("list", { name: "Tasks" }))
+          .toHaveText("BetaSecond itemAlphaFirst itemGamma")
+      })
+    )
+  })
+
+  it("supports a custom classPrefix and the lockAxis prop", () => {
+    const CustomSortable = createSortable({ name: "CustomSortable", classPrefix: "board" })
 
     Effect.gen(function* () {
-      const s = yield* HtmlScene.make(CustomSortable, {
-        items: sampleItems,
-        lockAxis: true
-      })
+      const s = yield* scene(CustomSortable, { items: sampleItems, lockAxis: true })
 
       s.expect(Locator.className("board")).toExist()
-      s.expect(Locator.inside(byId("alpha"), Locator.className("custom-card"))).toHaveText(
-        "[alpha] Alpha"
-      )
+      s.expect(byId("alpha")).toHaveAttribute("class", /board-item/)
 
       const first = byId("alpha")
       s.fire(first, "pointerdown", pointer(10, 10))
-        .emitted(SortableEvents.DragPending({ id: "alpha", index: 0, sensor: "pointer" }))
+        .emitted(SortableEvents.HeldItem({ id: "alpha", index: 0, sensor: "pointer" }))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[0]))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[1]))
         .resolve(HtmlCommand.Measure, Option.some(sampleRects[2]))
 
       s.fire(first, "pointermove", pointer(40, 30)).emitted(
-        SortableEvents.DragStarted({ id: "alpha", index: 0, input: "pointer" })
+        SortableEvents.StartedDrag({ id: "alpha", index: 0, input: "pointer" })
       )
 
       s.expect(overlayLocator).toHaveStyle({ "--dnd-translate": "0px 20px" })
-      s.expect(HtmlLocator.role("status")).toHaveText("Lifted Alpha")
-      assert.ok(true)
+      s.expect(HtmlLocator.role("status")).toHaveText("Picked up Alpha. Position 1 of 3.")
     }).pipe(Effect.scoped, Effect.runSync)
   })
 })

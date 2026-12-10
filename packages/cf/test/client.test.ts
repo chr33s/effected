@@ -1,6 +1,6 @@
 import { describe, it } from "node:test"
 import type Cloudflare from "cloudflare"
-import type { CloudflareApi } from "../src/account.ts"
+import type { CloudflareApi } from "../src/client.ts"
 
 const check = (client: Cloudflare): CloudflareApi => client
 

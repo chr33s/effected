@@ -1,4 +1,4 @@
-import { Context, Layer } from "effect"
+import { Context, Layer, Schema } from "effect"
 
 /** Physical names are `<app>-<logical>-<stage>`. */
 export class Stage extends Context.Service<
@@ -10,18 +10,19 @@ export class Stage extends Context.Service<
   }
 }
 
-const appPattern = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/
-const stagePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const AppName = Schema.String.check(
+  Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/, {
+    message:
+      "app must be 1-32 characters of lowercase letters, numbers, and hyphens, and must not start or end with a hyphen"
+  })
+)
 
-export const stageKeyProblem = (key: {
-  readonly app: string
-  readonly stage: string
-}): string | undefined => {
-  if (!appPattern.test(key.app)) {
-    return `app ${key.app} must be 1-32 characters of lowercase letters, numbers, and hyphens, and must not start or end with a hyphen`
-  }
-  if (!stagePattern.test(key.stage)) {
-    return `stage ${key.stage} is not a safe file name`
-  }
-  return undefined
-}
+const StageName = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, {
+    message:
+      "stage must be 1-64 letters, numbers, dots, underscores, and hyphens, and start with a letter or number"
+  })
+)
+
+/** An app and stage that are safe to use as file names and physical name parts. */
+export const ValidStageKey = Schema.Struct({ app: AppName, stage: StageName })

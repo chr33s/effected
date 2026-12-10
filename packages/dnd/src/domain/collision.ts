@@ -187,7 +187,7 @@ export const directionBiased: CollisionDetection = (args) => {
   return collisions.sort(sortAscending)
 }
 
-/** Runs `detectors` in sequence and returns the first non-empty collision list. */
+/** Returns the first non-empty result of `detectors`, in order. */
 export function composeCollisions(
   ...detectors: ReadonlyArray<CollisionDetection>
 ): CollisionDetection {

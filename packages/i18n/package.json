@@ -1,7 +1,7 @@
 {
   "name": "@chr33s/effected-i18n",
-  "version": "0.1.0",
-  "description": "Native i18n for Effect and @effect/ui: fbtee-compatible strings, catalogs and tooling, no React",
+  "version": "0.2.0",
+  "description": "Native i18n for Effect and effect/ui: fbtee-compatible strings, catalogs and tooling, no React",
   "license": "MIT",
   "files": [
     "dist",
@@ -32,12 +32,10 @@
     "test": "node --import ./test/fbtee-register.ts --test test/**/*.test.ts"
   },
   "devDependencies": {
-    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@main",
     "@nkzw/fbtee-compiler": "^6.0.1",
-    "effect": "^4.2.0"
+    "effect": "^4.2.1"
   },
   "peerDependencies": {
-    "@effect/ui": "*",
-    "effect": "^4.2.0"
+    "effect": "^4.2.1"
   }
 }

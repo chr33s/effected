@@ -1,5 +1,6 @@
-import { UiSchema } from "@effect/ui"
+import { UiSchema } from "effect/ui"
 import { Schema } from "effect"
+import { DocSchema, PathSchema, PositionSchema, SelectionSchema } from "../domain/schema.ts"
 
 const KeyFields = {
   key: Schema.String,
@@ -10,51 +11,48 @@ const KeyFields = {
   composing: Schema.Boolean
 }
 
-const PointFields = {
-  path: Schema.Array(Schema.Finite),
-  offset: Schema.Finite,
-  shift: Schema.Boolean
-}
-
 export const EditorMessage = UiSchema.TaggedEnum({
   PressedKey: KeyFields,
   PastedText: { text: Schema.String },
-  PressedPoint: PointFields,
-  PressedNode: { path: Schema.Array(Schema.Finite) },
-  MovedPoint: { path: Schema.Array(Schema.Finite), offset: Schema.Finite },
+  // Pointer events on a character, a block's tail or the space below the
+  // last block, at the text position they stand for.
+  PressedPoint: { ...PositionSchema.fields, shift: Schema.Boolean },
+  EnteredPoint: PositionSchema.fields,
+  DoubleClickedChar: PositionSchema.fields,
+  DoubleClickedBlockTail: { path: PathSchema },
+  PressedNode: { path: PathSchema },
+  // The document's `pointerup` and `pointercancel`, heard while dragging.
   ReleasedPointer: {},
-  PressedWord: { path: Schema.Array(Schema.Finite), offset: Schema.Finite },
-  PressedBlock: { path: Schema.Array(Schema.Finite) },
+  CancelledPointer: {},
   DroppedContent: { content: Schema.String },
   FocusedSurface: {},
   BlurredSurface: {},
-  RequestedCommand: {
-    name: Schema.String,
+  // A toolbar button, by the command and args it lists. Pointer and keyboard
+  // presses both send it.
+  PressedTool: {
+    command: Schema.String,
     args: Schema.Record(Schema.String, Schema.String)
   },
+  UpdatedHref: { href: Schema.String },
+  SubmittedLinkForm: {},
+  // Ctrl or Cmd with C or X on a selection.
   RequestedCopy: {},
   RequestedCut: {},
-  UpdatedHref: { href: Schema.String }
+  SucceededWriteClipboard: { text: Schema.String },
+  FailedWriteClipboard: { reason: Schema.String }
 })
 
-const SelectionFields = {
-  anchorPath: Schema.Array(Schema.Finite),
-  anchorOffset: Schema.Finite,
-  headPath: Schema.Array(Schema.Finite),
-  headOffset: Schema.Finite
-}
+export type EditorMessage = typeof EditorMessage.Type
 
 export const EditorEvents = UiSchema.TaggedEnum({
-  Changed: {
-    json: Schema.String,
-    html: Schema.String,
-    text: Schema.String
-  },
-  Selected: SelectionFields,
+  /** The document changed. Derive HTML or text with `toHTML` or `plainText`. */
+  Changed: { doc: DocSchema },
+  /** The selection moved without changing the document. */
+  Selected: { selection: SelectionSchema },
+  /** The text was written to the clipboard. */
   Copied: { text: Schema.String },
   Focused: {},
   Blurred: {}
 })
 
-export type EditorMessageType = typeof EditorMessage.Type
-export type EditorEventType = typeof EditorEvents.Type
+export type EditorEvents = typeof EditorEvents.Type

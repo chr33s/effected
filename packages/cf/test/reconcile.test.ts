@@ -3,14 +3,14 @@ import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { describe, it } from "node:test"
-import { Effect, Layer, Predicate, Schema } from "effect"
-import { Account } from "../src/account.ts"
-import type { CloudflareApi } from "../src/account.ts"
+import { Effect, Layer, Predicate, Schema, Tracer } from "effect"
+import type { CloudflareApi } from "../src/client.ts"
 import { Cloudflare } from "../src/cloudflare.ts"
+import { ApiError, ImmutableProp } from "../src/errors.ts"
 import { reconcile } from "../src/reconcile.ts"
 import { runStack } from "../src/stack.ts"
 import { Stage } from "../src/stage.ts"
-import { fakeApi, files, httpError } from "./fake-api.ts"
+import { account, fakeApi, files, httpError } from "./fake-api.ts"
 import { StateResources } from "../src/state-model.ts"
 import type { StateResource } from "../src/state-model.ts"
 
@@ -74,14 +74,18 @@ const program = Effect.gen(function* () {
   return { uploads, cache, db, jobs, api }
 })
 
+const bucket = (physicalName: string) => ({
+  kind: "r2" as const,
+  logicalName: "Uploads",
+  physicalName,
+  props: {}
+})
+
 describe("reconcile", () => {
   it("plans without writing state or calling the api", async () => {
     const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
     const api = fakeApi()
-    const layer = Layer.mergeAll(
-      Account.layer(api.client, "account"),
-      Stage.layer({ app: "shop", name: "staging" })
-    )
+    const layer = Layer.mergeAll(account(api.client), Stage.layer({ app: "shop", name: "staging" }))
     const { report } = await Effect.runPromise(
       runStack(program, { cwd, mode: "plan" }).pipe(
         Effect.provide(Layer.mergeAll(files(cwd), layer))
@@ -98,10 +102,7 @@ describe("reconcile", () => {
   it("applies account resources, then updates and deletes from state", async () => {
     const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
     const api = fakeApi()
-    const layer = Layer.mergeAll(
-      Account.layer(api.client, "account"),
-      Stage.layer({ app: "shop", name: "staging" })
-    )
+    const layer = Layer.mergeAll(account(api.client), Stage.layer({ app: "shop", name: "staging" }))
     const first = await Effect.runPromise(
       runStack(program, { cwd, mode: "apply" }).pipe(
         Effect.provide(Layer.mergeAll(files(cwd), layer))
@@ -181,7 +182,11 @@ describe("reconcile", () => {
         Effect.flip
       )
     )
-    assert.equal(moveError._tag, "@chr33s/effected-cf/AccountOperationFailed")
+    assert.equal(Predicate.isTagged(moveError, "@chr33s/effected-cf/AccountOperationFailed"), true)
+    if (Predicate.isTagged(moveError, "@chr33s/effected-cf/AccountOperationFailed")) {
+      assert.equal(Schema.is(ImmutableProp)(moveError.reason), true)
+      assert.equal(moveError.reason.message.includes("locationHint"), true)
+    }
     assert.equal(api.buckets.has("shop-uploads-staging"), true)
 
     const withoutQueue = Effect.gen(function* () {
@@ -205,10 +210,7 @@ describe("reconcile", () => {
     const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
     const api = fakeApi()
     await api.client.r2.buckets.create({ account_id: "account", name: "shop-uploads-staging" })
-    const layer = Layer.mergeAll(
-      Account.layer(api.client, "account"),
-      Stage.layer({ app: "shop", name: "staging" })
-    )
+    const layer = Layer.mergeAll(account(api.client), Stage.layer({ app: "shop", name: "staging" }))
     const stack = Cloudflare.R2.bucket("Uploads", { adopt: true })
     const { report } = await Effect.runPromise(
       runStack(stack, { cwd, mode: "apply" }).pipe(
@@ -237,10 +239,7 @@ describe("reconcile", () => {
   it("refuses to clear queue retention after it has been set", async () => {
     const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
     const api = fakeApi()
-    const layer = Layer.mergeAll(
-      Account.layer(api.client, "account"),
-      Stage.layer({ app: "shop", name: "staging" })
-    )
+    const layer = Layer.mergeAll(account(api.client), Stage.layer({ app: "shop", name: "staging" }))
     const created = Cloudflare.Queues.queue("Jobs", { messageRetentionSeconds: 3600 })
     await Effect.runPromise(
       runStack(created, { cwd, mode: "apply" }).pipe(
@@ -254,7 +253,10 @@ describe("reconcile", () => {
         Effect.flip
       )
     )
-    assert.equal(error._tag, "@chr33s/effected-cf/AccountOperationFailed")
+    assert.equal(Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed"), true)
+    if (Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed")) {
+      assert.deepEqual(error.reason, new ImmutableProp({ prop: "messageRetentionSeconds" }))
+    }
     assert.equal(api.queues.get("queue-1")?.retention, 3600)
   })
 
@@ -303,10 +305,7 @@ describe("reconcile", () => {
   it("decodes percent-encoded Hyperdrive credentials and supports updates", async () => {
     const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
     const api = fakeApi()
-    const layer = Layer.mergeAll(
-      Account.layer(api.client, "account"),
-      Stage.layer({ app: "shop", name: "staging" })
-    )
+    const layer = Layer.mergeAll(account(api.client), Stage.layer({ app: "shop", name: "staging" }))
     const encoded = "postgres://app%20user:p%40ss%23word@db.internal:5432/my%20db"
     const first = await Effect.runPromise(
       runStack(Cloudflare.Hyperdrive.of("Pg", { origin: encoded }), { cwd, mode: "apply" }).pipe(
@@ -348,7 +347,7 @@ describe("reconcile", () => {
       yield* Cloudflare.KV.namespace("Cache")
     })
     const layer = Layer.mergeAll(
-      Account.layer(failingClient, "account"),
+      account(failingClient),
       Stage.layer({ app: "shop", name: "staging" })
     )
     const error = await Effect.runPromise(
@@ -357,7 +356,14 @@ describe("reconcile", () => {
         Effect.flip
       )
     )
-    assert.equal(error._tag, "@chr33s/effected-cf/AccountOperationFailed")
+    assert.equal(Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed"), true)
+    if (Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed")) {
+      assert.equal(error.operation, "create")
+      assert.equal(Schema.is(ApiError)(error.reason), true)
+      if (Schema.is(ApiError)(error.reason)) {
+        assert.equal(error.reason.status, 500)
+      }
+    }
     const state = await readFile(path.join(cwd, ".effected-cf", "shop", "staging.json"), "utf8")
     const entries = parseEntries(state)
     assert.deepEqual(
@@ -372,10 +378,7 @@ describe("reconcile", () => {
   it("reports logicalName on delete failure and ignores 404 deletes", async () => {
     const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
     const api = fakeApi()
-    const layer = Layer.mergeAll(
-      Account.layer(api.client, "account"),
-      Stage.layer({ app: "shop", name: "staging" })
-    )
+    const layer = Layer.mergeAll(account(api.client), Stage.layer({ app: "shop", name: "staging" }))
     const initial = Effect.gen(function* () {
       yield* Cloudflare.D1.database("AppDB")
       yield* Cloudflare.R2.bucket("Uploads")
@@ -398,7 +401,7 @@ describe("reconcile", () => {
       }
     }
     const failLayer = Layer.mergeAll(
-      Account.layer(failingDeleteClient, "account"),
+      account(failingDeleteClient),
       Stage.layer({ app: "shop", name: "staging" })
     )
     const error = await Effect.runPromise(
@@ -411,6 +414,7 @@ describe("reconcile", () => {
     if (Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed")) {
       assert.equal(error.logicalName, "Uploads")
       assert.equal(error.operation, "delete")
+      assert.equal(Schema.is(ApiError)(error.reason) && error.reason.status, 500)
     }
     const state = await readFile(path.join(cwd, ".effected-cf", "shop", "staging.json"), "utf8")
     assert.equal(state.includes("shop-appdb-staging"), false)
@@ -435,10 +439,7 @@ describe("reconcile", () => {
     }
 
     const api = fakeApi()
-    const layer = Layer.mergeAll(
-      Account.layer(api.client, "account"),
-      Stage.layer({ app: "shop", name: "staging" })
-    )
+    const layer = Layer.mergeAll(account(api.client), Stage.layer({ app: "shop", name: "staging" }))
     const colliding = Effect.gen(function* () {
       const uploads = yield* Cloudflare.R2.bucket("Uploads")
       const secret = yield* Cloudflare.Secret.of("Uploads")
@@ -476,10 +477,7 @@ describe("reconcile", () => {
       yield* Cloudflare.Worker.of("Api", { entrypoint: "./src/api.ts" })
       yield* Cloudflare.Worker.of("Tail", { entrypoint: "./src/tail.ts" })
     })
-    const layer = Layer.mergeAll(
-      Account.layer(api.client, "account"),
-      Stage.layer({ app: "shop", name: "staging" })
-    )
+    const layer = Layer.mergeAll(account(api.client), Stage.layer({ app: "shop", name: "staging" }))
     const error = await Effect.runPromise(
       runStack(stack, { cwd, mode: "apply" }).pipe(
         Effect.provide(Layer.mergeAll(files(cwd), layer)),
@@ -508,10 +506,7 @@ describe("reconcile", () => {
         user: "old"
       }
     })
-    const layer = Layer.mergeAll(
-      Account.layer(api.client, "account"),
-      Stage.layer({ app: "shop", name: "staging" })
-    )
+    const layer = Layer.mergeAll(account(api.client), Stage.layer({ app: "shop", name: "staging" }))
     const stack = Effect.gen(function* () {
       yield* Cloudflare.KV.namespace("Cache", { adopt: true })
       yield* Cloudflare.D1.database("AppDB", { adopt: true })
@@ -551,7 +546,7 @@ describe("reconcile", () => {
       }
     }
     const layer = Layer.mergeAll(
-      Account.layer(badRequestClient, "account"),
+      account(badRequestClient),
       Stage.layer({ app: "shop", name: "staging" })
     )
     const error = await Effect.runPromise(
@@ -563,7 +558,51 @@ describe("reconcile", () => {
     assert.equal(listCalled, false)
     assert.equal(Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed"), true)
     if (Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed")) {
-      assert.match(error.message, /invalid account id/)
+      assert.equal(Schema.is(ApiError)(error.reason), true)
+      if (Schema.is(ApiError)(error.reason)) {
+        assert.equal(error.reason.status, 400)
+        assert.deepEqual(error.reason.codes, [10_000])
+      }
+    }
+  })
+
+  it("treats a KV 400 as a conflict only when it carries code 10014", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    let listCalled = false
+    const client: CloudflareApi = {
+      ...api.client,
+      kv: {
+        namespaces: {
+          ...api.client.kv.namespaces,
+          create: async () => {
+            throw Object.assign(new Error("bad request"), {
+              status: 400,
+              errors: [{ message: "no code" }, { code: 10_001, message: "bad title" }]
+            })
+          },
+          async *list() {
+            listCalled = true
+            yield* api.namespaces.values()
+          }
+        }
+      }
+    }
+    const error = await Effect.runPromise(
+      runStack(Cloudflare.KV.namespace("Cache"), { cwd, mode: "apply" }).pipe(
+        Effect.provide(
+          Layer.mergeAll(files(cwd), account(client), Stage.layer({ app: "shop", name: "staging" }))
+        ),
+        Effect.flip
+      )
+    )
+    assert.equal(listCalled, false)
+    assert.equal(Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed"), true)
+    if (Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed")) {
+      assert.equal(Schema.is(ApiError)(error.reason), true)
+      if (Schema.is(ApiError)(error.reason)) {
+        assert.deepEqual(error.reason.codes, [10_001])
+      }
     }
   })
 
@@ -589,10 +628,7 @@ describe("reconcile", () => {
   it("sanitizes newlines in skipped binding comments and rejects conflicting DO storage", async () => {
     const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
     const api = fakeApi()
-    const layer = Layer.mergeAll(
-      Account.layer(api.client, "account"),
-      Stage.layer({ app: "shop", name: "staging" })
-    )
+    const layer = Layer.mergeAll(account(api.client), Stage.layer({ app: "shop", name: "staging" }))
 
     const skippedNewline = Effect.gen(function* () {
       const gw = yield* Cloudflare.AiGateway.of("Gw")
@@ -658,10 +694,7 @@ describe("reconcile", () => {
       JSON.stringify({ app: "shop", stage: "staging", version: "v1", resources: [] })
     )
     const api = fakeApi()
-    const layer = Layer.mergeAll(
-      Account.layer(api.client, "account"),
-      Stage.layer({ app: "shop", name: "staging" })
-    )
+    const layer = Layer.mergeAll(account(api.client), Stage.layer({ app: "shop", name: "staging" }))
     await Effect.runPromise(
       runStack(Cloudflare.R2.bucket("Uploads"), { cwd, mode: "apply" }).pipe(
         Effect.provide(Layer.mergeAll(files(cwd), layer))
@@ -669,5 +702,87 @@ describe("reconcile", () => {
     )
     const entries = await readdir(stateDir)
     assert.deepEqual(entries, ["staging.json"])
+  })
+
+  it("refuses to replace a resource whose physical name changed", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    const key = { app: "shop", stage: "staging" }
+    await Effect.runPromise(
+      reconcile([bucket("shop-uploads-staging")], key, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), account(api.client)))
+      )
+    )
+    const error = await Effect.runPromise(
+      reconcile([bucket("shop-renamed-staging")], key, { cwd, mode: "plan" }).pipe(
+        Effect.provide(files(cwd)),
+        Effect.flip
+      )
+    )
+    assert.equal(Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed"), true)
+    if (Predicate.isTagged(error, "@chr33s/effected-cf/AccountOperationFailed")) {
+      assert.deepEqual(error.reason, new ImmutableProp({ prop: "physicalName" }))
+      assert.equal(error.operation, "update")
+    }
+  })
+
+  it("checks props once, before plan reads state", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const key = { app: "shop", stage: "staging" }
+    const rejected = [
+      { kind: "queue" as const, props: { messageRetentionSeconds: "3600" } },
+      { kind: "vectorize" as const, props: { dimensions: 768, metric: "manhattan" } },
+      { kind: "durableObject" as const, props: { sqlite: true } },
+      { kind: "rateLimit" as const, props: { namespaceId: "", limit: 10, period: 60 } }
+    ]
+    for (const { kind, props } of rejected) {
+      const error = await Effect.runPromise(
+        reconcile(
+          [{ kind, logicalName: "Thing", physicalName: "shop-thing-staging", props }],
+          key,
+          {
+            cwd,
+            mode: "plan"
+          }
+        ).pipe(Effect.provide(files(cwd)), Effect.flip)
+      )
+      assert.equal(error._tag, "@chr33s/effected-cf/ResourceRejected", kind)
+    }
+  })
+
+  it("traces each Cloudflare call and state operation", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    const spans: Array<string> = []
+    const tracer = Tracer.make({
+      span: (options) => {
+        spans.push(options.name)
+        return new Tracer.NativeSpan(options)
+      }
+    })
+    await Effect.runPromise(
+      runStack(Cloudflare.R2.bucket("Uploads"), { cwd, mode: "apply" }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            files(cwd),
+            account(api.client),
+            Stage.layer({ app: "shop", name: "staging" })
+          )
+        ),
+        Effect.withTracer(tracer)
+      )
+    )
+    for (const name of [
+      "effected-cf/runStack",
+      "effected-cf/reconcile",
+      "Account.create",
+      "FileStateStore.read",
+      "FileStateStore.lock",
+      "FileStateStore.write",
+      "FileStateStore.claimed",
+      "FileStateStore.unlock"
+    ]) {
+      assert.equal(spans.includes(name), true, name)
+    }
   })
 })

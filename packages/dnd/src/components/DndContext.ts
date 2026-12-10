@@ -1,6 +1,13 @@
-import { UiSchema } from "@effect/ui"
-import type { View } from "@effect/ui"
-import { Html, HtmlCommand } from "@effect/ui/html"
+/**
+ * Headless draggables and droppable zones. The consumer owns both lists and
+ * decides what a `Dropped` means.
+ *
+ * @since 0.1.0
+ */
+import { Command, Renderer, UiSchema } from "effect/ui"
+import type { Component, UiStruct, View } from "effect/ui"
+import { Html, HtmlCommand } from "effect/ui/html"
+import { DirectionProvider, ListNavigation } from "effect/ui/kit"
 import { Schema } from "effect"
 import { acceptsPayload, closestCenter } from "../domain/collision.ts"
 import type {
@@ -8,6 +15,7 @@ import type {
   CollisionDetection,
   DroppableContainer
 } from "../domain/collision.ts"
+import { isActivePhase } from "../domain/drag.ts"
 import { translateRect } from "../domain/geometry.ts"
 import type { Modifier } from "../domain/modifiers.ts"
 import {
@@ -17,7 +25,7 @@ import {
   FeedbackModeSchema,
   RectSchema
 } from "../domain/schema.ts"
-import type { DraggableItem, DroppableZone, FeedbackMode } from "../domain/schema.ts"
+import type { DraggableItem, DroppableZone, FeedbackMode, Phase } from "../domain/schema.ts"
 import { PointerSensor, matchSensor } from "../domain/sensors.ts"
 import type { SensorDescriptor } from "../domain/sensors.ts"
 import {
@@ -30,81 +38,149 @@ import {
   startPointerSession
 } from "../domain/session.ts"
 import type { DropAnimationConfig } from "../domain/strategies.ts"
-import { renderDragOverlay } from "./DragOverlay.ts"
+import { overlayAttributes } from "./overlay.ts"
 import {
+  classes,
+  flag,
+  lookup,
+  keyedAs,
+  keyedById,
+  withDragHandlers,
+  withOwnStyle
+} from "./parts.ts"
+import type { Keyed } from "./parts.ts"
+import {
+  changedPropsSubscription,
   commonDragSubscriptions,
-  defaultItemContent,
-  prefersReducedMotion,
-  toSlot
+  lostActive,
+  measure,
+  waitForAnimations
 } from "./shared.ts"
 
+/**
+ * What a `DndContext`'s `status` part should say, as data for the consumer
+ * to phrase: `PickedUp` when a drag starts, `Moved` as the zone under it
+ * changes, `Dropped` and `Cancelled` once it ends.
+ */
+export const DndContextAnnouncement = UiSchema.TaggedEnum({
+  PickedUp: { id: Schema.String },
+  Moved: { id: Schema.String, overId: Schema.String },
+  Dropped: { id: Schema.String, overId: Schema.NullOr(Schema.String), accepted: Schema.Boolean },
+  Cancelled: { id: Schema.String }
+})
+export type DndContextAnnouncement = typeof DndContextAnnouncement.Type
+
+/** Drag-session state only: the draggables and droppables live in the parent's props. */
 export const DndContextModel = Schema.Struct({
-  draggables: Schema.Array(DndItemSchema),
-  droppables: Schema.Array(DroppableZoneSchema),
   session: DragSessionSchema,
   activeId: Schema.NullOr(Schema.String),
   overId: Schema.NullOr(Schema.String),
   activeRect: Schema.NullOr(RectSchema),
   droppableRects: Schema.Record(Schema.String, RectSchema),
-  pressedAt: Schema.Finite,
   reduceMotion: Schema.Boolean,
-  announcement: Schema.String
+  announcement: Schema.NullOr(DndContextAnnouncement)
 })
+export type DndContextModel = typeof DndContextModel.Type
 
 export const DndContextProps = Schema.Struct({
-  draggables: Schema.optional(Schema.Array(DndItemSchema)),
-  droppables: Schema.optional(Schema.Array(DroppableZoneSchema)),
-  controlled: Schema.optional(Schema.Boolean),
+  draggables: Schema.Array(DndItemSchema),
+  droppables: Schema.Array(DroppableZoneSchema),
   disabled: Schema.optional(Schema.Boolean),
   activationDistance: Schema.optional(Schema.Finite),
   feedback: Schema.optional(FeedbackModeSchema),
-  portalOverlay: Schema.optional(Schema.Boolean),
-  ariaLabel: Schema.optional(Schema.String)
+  portalOverlay: Schema.optional(Schema.Boolean)
 })
+export type DndContextProps = typeof DndContextProps.Type
 
 export const DndContextMessage = UiSchema.TaggedEnum({
-  Pressed: {
+  PressedDraggable: {
     id: Schema.String,
     x: Schema.Finite,
     y: Schema.Finite,
-    pointerType: Schema.optional(Schema.String),
-    timeStamp: Schema.optional(Schema.Finite)
+    pointerType: Schema.String
   },
-  Moved: {
-    x: Schema.Finite,
-    y: Schema.Finite,
-    timeStamp: Schema.optional(Schema.Finite)
+  MovedPointer: { x: Schema.Finite, y: Schema.Finite },
+  ReleasedPointer: {},
+  CancelledPointer: {},
+  PressedKey: { id: Schema.String, key: Schema.String },
+  PressedEscape: {},
+  ElapsedActivationDelay: { epoch: Schema.Finite },
+  CompletedMeasureDraggable: { epoch: Schema.Finite, rect: Schema.NullOr(RectSchema) },
+  CompletedMeasureDroppable: {
+    epoch: Schema.Finite,
+    id: Schema.String,
+    rect: Schema.NullOr(RectSchema)
   },
-  Released: {},
-  Cancelled: {},
-  Picked: { id: Schema.String },
-  SteppedTarget: { delta: Schema.Finite },
-  DelayElapsed: { epoch: Schema.Finite },
-  MeasuredActive: { epoch: Schema.Finite, rect: Schema.NullOr(RectSchema) },
-  MeasuredDroppable: { epoch: Schema.Finite, id: Schema.String, rect: Schema.NullOr(RectSchema) },
-  Settled: { generation: Schema.Finite },
-  ChangedMotion: { reduce: Schema.Boolean },
-  Ignored: {}
+  CompletedWaitForAnimations: { generation: Schema.Finite },
+  ChangedMotionPreference: { reduce: Schema.Boolean },
+  ChangedProps: {}
 })
 
+/**
+ * What a `DndContext` emits: the drag's lifecycle. `Dropped` says which zone
+ * the item was over, if any, and whether that zone `accepts` it; the parent
+ * decides what the drop changes.
+ */
 export const DndContextEvents = UiSchema.TaggedEnum({
-  DragPending: { id: Schema.String, sensor: Schema.String },
-  DragAborted: {
+  HeldItem: { id: Schema.String, sensor: Schema.String },
+  AbortedDrag: {
     id: Schema.String,
     reason: Schema.Literals(["tolerance", "released", "beforeDragStart"])
   },
-  DragStarted: { id: Schema.String, input: Schema.Literals(["pointer", "keyboard"]) },
-  DragOver: { activeId: Schema.String, overId: Schema.NullOr(Schema.String) },
-  DragEnded: {
-    activeId: Schema.String,
+  StartedDrag: { id: Schema.String, input: Schema.Literals(["pointer", "keyboard"]) },
+  MovedOver: { id: Schema.String, overId: Schema.NullOr(Schema.String) },
+  Dropped: {
+    id: Schema.String,
     overId: Schema.NullOr(Schema.String),
     accepted: Schema.Boolean
   },
-  DragCancelled: { id: Schema.String }
+  CancelledDrag: { id: Schema.String }
 })
 
 export type DndContextMessageType = typeof DndContextMessage.Type
 export type DndContextEventType = typeof DndContextEvents.Type
+
+/**
+ * - `active`: the dragged item while a drag is active.
+ * - `overId`: the zone under it, if any.
+ * - `accepts(zoneId)`: whether that zone takes the active item.
+ * - `overlayVisible`: whether to draw `overlay`.
+ * - `announcement`: what `status` should say, for the consumer to phrase.
+ */
+export interface DndContextParts {
+  readonly phase: Phase
+  readonly dragging: boolean
+  readonly active: DraggableItem | undefined
+  readonly overId: string | undefined
+  readonly accepts: (zoneId: string) => boolean
+  readonly overlayVisible: boolean
+  readonly announcement: DndContextAnnouncement | undefined
+  readonly root: View.Part<string, []>
+  readonly draggable: <B extends Keyed>(options: {
+    readonly element: B
+    readonly id: string
+  }) => ReturnType<B["attr"]>
+  readonly droppable: <B extends Keyed>(options: {
+    readonly element: B
+    readonly id: string
+  }) => ReturnType<B["attr"]>
+  readonly overlay: <B extends Keyed>(element: B) => ReturnType<B["attr"]>
+  readonly status: View.Part<string, []>
+}
+
+export type DndContextComponent = Component.Headless<
+  DndContextProps,
+  DndContextEventType,
+  DndContextParts,
+  never,
+  never,
+  never,
+  never,
+  never,
+  never,
+  DndContextModel,
+  DndContextMessageType
+>
 
 export interface CreateDndContextOptions {
   readonly name?: string
@@ -113,112 +189,78 @@ export interface CreateDndContextOptions {
   readonly modifiers?: ReadonlyArray<Modifier>
   readonly sensors?: ReadonlyArray<SensorDescriptor>
   readonly dropAnimation?: DropAnimationConfig
-  readonly now?: () => number
   readonly onBeforeDragStart?: (ctx: {
     readonly id: string
     readonly input: "pointer" | "keyboard"
   }) => boolean
-  readonly renderDraggable?: (
-    h: Html.H<DndContextMessageType>,
-    item: DraggableItem,
-    ctx: { readonly isDragging: boolean; readonly isOverlay: boolean; readonly classPrefix: string }
-  ) => View.Content<DndContextMessageType> | ReadonlyArray<View.Content<DndContextMessageType>>
-  readonly renderDroppable?: (
-    h: Html.H<DndContextMessageType>,
-    zone: DroppableZone,
-    ctx: { readonly isOver: boolean; readonly acceptsActive: boolean; readonly classPrefix: string }
-  ) => View.Content<DndContextMessageType> | ReadonlyArray<View.Content<DndContextMessageType>>
-  readonly renderOverlay?: (
-    h: Html.H<DndContextMessageType>,
-    item: DraggableItem,
-    ctx: { readonly overId: string | null; readonly classPrefix: string }
-  ) => View.Content<DndContextMessageType> | ReadonlyArray<View.Content<DndContextMessageType>>
 }
 
-const defaultRenderDraggable: NonNullable<CreateDndContextOptions["renderDraggable"]> = (
-  h,
-  item,
-  ctx
-) => defaultItemContent(h, item, ctx.classPrefix)
-
-const defaultRenderDroppable: NonNullable<CreateDndContextOptions["renderDroppable"]> = (
-  h,
-  zone,
-  ctx
-) => h.span.class(`${ctx.classPrefix}-zone-label`).children(zone.label ?? zone.id)
+/** The next droppable a keyboard drag moves to, from `ListNavigation` in `effect/ui/kit`. */
+const stepTarget = (key: string, at: number, last: number, rtl: boolean): number | undefined =>
+  ListNavigation.target(key, { at, last, orientation: "vertical", loop: "none" }) ??
+  ListNavigation.target(key, { at, last, orientation: "horizontal", rtl, loop: "none" })
 
 const acceptsZone = (zone: DroppableZone, item: DraggableItem | undefined): boolean =>
   item !== undefined && acceptsPayload(zone.disabled, zone.accepts, item.data)
 
-/**
- * Creates a free-form `DndContext` component with independent `Draggable` items
- * and `Droppable` target zones.
- */
-export const createDndContext = (options: CreateDndContextOptions = {}) => {
+/** Whether the dragged item left `draggables` under an active session. */
+const outdated = (model: DndContextModel, props: DndContextProps): boolean =>
+  lostActive(model.session.phase, model.activeId, props.draggables)
+
+const changedProps = changedPropsSubscription(DndContextMessage.ChangedProps())
+
+const idleFields = {
+  session: resetSession,
+  activeId: null,
+  overId: null,
+  activeRect: null,
+  droppableRects: {}
+} satisfies UiStruct.EvolveFields<DndContextModel>
+
+export const createDndContext = (options: CreateDndContextOptions = {}): DndContextComponent => {
   const name = options.name ?? "DndContext"
   const classPrefix = options.classPrefix ?? "effected-dnd"
   const collisionDetection = options.collisionDetection ?? closestCenter
   const sensors = options.sensors ?? [PointerSensor()]
-  const now = options.now ?? Date.now
 
-  const DraggableRef = Html.ref(`${name}.draggable`, "div")
-  const DroppableRef = Html.ref(`${name}.droppable`, "div")
-  const RootRef = Html.ref(`${name}.root`, "div")
-
-  const renderDraggable = options.renderDraggable ?? defaultRenderDraggable
-  const renderDroppable = options.renderDroppable ?? defaultRenderDroppable
-  const renderOverlay =
-    options.renderOverlay ??
-    ((h, item, ctx) =>
-      renderDraggable(h, item, {
-        isDragging: true,
-        isOverlay: true,
-        classPrefix: ctx.classPrefix
-      }))
-
-  const idleModel = (model: typeof DndContextModel.Type): typeof DndContextModel.Type => ({
-    ...model,
-    session: resetSession(model.session),
-    activeId: null,
-    overId: null,
-    activeRect: null,
-    droppableRects: {},
-    pressedAt: 0
-  })
+  const DraggableRef = Renderer.ref(`${name}.draggable`)
+  const DroppableRef = Renderer.ref(`${name}.droppable`)
+  const RootRef = Renderer.ref(`${name}.root`)
 
   const measureCommands = (
     epoch: number,
-    activeIndex: number,
+    activeId: string,
     droppables: ReadonlyArray<DroppableZone>
   ) => [
-    HtmlCommand.measure(DraggableRef.at(activeIndex), (rect) =>
-      DndContextMessage.MeasuredActive({ epoch, rect: toSlot(rect) })
+    measure(DraggableRef.at(activeId), (rect) =>
+      DndContextMessage.CompletedMeasureDraggable({ epoch, rect })
     ),
-    ...droppables.map((zone, idx) =>
-      HtmlCommand.measure(DroppableRef.at(idx), (rect) =>
-        DndContextMessage.MeasuredDroppable({ epoch, id: zone.id, rect: toSlot(rect) })
+    ...droppables.map((zone) =>
+      measure(DroppableRef.at(zone.id), (rect) =>
+        DndContextMessage.CompletedMeasureDroppable({ epoch, id: zone.id, rect })
       )
     )
   ]
 
-  const resolveOver = (model: typeof DndContextModel.Type, x: number, y: number): string | null => {
-    const activeItem = model.draggables.find((d) => d.id === model.activeId)
+  const waitForSettle = (generation: number) =>
+    waitForAnimations(RootRef, () => DndContextMessage.CompletedWaitForAnimations({ generation }))
+
+  const resolveOver = (
+    model: DndContextModel,
+    props: DndContextProps,
+    x: number,
+    y: number
+  ): string | null => {
+    const activeItem = props.draggables.find((d) => d.id === model.activeId)
     if (activeItem === undefined || model.activeRect === null) {
       return model.overId
     }
-    const droppableContainers: Array<DroppableContainer> = []
-    for (const zone of model.droppables) {
+    const droppableContainers: Array<DroppableContainer> = props.droppables.flatMap((zone) => {
       const rect = model.droppableRects[zone.id]
-      if (rect !== undefined) {
-        droppableContainers.push({
-          id: zone.id,
-          rect,
-          disabled: zone.disabled,
-          accepts: zone.accepts,
-          data: zone.data
-        })
-      }
-    }
+      return rect === undefined
+        ? []
+        : [{ id: zone.id, rect, disabled: zone.disabled, accepts: zone.accepts, data: zone.data }]
+    })
     const activeDesc: ActiveDescriptor = {
       id: activeItem.id,
       rect: model.activeRect,
@@ -239,42 +281,124 @@ export const createDndContext = (options: CreateDndContextOptions = {}) => {
     props: DndContextProps,
     model: DndContextModel,
     message: DndContextMessage,
-    events: DndContextEvents
+    events: DndContextEvents,
+    restore: false,
+    reads: {
+      provider: { provider: DirectionProvider, optional: true }
+    }
   }).make({
-    init: ($) => ({
-      draggables: $.props.draggables ?? [],
-      droppables: $.props.droppables ?? [],
+    init: () => ({
       session: idleSession,
       activeId: null,
       overId: null,
       activeRect: null,
       droppableRects: {},
-      pressedAt: 0,
-      reduceMotion: prefersReducedMotion(),
-      announcement: ""
+      reduceMotion: false,
+      announcement: null
     }),
 
     update: ($, message) => {
-      const currentDraggables = (): ReadonlyArray<DraggableItem> =>
-        $.props.controlled === true &&
-        $.props.draggables !== undefined &&
-        $.model.session.phase === "idle"
-          ? $.props.draggables
-          : $.model.draggables
+      const { draggables, droppables } = $.props
 
-      const currentDroppables = (): ReadonlyArray<DroppableZone> =>
-        $.props.controlled === true &&
-        $.props.droppables !== undefined &&
-        $.model.session.phase === "idle"
-          ? $.props.droppables
-          : $.model.droppables
+      // End a stale session before handling the message.
+      if (outdated($.model, $.props)) {
+        const { activeId, session } = $.model
+        const next = $.evolve(idleFields)
+        return isActivePhase(session.phase) && activeId !== null
+          ? next.emit(DndContextEvents.CancelledDrag({ id: activeId }))
+          : next
+      }
+
+      const accepted = (activeId: string): boolean => {
+        const overZone = droppables.find((z) => z.id === $.model.overId)
+        return (
+          overZone !== undefined &&
+          acceptsZone(
+            overZone,
+            draggables.find((d) => d.id === activeId)
+          )
+        )
+      }
+
+      const dropped = (id: string) => {
+        const overId = $.model.overId
+        const isAccepted = accepted(id)
+        return $.evolve({
+          ...idleFields,
+          announcement: DndContextAnnouncement.Dropped({ id, overId, accepted: isAccepted })
+        }).emit(DndContextEvents.Dropped({ id, overId, accepted: isAccepted }))
+      }
+
+      const cancel = () => {
+        const { activeId, session } = $.model
+        if (session.phase === "idle" || session.phase === "restoring" || activeId === null) {
+          return $
+        }
+        if (session.phase === "pressed") {
+          return $.evolve(idleFields)
+        }
+        const announcement = DndContextAnnouncement.Cancelled({ id: activeId })
+        if ($.model.reduceMotion) {
+          return $.evolve({ ...idleFields, announcement }).emit(
+            DndContextEvents.CancelledDrag({ id: activeId })
+          )
+        }
+        const restoring = beginSettleSession(session, "restoring")
+        return $.evolve({ session: restoring, overId: null, announcement })
+          .emit(DndContextEvents.CancelledDrag({ id: activeId }))
+          .run(waitForSettle(restoring.generation))
+      }
+
+      const pick = (id: string) => {
+        const { session } = $.model
+        if (session.phase === "idle") {
+          const item = draggables.find((d) => d.id === id)
+          if ($.props.disabled === true || item === undefined || item.disabled === true) {
+            return $
+          }
+          if (
+            options.onBeforeDragStart !== undefined &&
+            !options.onBeforeDragStart({ id, input: "keyboard" })
+          ) {
+            return $.emit(DndContextEvents.AbortedDrag({ id, reason: "beforeDragStart" }))
+          }
+          const started = startKeyboardSession(session)
+          return $.evolve({
+            session: started,
+            activeId: id,
+            overId: null,
+            announcement: DndContextAnnouncement.PickedUp({ id })
+          })
+            .emit(DndContextEvents.StartedDrag({ id, input: "keyboard" }))
+            .run(...measureCommands(started.epoch, id, droppables))
+        }
+        if (session.phase === "dragging" && !session.pointer && $.model.activeId === id) {
+          return dropped(id).run(
+            HtmlCommand.Focus.make({ ref: DraggableRef.at(id) }).pipe(Command.asNoop)
+          )
+        }
+        return $
+      }
+
+      const moveTarget = (activeId: string, key: string) => {
+        const activeItem = draggables.find((d) => d.id === activeId)
+        const eligible = droppables.filter((z) => acceptsZone(z, activeItem))
+        const at = eligible.findIndex((z) => z.id === $.model.overId)
+        const rtl = $.reads.provider?.direction === "rtl"
+        const next = stepTarget(key, at, eligible.length - 1, rtl)
+        const target = next === undefined ? undefined : eligible[next]
+        if (target === undefined || target.id === $.model.overId) {
+          return $
+        }
+        return $.evolve({
+          overId: target.id,
+          announcement: DndContextAnnouncement.Moved({ id: activeId, overId: target.id })
+        }).emit(DndContextEvents.MovedOver({ id: activeId, overId: target.id }))
+      }
 
       return DndContextMessage.match(message, {
-        Pressed: ({ id, x, y, pointerType, timeStamp }) => {
-          const draggables = currentDraggables()
-          const droppables = currentDroppables()
-          const itemIdx = draggables.findIndex((d) => d.id === id)
-          const item = draggables[itemIdx]
+        PressedDraggable: ({ id, x, y, pointerType }) => {
+          const item = draggables.find((d) => d.id === id)
           if (
             $.props.disabled === true ||
             $.model.session.phase !== "idle" ||
@@ -287,467 +411,298 @@ export const createDndContext = (options: CreateDndContextOptions = {}) => {
             options.onBeforeDragStart !== undefined &&
             !options.onBeforeDragStart({ id, input: "pointer" })
           ) {
-            return $.emit(DndContextEvents.DragAborted({ id, reason: "beforeDragStart" }))
+            return $.emit(DndContextEvents.AbortedDrag({ id, reason: "beforeDragStart" }))
           }
-          const matched = matchSensor(sensors, {
-            pointerType: pointerType ?? "mouse",
-            button: 0
-          })
+          const matched = matchSensor(sensors, { pointerType, button: 0 })
           if (matched === undefined) {
             return $
           }
           const session = startPointerSession($.model.session, x, y, matched.type)
-          return $.set({
-            ...$.model,
-            draggables,
-            droppables,
+          return $.evolve({
             session,
             activeId: id,
             overId: null,
             activeRect: null,
-            droppableRects: {},
-            pressedAt: timeStamp ?? 0
+            droppableRects: {}
           })
-            .emit(DndContextEvents.DragPending({ id, sensor: matched.type }))
-            .run(...measureCommands(session.epoch, itemIdx, droppables))
+            .emit(DndContextEvents.HeldItem({ id, sensor: matched.type }))
+            .run(...measureCommands(session.epoch, id, droppables))
         },
-        Moved: ({ x: pointerX, y: pointerY, timeStamp }) => {
-          if ($.model.activeId === null) {
+        MovedPointer: ({ x: pointerX, y: pointerY }) => {
+          const activeId = $.model.activeId
+          if (activeId === null) {
             return $
           }
-          const elapsedMs =
-            timeStamp !== undefined && $.model.pressedAt > 0
-              ? Math.max(0, timeStamp - $.model.pressedAt)
-              : 0
           const matched = sensors.find((s) => s.type === $.model.session.sensor)
           const moveResult = movePointerSession($.model.session, pointerX, pointerY, {
             activationDistance: $.props.activationDistance ?? 4,
             activationConstraint: matched?.activationConstraint,
             modifiers: options.modifiers,
             activeRect: $.model.activeRect,
-            activeId: $.model.activeId,
-            overId: $.model.overId,
-            elapsedMs
+            activeId,
+            overId: $.model.overId
           })
           if (moveResult.status === "ignored" || moveResult.status === "pending") {
             return $
           }
           if (moveResult.status === "aborted") {
-            const abortedId = $.model.activeId
-            return $.set(idleModel($.model)).emit(
-              DndContextEvents.DragAborted({ id: abortedId, reason: "tolerance" })
+            return $.evolve(idleFields).emit(
+              DndContextEvents.AbortedDrag({ id: activeId, reason: "tolerance" })
             )
           }
 
-          const overId = resolveOver($.model, moveResult.session.x, moveResult.session.y)
+          const overId = resolveOver($.model, $.props, moveResult.session.x, moveResult.session.y)
           const started = moveResult.status === "started"
           const overChanged = overId !== $.model.overId
-          let next = $.set({
-            ...$.model,
+          return $.evolve({
             session: moveResult.session,
             overId,
-            announcement: started
-              ? `Picked up ${$.model.activeId}.`
-              : overChanged && overId !== null
-                ? `${$.model.activeId} is over ${overId}.`
-                : $.model.announcement
-          })
-          if (started) {
-            next = next.emit(
-              DndContextEvents.DragStarted({ id: $.model.activeId, input: "pointer" })
-            )
-          }
-          if (overChanged) {
-            next = next.emit(DndContextEvents.DragOver({ activeId: $.model.activeId, overId }))
-          }
-          return next
-        },
-        DelayElapsed: ({ epoch }) => {
-          const activated = activateDelaySession($.model.session, epoch)
-          if (activated === undefined || $.model.activeId === null) {
-            return $
-          }
-          return $.set({
-            ...$.model,
-            session: activated,
-            announcement: `Picked up ${$.model.activeId}.`
-          }).emit(DndContextEvents.DragStarted({ id: $.model.activeId, input: "pointer" }))
-        },
-        Released: () => {
-          if (!$.model.session.pointer || $.model.activeId === null) {
-            return $
-          }
-          const activeId = $.model.activeId
-          if ($.model.session.phase === "pressed") {
-            return $.set(idleModel($.model)).emit(
-              DndContextEvents.DragAborted({ id: activeId, reason: "released" })
-            )
-          }
-          if ($.model.session.phase !== "dragging") {
-            return $
-          }
-          const overZone = $.model.droppables.find((z) => z.id === $.model.overId)
-          const activeItem = $.model.draggables.find((d) => d.id === activeId)
-          const accepted = overZone !== undefined && acceptsZone(overZone, activeItem)
-          const overId = $.model.overId
-          if ($.model.reduceMotion || options.dropAnimation?.disabled === true) {
-            return $.set({
-              ...idleModel($.model),
-              announcement:
-                overId !== null ? `Dropped ${activeId} onto ${overId}.` : `Dropped ${activeId}.`
-            }).emit(DndContextEvents.DragEnded({ activeId, overId, accepted }))
-          }
-          const overRect = overId !== null ? $.model.droppableRects[overId] : undefined
-          const settlePlace =
-            accepted && overRect !== undefined && $.model.activeRect !== null
-              ? {
-                  x:
-                    overRect.left +
-                    overRect.width / 2 -
-                    ($.model.activeRect.left + $.model.activeRect.width / 2),
-                  y:
-                    overRect.top +
-                    overRect.height / 2 -
-                    ($.model.activeRect.top + $.model.activeRect.height / 2)
-                }
-              : { x: 0, y: 0 }
-          const session = beginSettleSession($.model.session, "dropping", settlePlace)
-          return $.set({ ...$.model, session }).run(
-            HtmlCommand.waitForAnimations(RootRef, () =>
-              DndContextMessage.Settled({ generation: session.generation })
-            )
+            announcement: (announcement) =>
+              started
+                ? DndContextAnnouncement.PickedUp({ id: activeId })
+                : overChanged && overId !== null
+                  ? DndContextAnnouncement.Moved({ id: activeId, overId })
+                  : announcement
+          }).emit(
+            ...(started ? [DndContextEvents.StartedDrag({ id: activeId, input: "pointer" })] : []),
+            ...(overChanged ? [DndContextEvents.MovedOver({ id: activeId, overId })] : [])
           )
         },
-        Cancelled: () => {
-          if (
-            $.model.session.phase === "idle" ||
-            $.model.session.phase === "restoring" ||
-            $.model.activeId === null
-          ) {
-            return $
-          }
+        ElapsedActivationDelay: ({ epoch }) => {
+          const activated = activateDelaySession($.model.session, epoch)
           const activeId = $.model.activeId
-          if ($.model.session.phase === "pressed") {
-            return $.set(idleModel($.model))
+          if (activated === undefined || activeId === null) {
+            return $
           }
-          if ($.model.reduceMotion) {
-            return $.set({
-              ...idleModel($.model),
-              announcement: `Cancelled dragging ${activeId}.`
-            }).emit(DndContextEvents.DragCancelled({ id: activeId }))
+          return $.evolve({
+            session: activated,
+            announcement: DndContextAnnouncement.PickedUp({ id: activeId })
+          }).emit(DndContextEvents.StartedDrag({ id: activeId, input: "pointer" }))
+        },
+        ReleasedPointer: () => {
+          const { activeId, session } = $.model
+          if (!session.pointer || activeId === null) {
+            return $
           }
-          const session = beginSettleSession($.model.session, "restoring")
-          return $.set({
-            ...$.model,
-            session,
-            overId: null,
-            announcement: `Cancelled dragging ${activeId}.`
-          })
-            .emit(DndContextEvents.DragCancelled({ id: activeId }))
-            .run(
-              HtmlCommand.waitForAnimations(RootRef, () =>
-                DndContextMessage.Settled({ generation: session.generation })
-              )
+          if (session.phase === "pressed") {
+            return $.evolve(idleFields).emit(
+              DndContextEvents.AbortedDrag({ id: activeId, reason: "released" })
             )
-        },
-        Picked: ({ id }) => {
-          if ($.model.session.phase === "idle") {
-            const draggables = currentDraggables()
-            const droppables = currentDroppables()
-            const itemIdx = draggables.findIndex((d) => d.id === id)
-            const item = draggables[itemIdx]
-            if ($.props.disabled === true || item === undefined || item.disabled === true) {
-              return $
-            }
-            if (
-              options.onBeforeDragStart !== undefined &&
-              !options.onBeforeDragStart({ id, input: "keyboard" })
-            ) {
-              return $.emit(DndContextEvents.DragAborted({ id, reason: "beforeDragStart" }))
-            }
-            const session = startKeyboardSession($.model.session)
-            return $.set({
-              ...$.model,
-              draggables,
-              droppables,
-              session,
-              activeId: id,
-              overId: null,
-              announcement: `Picked up ${id}.`
-            })
-              .emit(DndContextEvents.DragStarted({ id, input: "keyboard" }))
-              .run(...measureCommands(session.epoch, itemIdx, droppables))
           }
-          if (
-            $.model.session.phase === "dragging" &&
-            !$.model.session.pointer &&
-            $.model.activeId === id
-          ) {
-            const activeIdx = $.model.draggables.findIndex((d) => d.id === id)
-            const overZone = $.model.droppables.find((z) => z.id === $.model.overId)
-            const activeItem = $.model.draggables[activeIdx]
-            const accepted = overZone !== undefined && acceptsZone(overZone, activeItem)
-            const overId = $.model.overId
-            const next = $.set({
-              ...idleModel($.model),
-              announcement: overId !== null ? `Dropped ${id} onto ${overId}.` : `Dropped ${id}.`
-            }).emit(DndContextEvents.DragEnded({ activeId: id, overId, accepted }))
-            return activeIdx !== -1
-              ? next.run(
-                  HtmlCommand.focus(DraggableRef.at(activeIdx), () => DndContextMessage.Ignored())
-                )
-              : next
-          }
-          return $
-        },
-        SteppedTarget: ({ delta }) => {
-          if (
-            $.model.session.phase !== "dragging" ||
-            $.model.session.pointer ||
-            $.model.activeId === null
-          ) {
+          if (session.phase !== "dragging") {
             return $
           }
-          const activeItem = $.model.draggables.find((d) => d.id === $.model.activeId)
-          const eligible = $.model.droppables.filter((z) => acceptsZone(z, activeItem))
-          if (eligible.length === 0) {
-            return $
+          if ($.model.reduceMotion || options.dropAnimation?.disabled === true) {
+            return dropped(activeId)
           }
-          const currentIndex =
-            $.model.overId !== null ? eligible.findIndex((z) => z.id === $.model.overId) : -1
-          const nextIndex =
-            currentIndex === -1
-              ? delta > 0
-                ? 0
-                : eligible.length - 1
-              : Math.min(eligible.length - 1, Math.max(0, currentIndex + delta))
-          const target = eligible[nextIndex]
-          if (target === undefined || target.id === $.model.overId) {
-            return $
-          }
-          return $.set({
-            ...$.model,
-            overId: target.id,
-            announcement: `${$.model.activeId} is over ${target.id}.`
-          }).emit(DndContextEvents.DragOver({ activeId: $.model.activeId, overId: target.id }))
+          const overId = $.model.overId
+          const overRect = overId !== null ? $.model.droppableRects[overId] : undefined
+          const activeRect = $.model.activeRect
+          const settlePlace =
+            accepted(activeId) && overRect !== undefined && activeRect !== null
+              ? {
+                  x: overRect.left + overRect.width / 2 - (activeRect.left + activeRect.width / 2),
+                  y: overRect.top + overRect.height / 2 - (activeRect.top + activeRect.height / 2)
+                }
+              : { x: 0, y: 0 }
+          const dropping = beginSettleSession(session, "dropping", settlePlace)
+          return $.evolve({ session: dropping }).run(waitForSettle(dropping.generation))
         },
-        MeasuredActive: ({ epoch, rect }) =>
+        CancelledPointer: cancel,
+        PressedEscape: cancel,
+        PressedKey: ({ id, key }) => {
+          if (key === " " || key === "Enter") {
+            return pick(id)
+          }
+          if (key === "Escape") {
+            return cancel()
+          }
+          const { activeId, session } = $.model
+          return session.phase !== "dragging" || session.pointer || activeId !== id
+            ? $
+            : moveTarget(activeId, key)
+        },
+        CompletedMeasureDraggable: ({ epoch, rect }) =>
           epoch !== $.model.session.epoch || rect === null ? $ : $.evolve({ activeRect: rect }),
-        MeasuredDroppable: ({ epoch, id, rect }) => {
+        CompletedMeasureDroppable: ({ epoch, id, rect }) => {
           if (epoch !== $.model.session.epoch || rect === null) {
             return $
           }
-          const nextModel = {
-            ...$.model,
-            droppableRects: { ...$.model.droppableRects, [id]: rect }
-          }
-          if (
-            nextModel.session.phase === "dragging" &&
-            nextModel.session.pointer &&
-            nextModel.activeId !== null
-          ) {
-            const overId = resolveOver(nextModel, nextModel.session.x, nextModel.session.y)
-            if (overId !== nextModel.overId) {
-              return $.set({ ...nextModel, overId }).emit(
-                DndContextEvents.DragOver({ activeId: nextModel.activeId, overId })
-              )
-            }
-          }
-          return $.set(nextModel)
+          const measured = { ...$.model.droppableRects, [id]: rect }
+          const { activeId, session } = $.model
+          const overId =
+            session.phase === "dragging" && session.pointer && activeId !== null
+              ? resolveOver({ ...$.model, droppableRects: measured }, $.props, session.x, session.y)
+              : $.model.overId
+          const next = $.evolve({ droppableRects: measured, overId })
+          return activeId !== null && overId !== $.model.overId
+            ? next.emit(DndContextEvents.MovedOver({ id: activeId, overId }))
+            : next
         },
-        Settled: ({ generation }) => {
-          if (generation !== $.model.session.generation || $.model.activeId === null) {
+        CompletedWaitForAnimations: ({ generation }) => {
+          const { activeId, session } = $.model
+          if (generation !== session.generation || activeId === null) {
             return $
           }
-          const activeId = $.model.activeId
-          if ($.model.session.phase === "dropping") {
-            const overZone = $.model.droppables.find((z) => z.id === $.model.overId)
-            const activeItem = $.model.draggables.find((d) => d.id === activeId)
-            const accepted = overZone !== undefined && acceptsZone(overZone, activeItem)
-            const overId = $.model.overId
-            return $.set({
-              ...idleModel($.model),
-              announcement:
-                overId !== null ? `Dropped ${activeId} onto ${overId}.` : `Dropped ${activeId}.`
-            }).emit(DndContextEvents.DragEnded({ activeId, overId, accepted }))
+          if (session.phase === "dropping") {
+            return dropped(activeId)
           }
-          if ($.model.session.phase === "restoring") {
-            return $.set(idleModel($.model))
+          if (session.phase === "restoring") {
+            return $.evolve(idleFields)
           }
           return $
         },
-        ChangedMotion: ({ reduce }) => $.evolve({ reduceMotion: reduce }),
-        Ignored: () => $
+        ChangedMotionPreference: ({ reduce }) => $.evolve({ reduceMotion: reduce }),
+        // Handled by the `outdated` check above.
+        ChangedProps: () => $
       })
     },
 
-    subscriptions: ({ model }) =>
-      commonDragSubscriptions({
+    subscriptions: ({ model, props }) => [
+      ...commonDragSubscriptions<DndContextMessageType>({
         phase: model.session.phase,
         epoch: model.session.epoch,
         sensor: model.session.sensor,
         sensors,
-        delayKeyPrefix: "dnd-ctx-delay",
-        onMotion: (reduce) => DndContextMessage.ChangedMotion({ reduce }),
-        onDelay: (epoch) => DndContextMessage.DelayElapsed({ epoch }),
-        onCancel: () => DndContextMessage.Cancelled()
+        delayKey: `${name}-activation-delay`,
+        onMotionPreference: (reduce) => DndContextMessage.ChangedMotionPreference({ reduce }),
+        onActivationDelay: (epoch) => DndContextMessage.ElapsedActivationDelay({ epoch }),
+        onEscape: () => DndContextMessage.PressedEscape(),
+        onPointerCancel: () => DndContextMessage.CancelledPointer()
       }),
+      outdated(model, props) && changedProps
+    ],
 
-    view: (h, model) => {
-      const props = h.props
-      const listDisabled = props.disabled === true
+    parts: (p, model) => {
+      const props = p.props
+      const contextDisabled = props.disabled === true
       const feedback: FeedbackMode = props.feedback ?? "default"
-      const { session } = model
-      const draggables =
-        props.controlled === true && props.draggables !== undefined && session.phase === "idle"
-          ? props.draggables
-          : model.draggables
-      const droppables =
-        props.controlled === true && props.droppables !== undefined && session.phase === "idle"
-          ? props.droppables
-          : model.droppables
-      const activeItem = draggables.find((d) => d.id === model.activeId)
+      const stale = outdated(model, props)
+      const session = stale ? resetSession(model.session) : model.session
+      const activeId = stale ? null : model.activeId
+      const overId = stale ? null : model.overId
+      const moving = isActivePhase(session.phase)
+      const findDraggable = lookup(name, props.draggables)
+      const findDroppable = lookup(name, props.droppables)
+      const activeItem = props.draggables.find((d) => d.id === activeId)
+      const active = moving ? activeItem : undefined
+      const accepts = (zoneId: string): boolean => {
+        return acceptsZone(findDroppable(zoneId).entry, activeItem)
+      }
 
-      const draggableEls = draggables.map((item, idx) => {
-        const disabled = listDisabled || item.disabled === true
+      const draggablePart = p.part((b, id: string) => {
+        const item = findDraggable(id).entry
+        const disabled = contextDisabled || item.disabled === true
         const isDragging =
-          session.phase !== "idle" && session.phase !== "pressed" && model.activeId === item.id
-        const isPlaceholder = isDragging && feedback !== "none" && feedback !== "move"
-        const isMovingInPlace = isDragging && feedback === "move"
-        return h.div
-          .key(item.id)
-          .ref(DraggableRef.at(idx))
-          .class(
-            `${classPrefix}-item`,
-            `${classPrefix}-draggable`,
-            isPlaceholder && `${classPrefix}-placeholder`,
-            isPlaceholder && feedback === "clone" && `${classPrefix}-clone-source`,
-            isMovingInPlace && `${classPrefix}-moving-item`,
-            isMovingInPlace &&
-              session.pointer &&
-              session.phase === "dragging" &&
-              `${classPrefix}-no-transition`,
-            disabled && `${classPrefix}-disabled`
-          )
-          .attr("tabindex", disabled ? undefined : "0")
-          .attr("aria-roledescription", "draggable")
-          .attr("aria-disabled", disabled ? "true" : undefined)
-          .attr("data-draggable-id", item.id)
-          .attr("data-dragging", isDragging ? "true" : undefined)
-          .style(isMovingInPlace ? { "--dnd-shift": `${session.x}px ${session.y}px` } : {})
-          .on(
-            "pointerdown",
-            (event) =>
-              !disabled && session.phase === "idle" && event.button === 0
-                ? DndContextMessage.Pressed({
-                    id: item.id,
-                    x: event.x,
-                    y: event.y,
-                    pointerType: event.pointerType === "" ? "mouse" : event.pointerType,
-                    timeStamp: now()
-                  })
-                : undefined,
-            { capturePointer: true }
-          )
-          .on("pointermove", (event) =>
-            session.pointer && (session.phase === "pressed" || session.phase === "dragging")
-              ? DndContextMessage.Moved({ x: event.x, y: event.y, timeStamp: now() })
-              : undefined
-          )
-          .on("pointerup", () =>
-            session.pointer && (session.phase === "pressed" || session.phase === "dragging")
-              ? DndContextMessage.Released()
-              : undefined
-          )
-          .on("pointercancel", () =>
-            session.phase !== "idle" ? DndContextMessage.Cancelled() : undefined
-          )
-          .on(
-            "keydown",
-            ({ key }) => {
-              if (
-                (key === " " || key === "Enter") &&
-                ((!disabled && session.phase === "idle") ||
-                  (!session.pointer && session.phase === "dragging" && model.activeId === item.id))
-              ) {
-                return DndContextMessage.Picked({ id: item.id })
-              }
-              if (!session.pointer && session.phase === "dragging" && model.activeId === item.id) {
-                if (key === "ArrowDown" || key === "ArrowRight") {
-                  return DndContextMessage.SteppedTarget({ delta: 1 })
-                }
-                if (key === "ArrowUp" || key === "ArrowLeft") {
-                  return DndContextMessage.SteppedTarget({ delta: -1 })
-                }
-              }
-              if (key === "Escape" && session.phase !== "idle") {
-                return DndContextMessage.Cancelled()
-              }
-              return undefined
-            },
-            { preventDefault: true }
-          )
-          .children(renderDraggable(h, item, { isDragging, isOverlay: false, classPrefix }))
-      })
-
-      const droppableEls = droppables.map((zone, idx) => {
-        const isOver = model.overId === zone.id
-        const acceptable = acceptsZone(zone, activeItem)
-        return h.div
-          .key(zone.id)
-          .ref(DroppableRef.at(idx))
-          .class(
-            `${classPrefix}-droppable`,
-            isOver && `${classPrefix}-over`,
-            isOver && !acceptable && `${classPrefix}-rejected`,
-            zone.disabled === true && `${classPrefix}-disabled`
-          )
-          .attr("data-droppable-id", zone.id)
-          .attr("data-over", isOver ? "true" : undefined)
-          .attr("data-accepts", activeItem !== undefined ? String(acceptable) : undefined)
-          .children(renderDroppable(h, zone, { isOver, acceptsActive: acceptable, classPrefix }))
-      })
-
-      const overlay =
-        activeItem !== undefined
-          ? renderDragOverlay({
-              h,
-              key: `${name}-overlay`,
-              phase: session.phase,
-              pointer: session.pointer,
-              x: session.x,
-              y: session.y,
-              sourceRect: model.activeRect,
-              classPrefix,
-              feedback,
-              dropAnimation: options.dropAnimation,
-              portal: props.portalOverlay,
-              content: renderOverlay(h, activeItem, { overId: model.overId, classPrefix })
+          session.phase !== "idle" && session.phase !== "pressed" && activeId === id
+        const placeholder = isDragging && feedback !== "none" && feedback !== "move"
+        const movingInPlace = isDragging && feedback === "move"
+        const keyboardDragging = !session.pointer && session.phase === "dragging" && activeId === id
+        const own = withOwnStyle(
+          b
+            .attrs({
+              class: classes(
+                `${classPrefix}-item`,
+                `${classPrefix}-draggable`,
+                placeholder && `${classPrefix}-placeholder`,
+                placeholder && feedback === "clone" && `${classPrefix}-clone-source`,
+                movingInPlace && `${classPrefix}-moving-item`,
+                movingInPlace &&
+                  session.pointer &&
+                  session.phase === "dragging" &&
+                  `${classPrefix}-no-transition`,
+                disabled && `${classPrefix}-disabled`
+              ),
+              tabindex: disabled ? undefined : "0",
+              "aria-roledescription": "draggable",
+              "aria-disabled": flag(disabled),
+              "data-draggable-id": id,
+              "data-dragging": flag(isDragging)
             })
-          : undefined
+            .ref(DraggableRef.at(id)),
+          { "--dnd-shift": movingInPlace ? `${session.x}px ${session.y}px` : undefined }
+        )
+        return withDragHandlers(
+          own,
+          { phase: session.phase, pointer: session.pointer, disabled, keyboardDragging },
+          {
+            pressed: (press) => DndContextMessage.PressedDraggable({ id, ...press }),
+            moved: (x, y) => DndContextMessage.MovedPointer({ x, y }),
+            released: () => DndContextMessage.ReleasedPointer(),
+            cancelled: () => DndContextMessage.CancelledPointer(),
+            key: (key) => DndContextMessage.PressedKey({ id, key })
+          }
+        )
+      })
 
-      return h.div
-        .ref(RootRef)
-        .class(
+      const droppablePart = p.part((b, id: string) => {
+        const zone = findDroppable(id).entry
+        const isOver = overId === id
+        const acceptable = acceptsZone(zone, activeItem)
+        return b
+          .attrs({
+            class: classes(
+              `${classPrefix}-droppable`,
+              isOver && `${classPrefix}-over`,
+              isOver && !acceptable && `${classPrefix}-rejected`,
+              zone.disabled === true && `${classPrefix}-disabled`
+            ),
+            "data-droppable-id": id,
+            "data-over": flag(isOver),
+            "data-accepts": activeItem === undefined ? undefined : String(acceptable)
+          })
+          .ref(DroppableRef.at(id))
+      })
+
+      const overlayPart = p.part((b) =>
+        overlayAttributes(b, {
           classPrefix,
-          `${classPrefix}-context`,
-          session.phase !== "idle" && `${classPrefix}-dragging`
+          session,
+          sourceRect: model.activeRect,
+          feedback,
+          dropAnimation: options.dropAnimation,
+          portal: props.portalOverlay === true
+        })
+      )
+
+      return {
+        phase: session.phase,
+        dragging: moving,
+        active,
+        overId: overId ?? undefined,
+        accepts,
+        overlayVisible:
+          active !== undefined &&
+          model.activeRect !== null &&
+          feedback !== "none" &&
+          feedback !== "move",
+        announcement: model.announcement ?? undefined,
+        root: p.part((b) =>
+          b
+            .attrs({
+              class: classes(
+                classPrefix,
+                `${classPrefix}-context`,
+                session.phase !== "idle" && `${classPrefix}-dragging`
+              ),
+              "data-phase": session.phase
+            })
+            .ref(RootRef)
+        ),
+        draggable: keyedById(draggablePart),
+        droppable: keyedById(droppablePart),
+        overlay: keyedAs(overlayPart, `${name}-overlay`),
+        status: p.part((b) =>
+          b.attrs({
+            class: `${classPrefix}-live`,
+            role: "status",
+            "aria-live": "polite",
+            "aria-atomic": "true"
+          })
         )
-        .attr("role", "region")
-        .attr("aria-label", props.ariaLabel ?? "Drag and drop context")
-        .attr("data-phase", session.phase)
-        .children(
-          h.div.class(`${classPrefix}-draggables`).children(draggableEls),
-          h.div.class(`${classPrefix}-droppables`).children(droppableEls),
-          overlay,
-          h.div
-            .class(`${classPrefix}-live`)
-            .attr("role", "status")
-            .attr("aria-live", "polite")
-            .children(model.announcement)
-        )
+      }
     }
   })
 }
 
-export const DndContext = createDndContext()
+export const DndContext: DndContextComponent = createDndContext()

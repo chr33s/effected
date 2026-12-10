@@ -1,9 +1,9 @@
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
-import { Predicate } from "effect"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import {
   codePoints,
   collectTextblocks,
+  headingLevel,
   isCollapsed,
   isSafeHref,
   isText,
@@ -13,13 +13,17 @@ import {
   selectionBounds,
   spansOf
 } from "../domain/node.ts"
-import type { Attrs, ElementNode, Mark, Node, Selection } from "../domain/node.ts"
-import type { Decoration, EditorSchema } from "../domain/runtime.ts"
+import type { Attrs, ElementNode, HeadingLevel, Mark, Node, Selection } from "../domain/node.ts"
+import { Decoration } from "../domain/runtime.ts"
+import type { EditorSchema } from "../domain/runtime.ts"
 import { EditorMessage } from "./messages.ts"
 
-type Msg = typeof EditorMessage.Type
-type H = Html.H<Msg>
-type Piece = View.Content<Msg>
+type H = Html.H<EditorMessage>
+type Piece = View.Content<EditorMessage>
+
+const isInline = Decoration.$is("Inline")
+const isNodeDecoration = Decoration.$is("Node")
+const isWidget = Decoration.$is("Widget")
 
 export type NodeViewRenderer = (
   h: H,
@@ -87,8 +91,8 @@ const showCaret = (state: RenderState, path: ReadonlyArray<number>, offset: numb
 const point = (path: ReadonlyArray<number>, offset: number, shift: boolean) =>
   EditorMessage.PressedPoint({ path: [...path], offset, shift })
 
-const follow = (path: ReadonlyArray<number>, offset: number) =>
-  EditorMessage.MovedPoint({ path: [...path], offset })
+const entered = (path: ReadonlyArray<number>, offset: number) =>
+  EditorMessage.EnteredPoint({ path: [...path], offset })
 
 const inlineDecorationClasses = (
   decorations: ReadonlyArray<Decoration>,
@@ -98,7 +102,7 @@ const inlineDecorationClasses = (
   const classes: Array<string> = []
   for (const dec of decorations) {
     if (
-      Predicate.isTagged(dec, "Inline") &&
+      isInline(dec) &&
       dec.className !== undefined &&
       pathEqual(dec.path, path) &&
       offset >= dec.from &&
@@ -119,12 +123,7 @@ const widgetDecorationsAt = (
   const widgets: Array<Piece> = []
   for (let index = 0; index < decorations.length; index++) {
     const dec = decorations[index]
-    if (
-      dec !== undefined &&
-      Predicate.isTagged(dec, "Widget") &&
-      pathEqual(dec.path, path) &&
-      dec.offset === offset
-    ) {
+    if (dec !== undefined && isWidget(dec) && pathEqual(dec.path, path) && dec.offset === offset) {
       widgets.push(
         h.span
           .key(`widget-${pathKey(path)}:${offset}:${index}`)
@@ -143,18 +142,13 @@ const nodeDecorationClasses = (
 ): ReadonlyArray<string> => {
   const classes: Array<string> = []
   for (const dec of decorations) {
-    if (
-      Predicate.isTagged(dec, "Node") &&
-      dec.className !== undefined &&
-      pathEqual(dec.path, path)
-    ) {
+    if (isNodeDecoration(dec) && dec.className !== undefined && pathEqual(dec.path, path)) {
       classes.push(dec.className)
     }
   }
   return classes
 }
 
-/** Later wraps sit outside earlier ones, so a link ends up around the other marks. */
 const wrapMarks = (
   h: H,
   children: ReadonlyArray<Piece>,
@@ -253,14 +247,14 @@ const renderInline = (
               .key(`${pathKey(path)}:${charOffset}`)
               .class(selected && "is-selected", ...decoClasses)
               .on("pointerdown", ({ shift }) => point(path, charOffset, shift))
-              .on("pointerenter", () => follow(path, charOffset))
+              .on("pointerenter", () => entered(path, charOffset))
           : h.span
               .key(`${pathKey(path)}:${charOffset}`)
               .class(`${p}-char`, selected && "is-selected", ...decoClasses)
               .on("pointerdown", ({ shift }) => point(path, charOffset, shift))
-              .on("pointerenter", () => follow(path, charOffset))
+              .on("pointerenter", () => entered(path, charOffset))
               .on("dblclick", () =>
-                EditorMessage.PressedWord({ path: [...path], offset: charOffset })
+                EditorMessage.DoubleClickedChar({ path: [...path], offset: charOffset })
               )
               .children(char)
       spanPieces.push(token)
@@ -281,31 +275,26 @@ const renderInline = (
       .class(`${p}-tail`)
       .attr("aria-hidden", "true")
       .on("pointerdown", ({ shift }) => point(path, lengthOf(content), shift))
-      .on("pointerenter", () => follow(path, lengthOf(content)))
-      .on("dblclick", () => EditorMessage.PressedBlock({ path: [...path] }))
+      .on("pointerenter", () => entered(path, lengthOf(content)))
+      .on("dblclick", () => EditorMessage.DoubleClickedBlockTail({ path: [...path] }))
   )
   return pieces
 }
 
-const headingTag = (h: H, level: string | number | undefined) => {
+const headingTag = (h: H, level: HeadingLevel) => {
   switch (level) {
+    case 1:
+      return h.h1
     case 2:
-    case "2":
       return h.h2
     case 3:
-    case "3":
       return h.h3
     case 4:
-    case "4":
       return h.h4
     case 5:
-    case "5":
       return h.h5
     case 6:
-    case "6":
       return h.h6
-    default:
-      return h.h1
   }
 }
 
@@ -368,7 +357,7 @@ const renderNode = (
         .attr("data-path", pathKey(path))
         .children(h.code.class(`${p}-codeblock`).children(inline))
     }
-    const tag = node.type === "heading" ? headingTag(h, node.attrs.level) : h.p
+    const tag = node.type === "heading" ? headingTag(h, headingLevel(node)) : h.p
     return tag
       .key(pathKey(path))
       .class(`${p}-textblock`, `${p}-${node.type}`, ...blockStateClasses)
@@ -410,7 +399,7 @@ const renderNode = (
       : h.div
           .class(`${p}-document-rest`)
           .on("pointerdown", ({ shift }) => point(last.path, lengthOf(last.node.content), shift))
-          .on("pointerenter", () => follow(last.path, lengthOf(last.node.content)))
+          .on("pointerenter", () => entered(last.path, lengthOf(last.node.content)))
   return h.div.class(`${p}-document`).children([...children, rest])
 }
 

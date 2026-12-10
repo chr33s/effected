@@ -76,7 +76,6 @@ export type MultiContainerEvent = Data.TaggedEnum<{
   Settled: Record<never, never>
 }>
 
-/** Constructors and matchers for {@link MultiContainerEvent}. */
 export const MultiContainerEvent = Data.taggedEnum<MultiContainerEvent>()
 
 export type MultiContainerTransition = Data.TaggedEnum<{
@@ -112,7 +111,6 @@ export type MultiContainerTransition = Data.TaggedEnum<{
   Cancelled: { readonly itemId: string; readonly containerId: string }
 }>
 
-/** Constructors and matchers for {@link MultiContainerTransition}. */
 export const MultiContainerTransition = Data.taggedEnum<MultiContainerTransition>()
 
 export interface MultiContainerOutcome {
@@ -205,7 +203,8 @@ export function moveBetweenContainers(
   })
 }
 
-const restContainers = (drag: MultiContainerDragState): MultiContainerDragState => ({
+/** The drag at rest, keeping the counters that tell stale results apart. */
+export const restContainers = (drag: MultiContainerDragState): MultiContainerDragState => ({
   ...idleContainersDrag,
   session: resetSession(drag.session)
 })

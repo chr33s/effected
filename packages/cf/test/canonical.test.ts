@@ -3,18 +3,15 @@ import { mkdtemp, readdir } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { describe, it } from "node:test"
-import { Effect } from "effect"
-import {
-  canonicalProps,
-  parseOrigin,
-  physicalNameProblem,
-  retentionOutOfRange
-} from "../src/canonical.ts"
+import { Effect, Option, Schema } from "effect"
+import { Digest } from "effect/crypto"
+import { apiPropsHash, canonicalProps } from "../src/canonical.ts"
+import { DnsName, MessageRetention, Origin, R2Name, decodeResource } from "../src/props.ts"
 import type { Resource } from "../src/resource.ts"
 import type { StateResource } from "../src/state-model.ts"
 import { fileStore } from "./fake-api.ts"
 
-/** Deterministic PRNG (Mulberry32) so property tests are reproducible. */
+/** Seeded Mulberry32 so property tests are reproducible. */
 const createRng = (seed: number) => {
   let state = seed >>> 0
   const next = (): number => {
@@ -62,8 +59,13 @@ const hostAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
 const lowerNum = "abcdefghijklmnopqrstuvwxyz0123456789"
 const lowerNumHyphen = "abcdefghijklmnopqrstuvwxyz0123456789-"
 
+const parseOrigin = (value: string) => Option.getOrUndefined(Schema.decodeOption(Origin)(value))
+const isR2Name = Schema.is(R2Name)
+const isDnsName = Schema.is(DnsName)
+const outOfRange = (value: number) => !Schema.is(MessageRetention)(value)
+
 describe("canonical properties", () => {
-  it("parseOrigin round-trips percent-encoded credentials, databases, schemes, and ports", () => {
+  it("Origin round-trips percent-encoded credentials, databases, schemes, and ports", () => {
     const rng = createRng(0x1a_2b_3c_4d)
     const schemes = ["postgres", "postgresql", "mysql"] as const
     for (let trial = 0; trial < 200; trial += 1) {
@@ -88,7 +90,7 @@ describe("canonical properties", () => {
     }
   })
 
-  it("parseOrigin rejects malformed percent-encoding, invalid ports, and unsupported schemes", () => {
+  it("Origin rejects malformed percent-encoding, invalid ports, and unsupported schemes", () => {
     assert.equal(parseOrigin("postgres://user:bad%ZZ@db.internal:5432/app"), undefined)
     assert.equal(parseOrigin("postgres://user:pass@db.internal:0/app"), undefined)
     assert.equal(parseOrigin("postgres://user:pass@db.internal:65536/app"), undefined)
@@ -131,7 +133,7 @@ describe("canonical properties", () => {
     }
   })
 
-  it("physicalNameProblem accepts all valid R2 and DNS names and rejects invalid ones", () => {
+  it("R2Name and DnsName accept all valid names and reject invalid ones", () => {
     const rng = createRng(0x99_88_77_66)
     for (let trial = 0; trial < 200; trial += 1) {
       const middleLen = rng.int(1, 61)
@@ -139,50 +141,47 @@ describe("canonical properties", () => {
         rng.stringFrom(lowerNum, 1, 1) +
         rng.stringFrom(lowerNumHyphen, middleLen, middleLen) +
         rng.stringFrom(lowerNum, 1, 1)
-      assert.equal(physicalNameProblem("r2", validR2), undefined, validR2)
-      assert.equal(physicalNameProblem("queue", validR2), undefined, validR2)
-      assert.equal(physicalNameProblem("hyperdrive", validR2), undefined, validR2)
-      assert.equal(physicalNameProblem("worker", validR2), undefined, validR2)
+      assert.equal(isR2Name(validR2), true, validR2)
+      assert.equal(isDnsName(validR2), true, validR2)
     }
 
     for (let trial = 0; trial < 50; trial += 1) {
       const short = rng.stringFrom(lowerNum, 1, 2)
-      assert.notEqual(physicalNameProblem("r2", short), undefined)
-      assert.equal(physicalNameProblem("queue", short), undefined)
-      assert.equal(physicalNameProblem("worker", short), undefined)
+      assert.equal(isR2Name(short), false)
+      assert.equal(isDnsName(short), true)
 
       const leadingHyphen = `-${rng.stringFrom(lowerNum, 2, 10)}`
-      assert.notEqual(physicalNameProblem("r2", leadingHyphen), undefined)
-      assert.notEqual(physicalNameProblem("queue", leadingHyphen), undefined)
+      assert.equal(isR2Name(leadingHyphen), false)
+      assert.equal(isDnsName(leadingHyphen), false)
 
       const trailingHyphen = `${rng.stringFrom(lowerNum, 2, 10)}-`
-      assert.notEqual(physicalNameProblem("r2", trailingHyphen), undefined)
-      assert.notEqual(physicalNameProblem("worker", trailingHyphen), undefined)
+      assert.equal(isR2Name(trailingHyphen), false)
+      assert.equal(isDnsName(trailingHyphen), false)
 
       const tooLong = rng.stringFrom(lowerNum, 64, 70)
-      assert.notEqual(physicalNameProblem("r2", tooLong), undefined)
-      assert.notEqual(physicalNameProblem("hyperdrive", tooLong), undefined)
+      assert.equal(isR2Name(tooLong), false)
+      assert.equal(isDnsName(tooLong), false)
     }
   })
 
-  it("retentionOutOfRange accepts integers in [60, 1_209_600] and rejects everything else", () => {
+  it("MessageRetention accepts integers in [60, 1_209_600] and rejects everything else", () => {
     const rng = createRng(0x42_42_42_42)
-    assert.equal(retentionOutOfRange(60), false)
-    assert.equal(retentionOutOfRange(1_209_600), false)
-    assert.equal(retentionOutOfRange(59), true)
-    assert.equal(retentionOutOfRange(1_209_601), true)
-    assert.equal(retentionOutOfRange(Number.NaN), true)
-    assert.equal(retentionOutOfRange(Number.POSITIVE_INFINITY), true)
-    assert.equal(retentionOutOfRange(Number.NEGATIVE_INFINITY), true)
+    assert.equal(outOfRange(60), false)
+    assert.equal(outOfRange(1_209_600), false)
+    assert.equal(outOfRange(59), true)
+    assert.equal(outOfRange(1_209_601), true)
+    assert.equal(outOfRange(Number.NaN), true)
+    assert.equal(outOfRange(Number.POSITIVE_INFINITY), true)
+    assert.equal(outOfRange(Number.NEGATIVE_INFINITY), true)
 
     for (let trial = 0; trial < 200; trial += 1) {
       const valid = rng.int(60, 1_209_600)
-      assert.equal(retentionOutOfRange(valid), false)
-      assert.equal(retentionOutOfRange(valid + 0.5), true)
+      assert.equal(outOfRange(valid), false)
+      assert.equal(outOfRange(valid + 0.5), true)
       const tooLow = rng.int(-10_000, 59)
-      assert.equal(retentionOutOfRange(tooLow), true)
+      assert.equal(outOfRange(tooLow), true)
       const tooHigh = rng.int(1_209_601, 5_000_000)
-      assert.equal(retentionOutOfRange(tooHigh), true)
+      assert.equal(outOfRange(tooHigh), true)
     }
   })
 
@@ -227,5 +226,28 @@ describe("canonical properties", () => {
 
     const files = await readdir(path.join(cwd, ".effected-cf", "shop"))
     assert.deepEqual(files, ["staging.json"])
+  })
+
+  it("hashes a Hyperdrive origin as 0.1.0 did", async () => {
+    const declaration: Resource = {
+      kind: "hyperdrive",
+      logicalName: "Pg",
+      physicalName: "shop-pg-staging",
+      props: { origin: "postgres://user:secret@db.internal/app" }
+    }
+    const hash = await Effect.runPromise(
+      decodeResource(declaration).pipe(
+        Effect.flatMap((resource) =>
+          resource.kind === "hyperdrive"
+            ? apiPropsHash(resource, declaration)
+            : Effect.die("not hyperdrive")
+        ),
+        Effect.provide(Digest.layerWebCrypto)
+      )
+    )
+    assert.equal(
+      hash,
+      '{"origin":"32fda8e17b47849d88503202436bf4857b35f0416ac6f3170f108b2769a82211"}'
+    )
   })
 })

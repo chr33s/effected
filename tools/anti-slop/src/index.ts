@@ -2,12 +2,7 @@ import type { OxlintConfig } from "oxlint"
 
 import plugin, { pluginName } from "./plugin.ts"
 
-/**
- * Effect rules from anti-slop, as an addon for `@cloudflare/oxlint-config`.
- *
- * Extend it after the Cloudflare preset. `import.meta.resolve` gives Oxlint an
- * absolute plugin path, which `extends` accepts (relative plugin paths do not).
- */
+/** `extends` accepts only absolute plugin paths, hence `import.meta.resolve`. */
 const config = {
   jsPlugins: [
     {

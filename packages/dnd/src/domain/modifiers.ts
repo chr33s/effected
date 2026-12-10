@@ -25,13 +25,11 @@ function clampToBoundingRect(transform: Transform, activeRect: Rect, bounds: Rec
   return { ...transform, x, y }
 }
 
-/** Locks translation to the vertical axis (`x = 0`). */
 export const restrictToVerticalAxis: Modifier = ({ transform }) => ({
   ...transform,
   x: 0
 })
 
-/** Locks translation to the horizontal axis (`y = 0`). */
 export const restrictToHorizontalAxis: Modifier = ({ transform }) => ({
   ...transform,
   y: 0
@@ -90,7 +88,7 @@ export function createSnapModifier(
   })
 }
 
-/** Composes an array of modifiers sequentially from left to right. */
+/** Applies `modifiers` left to right. */
 export function applyModifiers(modifiers: ReadonlyArray<Modifier>, args: ModifierArgs): Transform {
   let current = args.transform
   for (const modifier of modifiers) {

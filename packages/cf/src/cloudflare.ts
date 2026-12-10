@@ -1,80 +1,46 @@
 import { Effect } from "effect"
-import type { LocationHint } from "./canonical.ts"
 import type { DuplicateDeclaration } from "./errors.ts"
+import type {
+  AdoptProps,
+  AssetsProps,
+  ContainerProps,
+  CronProps,
+  D1Props,
+  DurableObjectProps,
+  EmailProps,
+  HyperdriveProps,
+  KVProps,
+  QueueProps,
+  R2Props,
+  RateLimitProps,
+  RouteProps,
+  VectorizeProps,
+  WorkflowProps
+} from "./props.ts"
 import type { Resource, ResourceKind } from "./resource.ts"
 import { Registry } from "./stack.ts"
 import { Stage } from "./stage.ts"
 
-export interface AdoptProps {
-  /** Take over an existing resource with this name. Removing the declaration later deletes it. */
-  readonly adopt?: boolean
-}
-
-export interface R2Props extends AdoptProps {
-  readonly locationHint?: LocationHint
-}
-
-export interface D1Props extends AdoptProps {
-  readonly migrations?: string
-}
-
-export type KVProps = AdoptProps
-
-export interface QueueProps extends AdoptProps {
-  /** 60 to 1,209,600. */
-  readonly messageRetentionSeconds?: number
-}
-
-export interface DurableObjectProps {
-  readonly className: string
-  readonly sqlite?: boolean
-}
-
-export interface WorkflowProps {
-  readonly className: string
-}
-
-export interface HyperdriveProps extends AdoptProps {
-  /** Postgres or MySQL connection string. Never logged or stored. */
-  readonly origin: string
-}
-
-export interface ContainerProps {
-  readonly className: string
-  readonly image?: string
-  readonly maxInstances?: number
-}
-
-export interface RateLimitProps {
-  readonly namespaceId: string
-  readonly limit: number
-  readonly period: 10 | 60
-}
-
-export interface VectorizeProps {
-  readonly dimensions: number
-  readonly metric: "cosine" | "euclidean" | "dot-product"
-}
+export type {
+  AdoptProps,
+  AssetsProps,
+  ContainerProps,
+  CronProps,
+  D1Props,
+  DurableObjectProps,
+  EmailProps,
+  HyperdriveProps,
+  KVProps,
+  QueueProps,
+  R2Props,
+  RateLimitProps,
+  RouteProps,
+  VectorizeProps,
+  WorkflowProps
+} from "./props.ts"
 
 export interface IcebergProps {
   readonly warehouse: Resource<"r2">
-}
-
-export interface AssetsProps {
-  readonly directory: string
-}
-
-export interface RouteProps {
-  readonly pattern: string
-  readonly zone?: string
-}
-
-export interface CronProps {
-  readonly schedule: string
-}
-
-export interface EmailProps {
-  readonly destinationAddress?: string
 }
 
 export interface WorkerProps {
@@ -94,22 +60,21 @@ type Mutable<T> = { -readonly [K in keyof T]: T[K] }
 const withAdopt = <Props extends AdoptProps>(declared: Props, props: AdoptProps | undefined) =>
   props?.adopt === true ? { ...declared, adopt: true } : declared
 
-const declareResource = <Kind extends ResourceKind, Props>(
+const declareResource = Effect.fnUntraced(function* <Kind extends ResourceKind, Props>(
   kind: Kind,
   logicalName: string,
   props: Props
-): Effect.Effect<Resource<Kind, Props>, DuplicateDeclaration, Stage | Registry> =>
-  Effect.gen(function* () {
-    const stage = yield* Stage
-    const registry = yield* Registry
-    const resource: Resource<Kind, Props> = {
-      logicalName,
-      kind,
-      physicalName: `${stage.app}-${logicalName.toLowerCase()}-${stage.name}`,
-      props
-    }
-    return yield* registry.register(resource)
-  })
+): Effect.fn.Return<Resource<Kind, Props>, DuplicateDeclaration, Stage | Registry> {
+  const stage = yield* Stage
+  const registry = yield* Registry
+  const resource: Resource<Kind, Props> = {
+    logicalName,
+    kind,
+    physicalName: `${stage.app}-${logicalName.toLowerCase()}-${stage.name}`,
+    props
+  }
+  return yield* registry.register(resource)
+})
 
 export const R2 = {
   bucket: (logicalName: string, props?: R2Props) => {

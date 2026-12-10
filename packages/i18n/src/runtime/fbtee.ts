@@ -1,26 +1,19 @@
 /**
- * A React-free runtime for code compiled by `@nkzw/fbtee-compiler`.
- *
- * The compiler rewrites `fbs("Hello", "desc")` into
- * `fbs._(table, args, { hk })` calls. This module implements that compiled
- * surface (`_`, `_param`, `_plural`, `_enum`, `_name`, `_pronoun`,
- * `_subject`, `_list`, `_implicitParam`) over fbtee's catalog format, so
- * `fbtee collect` / `prepare-translations` / `translate` work unchanged.
+ * A React-free runtime for code compiled by `@nkzw/fbtee-compiler`: the
+ * compiled `fbs._(table, args, { hk })` surface over fbtee's catalog format,
+ * so `fbtee collect` / `prepare-translations` / `translate` work unchanged.
  *
  * Ported from fbtee (MIT, Nakazawa Tech / Meta) without the React element
- * handling: rich `fbt` results are arrays of @effect/ui content instead.
- * Substituted values go through the locale's phonological rewrites
- * (`./rewrites.ts`).
+ * handling: rich `fbt` results are arrays of effect/ui content instead.
  */
-import type { View } from "@effect/ui"
-import type { Catalog, FbtTable, Gender, Pattern } from "../domain/schema.ts"
-import { availableLocaleChain, localeHierarchy, localeIdentity, sameLocale } from "./locale.ts"
-import { TOKEN_MARKER, applyPhonologicalRules } from "./rewrites.ts"
+import { Predicate } from "effect"
+import type { View } from "effect/ui"
+import { DefaultSourceLocale } from "../domain/schema.ts"
+import type { Catalog, FbtTable, Gender, LocaleTag, Pattern } from "../domain/schema.ts"
+import { BoundedCache } from "./cache.ts"
+import { availableLocaleChain, localeHierarchy } from "./locale.ts"
 import type { FallbackOptions } from "./locale.ts"
-
-// ---------------------------------------------------------------------------
-// Constants shared with the compiler's output
-// ---------------------------------------------------------------------------
+import { TOKEN_MARKER, applyPhonologicalRules } from "./rewrites.ts"
 
 export const IntlVariations = {
   GENDER_MALE: 1,
@@ -52,14 +45,10 @@ export const toIntlGender = (gender: Gender): IntlGender => intlGenders[gender]
 const asIntlGender = (value: number | undefined): IntlGender =>
   value === 1 || value === 2 ? value : 3
 
-// ---------------------------------------------------------------------------
-// Compiled-call shapes
-// ---------------------------------------------------------------------------
-
 type Key = string | number
-/** A substituted value: text, a number, or @effect/ui content (rich `fbt` only). */
+/** A substituted value: text, a number, or effect/ui content (rich `fbt` only). */
 export type TokenValue = string | number | ViewContent | View.Children<unknown, unknown>
-/** Any @effect/ui element or node, whatever messages it sends. */
+/** Any effect/ui element or node, whatever messages it sends. */
 export type ViewContent = View.Content<unknown, unknown>
 type Substitution = ReadonlyMap<string, TokenValue>
 /** `[table keys to try, substitutions]`, as the compiled `fbt._*` helpers return. */
@@ -67,13 +56,9 @@ export type TableArg = readonly [ReadonlyArray<Key> | null, Substitution | null]
 
 export interface MissingTranslation {
   readonly hashKey: string
-  readonly locale: string
-  readonly sourceLocale: string
+  readonly locale: LocaleTag
+  readonly sourceLocale: LocaleTag
 }
-
-// ---------------------------------------------------------------------------
-// Source-level API (what you write before compiling)
-// ---------------------------------------------------------------------------
 
 export type Conjunction = "and" | "none" | "or"
 export type Delimiter = "bullet" | "comma" | "semicolon"
@@ -139,7 +124,7 @@ export interface Compiled<Output> {
   _subject(value: IntlGender): TableArg
 }
 
-/** Rich text: strings interleaved with the @effect/ui content passed as params. */
+/** Rich text: strings interleaved with the effect/ui content passed as params. */
 export type Rich = string | View.Children<never, never>
 
 /** What a rich `fbt` param accepts: text, a number, or content sending `M`. */
@@ -148,7 +133,7 @@ export type FbtParam<M> = string | number | View.Content<M, unknown> | View.Chil
 /** Plain-string translator. Use for attributes, titles, `aria-*`, toasts. */
 export type FbsAPI = Api<string, string | number> & Compiled<string>
 /**
- * Rich translator. Params may be @effect/ui content (`h.a(...)`,
+ * Rich translator. Params may be effect/ui content (`h.a(...)`,
  * `h.strong(...)`) whose handlers send `M`, the reading component's message:
  * content sending anything else fails to compile.
  */
@@ -156,17 +141,11 @@ export type FbtAPI<M = never> = Api<Rich, FbtParam<M>> & Compiled<Rich>
 
 /**
  * A translator bound to one locale and viewer gender. Annotate destructured
- * bindings with this type so the fbtee compiler rewrites the calls:
- *
- * ```ts
- * const { fbs, fbt }: FbteeRuntime<MyMessage> = runtime(h.reads.locale)
- * ```
- *
- * `M` is the message type of content passed to `fbt.param`; leave it out
- * when the component only uses `fbs` or plain-text params.
+ * bindings with this type so the fbtee compiler rewrites the calls. `M` is
+ * the message type of content passed to `fbt.param`.
  */
 export interface FbteeRuntime<M = never> {
-  readonly locale: string
+  readonly locale: LocaleTag
   readonly gender: Gender
   readonly fbs: FbsAPI
   readonly fbt: FbtAPI<M>
@@ -178,10 +157,6 @@ export interface FbteeRuntime<M = never> {
   ) => Rich
 }
 
-// ---------------------------------------------------------------------------
-// Variations
-// ---------------------------------------------------------------------------
-
 const categoryToVariation = new Map<Intl.LDMLPluralRule, number>([
   ["zero", 16],
   ["one", 4],
@@ -191,22 +166,17 @@ const categoryToVariation = new Map<Intl.LDMLPluralRule, number>([
   ["other", 24]
 ])
 
-const pluralRules = new Map<string, Intl.PluralRules | null>()
-const getPluralRules = (locale: string): Intl.PluralRules | null => {
-  if (!pluralRules.has(locale)) {
-    const supported = localeHierarchy(locale).find((tag) => {
-      try {
-        return Intl.PluralRules.supportedLocalesOf([tag]).length > 0
-      } catch {
-        return false
-      }
-    })
-    pluralRules.set(locale, supported === undefined ? null : new Intl.PluralRules(supported))
-  }
-  return pluralRules.get(locale) ?? null
-}
+// `null`: no plural rules for the locale or any parent.
+const pluralRules = new BoundedCache<LocaleTag, Intl.PluralRules | null>(512)
+const getPluralRules = (locale: LocaleTag): Intl.PluralRules | null =>
+  pluralRules.getOrSet(locale, () => {
+    const supported = localeHierarchy(locale).find(
+      (tag) => Intl.PluralRules.supportedLocalesOf([tag]).length > 0
+    )
+    return supported === undefined ? null : new Intl.PluralRules(supported)
+  })
 
-const numberVariations = (n: number, locale: string): ReadonlyArray<Key> => {
+const numberVariations = (n: number, locale: LocaleTag): ReadonlyArray<Key> => {
   const variation = categoryToVariation.get(getPluralRules(locale)?.select(n) ?? "other") ?? 24
   return n === 1 ? ["_1", variation, "*"] : [variation, "*"]
 }
@@ -228,23 +198,9 @@ const pronounGenderKey = (usage: number, gender: GenderConst): number => {
   }
 }
 
-const numberFormats = new Map<string, Intl.NumberFormat>()
-const formatNumber = (value: number, locale: string): string => {
-  let format = numberFormats.get(locale)
-  if (format === undefined) {
-    try {
-      format = new Intl.NumberFormat(locale)
-    } catch {
-      format = new Intl.NumberFormat("en-US")
-    }
-    numberFormats.set(locale, format)
-  }
-  return format.format(value)
-}
-
-// ---------------------------------------------------------------------------
-// Table access and substitution
-// ---------------------------------------------------------------------------
+const numberFormats = new BoundedCache<LocaleTag, Intl.NumberFormat>(512)
+const formatNumber = (value: number, locale: LocaleTag): string =>
+  numberFormats.getOrSet(locale, () => new Intl.NumberFormat(locale)).format(value)
 
 const numberArgs = new WeakMap<TableArg, number>()
 
@@ -337,17 +293,17 @@ const dedupeStops = (value: string, punctuation: string): string => {
 }
 
 /**
- * View content or children. @effect/ui's bare builders (`h.br`) are callable,
+ * View content or children. effect/ui's bare builders (`h.br`) are callable,
  * so functions count as content too.
  */
 const isRichValue = (value: TokenValue): value is Exclude<TokenValue, string | number> =>
-  typeof value === "object" || typeof value === "function"
+  Predicate.isObjectKeyword(value)
 
-/** Replace `{tokens}`. View content is kept as separate pieces. */
+/** Replace `{tokens}`, keeping view content as separate pieces. */
 function substitute(
   template: string,
   values: Map<string, TokenValue>,
-  locale: string
+  locale: LocaleTag
 ): ReadonlyArray<TokenValue> {
   const objects: Array<Exclude<TokenValue, string | number>> = []
   const strings = template
@@ -414,7 +370,7 @@ const toFbt = (pieces: ReadonlyArray<TokenValue>): Rich => {
   return flat.map((piece) => (isContent(piece) ? piece : String(piece)))
 }
 
-const localizeArgs = (args: ReadonlyArray<TableArg>, locale: string): ReadonlyArray<TableArg> =>
+const localizeArgs = (args: ReadonlyArray<TableArg>, locale: LocaleTag): ReadonlyArray<TableArg> =>
   args.map((arg) => {
     const n = numberArgs.get(arg)
     return n === undefined ? arg : [numberVariations(n, locale), arg[1]]
@@ -438,15 +394,11 @@ const sourceApi = {
   sameParam: uncompiled
 }
 
-// ---------------------------------------------------------------------------
-// Runtime
-// ---------------------------------------------------------------------------
-
 export interface RuntimeOptions extends FallbackOptions {
-  readonly locale: string
+  readonly locale: LocaleTag
   readonly gender?: Gender | undefined
-  /** Catalogs by canonical locale. Read on every lookup, so a registry can grow. */
-  readonly catalogs: () => ReadonlyMap<string, Catalog>
+  /** Catalogs by locale. Read on every lookup, so a store can grow. */
+  readonly catalogs: () => ReadonlyMap<LocaleTag, Catalog>
   /**
    * Changes whenever the set of catalog locales changes, so the fallback
    * chain is recomputed only then. Without it the chain is recomputed when
@@ -458,31 +410,35 @@ export interface RuntimeOptions extends FallbackOptions {
 
 interface Resolved {
   /** The locale whose catalog supplied the table (or the source locale). */
-  readonly locale: string
+  readonly locale: LocaleTag
   readonly table: FbtTable
   readonly args: ReadonlyArray<TableArg> | null
 }
 
 export function createRuntime<M = never>(options: RuntimeOptions): FbteeRuntime<M> {
-  const { gender = "unknown", catalogs, sourceLocale = "en-US", onMissingTranslation } = options
-  const locale = localeIdentity(options.locale)
+  const {
+    locale,
+    gender = "unknown",
+    catalogs,
+    sourceLocale = DefaultSourceLocale,
+    onMissingTranslation
+  } = options
   const viewerGender = toIntlGender(gender)
   const reported = new Set<string>()
   const isSourceLocale = localeHierarchy(sourceLocale).includes(locale)
-  const sourceIsLocale = sameLocale(locale, sourceLocale)
+  const sourceIsLocale = locale === sourceLocale
   const version = options.version ?? (() => catalogs().size)
 
-  // The chain of catalog locales to try, with whether each is `locale`
-  // itself; recomputed only when the catalog set changes.
+  // Recomputed only when the catalog set changes.
   let chainVersion = Number.NaN
-  let chain: ReadonlyArray<{ readonly id: string; readonly same: boolean }> = []
+  let chain: ReadonlyArray<{ readonly id: LocaleTag; readonly same: boolean }> = []
   const currentChain = () => {
     const current = version()
     if (current !== chainVersion) {
       chainVersion = current
       chain = availableLocaleChain(locale, catalogs().keys(), options).map((id) => ({
         id,
-        same: sameLocale(id, locale)
+        same: id === locale
       }))
     }
     return chain
@@ -619,7 +575,6 @@ export function createRuntime<M = never>(options: RuntimeOptions): FbteeRuntime<
   const fbs: FbsAPI = make(toFbs)
 
   // fbtee's built-in list strings, with the hashes its catalogs use.
-  /** Pattern and hash for joining two non-final list items, per delimiter. */
   const listSeparators: Readonly<Record<Delimiter, readonly [pattern: string, hk: string]>> = {
     semicolon: ["{previous items}; {following items}", "3uo8du"],
     bullet: ["{previous items} • {following items}", "1UOVWD"],

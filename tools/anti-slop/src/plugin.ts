@@ -9,7 +9,6 @@ import { preferEffectMatchRule } from "./rules/prefer-effect-match.ts"
 
 export const pluginName = "anti-slop-effect"
 
-/** Opt-in Oxlint rules for Effect service and Layer architecture. */
 const antiSlopEffectPlugin: Plugin = {
   meta: { name: pluginName },
   rules: {

@@ -1,0 +1,276 @@
+import { Effect, Option, Schema, SchemaIssue, SchemaTransformation } from "effect"
+import { ResourceRejected } from "./errors.ts"
+import type { AccountKind, Resource, ResourceKind } from "./resource.ts"
+
+export const locationHints = ["apac", "eeur", "enam", "weur", "wnam", "oc"] as const
+export const LocationHint = Schema.Literals(locationHints)
+export type LocationHint = typeof LocationHint.Type
+
+export const R2Name = Schema.String.check(
+  Schema.isPattern(/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/, {
+    message:
+      "an R2 bucket name must be 3-63 characters, use only lowercase letters, numbers, and hyphens, and start and end with a letter or number"
+  })
+)
+
+/** Queue, Hyperdrive, and Worker names. */
+export const DnsName = Schema.String.check(
+  Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/, {
+    message:
+      "the name must be 1-63 characters of lowercase letters, numbers, and hyphens, and must not start or end with a hyphen"
+  })
+)
+
+const retentionMessage = "messageRetentionSeconds must be an integer from 60 to 1209600"
+
+export const MessageRetention = Schema.Number.check(
+  Schema.isInt({ message: retentionMessage }),
+  Schema.isBetween({ minimum: 60, maximum: 1_209_600 }, { message: retentionMessage })
+)
+
+export const DatabaseOrigin = Schema.Struct({
+  database: Schema.NonEmptyString,
+  host: Schema.NonEmptyString,
+  password: Schema.NonEmptyString,
+  port: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65_535 })),
+  scheme: Schema.Literals(["postgres", "postgresql", "mysql"]),
+  user: Schema.NonEmptyString
+})
+export type DatabaseOrigin = typeof DatabaseOrigin.Type
+
+const decodeOrigin = Schema.decodeUnknownOption(DatabaseOrigin)
+const decodeComponent = Option.liftThrowable(decodeURIComponent)
+
+const parseOrigin = (value: string): Option.Option<DatabaseOrigin> => {
+  if (!URL.canParse(value)) {
+    return Option.none()
+  }
+  const url = new URL(value)
+  const scheme = url.protocol.slice(0, -1)
+  const rawDatabase = url.pathname.slice(1)
+  if (rawDatabase.includes("/")) {
+    return Option.none()
+  }
+  const defaultPort = scheme === "mysql" ? 3306 : 5432
+  return Option.all({
+    user: decodeComponent(url.username),
+    password: decodeComponent(url.password),
+    database: decodeComponent(rawDatabase)
+  }).pipe(
+    Option.flatMap((parts) =>
+      decodeOrigin({
+        ...parts,
+        scheme,
+        host: url.hostname,
+        port: url.port === "" ? defaultPort : Number(url.port)
+      })
+    )
+  )
+}
+
+const originMessage =
+  "origin must be a postgres or mysql connection string with a user, password, host, and database"
+
+/** A connection string decoded into its parts. Failures never echo the input, which holds a password. */
+export const Origin = Schema.String.pipe(
+  Schema.decodeTo(
+    DatabaseOrigin,
+    SchemaTransformation.transformEffect({
+      decode: (value) =>
+        Effect.fromOption(parseOrigin(value)).pipe(
+          Effect.mapError(() => new SchemaIssue.InvalidValue({ message: originMessage }))
+        ),
+      encode: (origin) =>
+        Effect.succeed(
+          `${origin.scheme}://${encodeURIComponent(origin.user)}:${encodeURIComponent(origin.password)}@${origin.host}:${origin.port}/${encodeURIComponent(origin.database)}`
+        )
+    })
+  )
+)
+
+export const AdoptProps = Schema.Struct({
+  /** Take over an existing resource with this name. Removing the declaration later deletes it. */
+  adopt: Schema.optionalKey(Schema.Boolean)
+})
+export type AdoptProps = typeof AdoptProps.Encoded
+
+export const R2Props = Schema.Struct({
+  ...AdoptProps.fields,
+  locationHint: Schema.optionalKey(LocationHint)
+})
+export type R2Props = typeof R2Props.Encoded
+
+export const D1Props = Schema.Struct({
+  ...AdoptProps.fields,
+  /** Recorded, not applied. */
+  migrations: Schema.optionalKey(Schema.String)
+})
+export type D1Props = typeof D1Props.Encoded
+
+export const KVProps = AdoptProps
+export type KVProps = typeof KVProps.Encoded
+
+export const QueueProps = Schema.Struct({
+  ...AdoptProps.fields,
+  /** 60 to 1,209,600. */
+  messageRetentionSeconds: Schema.optionalKey(MessageRetention)
+})
+export type QueueProps = typeof QueueProps.Encoded
+
+export const HyperdriveProps = Schema.Struct({
+  ...AdoptProps.fields,
+  /** Postgres or MySQL connection string. Never logged or stored. */
+  origin: Origin
+})
+export type HyperdriveProps = typeof HyperdriveProps.Encoded
+
+export const DurableObjectProps = Schema.Struct({
+  className: Schema.String,
+  sqlite: Schema.optionalKey(Schema.Boolean)
+})
+export type DurableObjectProps = typeof DurableObjectProps.Encoded
+
+export const WorkflowProps = Schema.Struct({ className: Schema.String })
+export type WorkflowProps = typeof WorkflowProps.Encoded
+
+export const ContainerProps = Schema.Struct({
+  className: Schema.String,
+  image: Schema.optionalKey(Schema.String),
+  maxInstances: Schema.optionalKey(Schema.Int)
+})
+export type ContainerProps = typeof ContainerProps.Encoded
+
+export const RateLimitProps = Schema.Struct({
+  namespaceId: Schema.String.check(
+    Schema.isNonEmpty({ message: "rate limit namespaceId is required" })
+  ),
+  limit: Schema.Number.check(
+    Schema.isInt({ message: "rate limit limit must be a positive integer" }),
+    Schema.isGreaterThan(0, { message: "rate limit limit must be a positive integer" })
+  ),
+  period: Schema.Literals([10, 60]).annotate({
+    message: "rate limit period must be 10 or 60 seconds"
+  })
+})
+export type RateLimitProps = typeof RateLimitProps.Encoded
+
+export const VectorizeProps = Schema.Struct({
+  dimensions: Schema.Int,
+  metric: Schema.Literals(["cosine", "euclidean", "dot-product"])
+})
+export type VectorizeProps = typeof VectorizeProps.Encoded
+
+export const AssetsProps = Schema.Struct({ directory: Schema.String })
+export type AssetsProps = typeof AssetsProps.Encoded
+
+export const RouteProps = Schema.Struct({
+  pattern: Schema.String,
+  zone: Schema.optionalKey(Schema.String)
+})
+export type RouteProps = typeof RouteProps.Encoded
+
+export const CronProps = Schema.Struct({ schedule: Schema.String })
+export type CronProps = typeof CronProps.Encoded
+
+export const EmailProps = Schema.Struct({ destinationAddress: Schema.optionalKey(Schema.String) })
+export type EmailProps = typeof EmailProps.Encoded
+
+const NoProps = Schema.Struct({})
+
+const declared = <
+  const Kind extends ResourceKind,
+  Name extends Schema.Codec<string>,
+  Props extends Schema.Top
+>(
+  kind: Kind,
+  physicalName: Name,
+  props: Props
+) =>
+  Schema.Struct({
+    kind: Schema.Literal(kind),
+    logicalName: Schema.String,
+    physicalName,
+    props
+  })
+
+export const R2Resource = declared("r2", R2Name, R2Props)
+export type R2Resource = typeof R2Resource.Type
+export const D1Resource = declared("d1", Schema.String, D1Props)
+export type D1Resource = typeof D1Resource.Type
+export const KVResource = declared("kv", Schema.String, KVProps)
+export type KVResource = typeof KVResource.Type
+export const QueueResource = declared("queue", DnsName, QueueProps)
+export type QueueResource = typeof QueueResource.Type
+export const HyperdriveResource = declared("hyperdrive", DnsName, HyperdriveProps)
+export type HyperdriveResource = typeof HyperdriveResource.Type
+
+/** A Worker named by a tail or service binding. Only its identity is used. */
+const WorkerRef = declared("worker", Schema.String, Schema.Unknown)
+
+const bindable = [
+  R2Resource,
+  D1Resource,
+  KVResource,
+  QueueResource,
+  HyperdriveResource,
+  declared("ai", Schema.String, NoProps),
+  declared("aiGateway", Schema.String, NoProps),
+  declared("analyticsEngine", Schema.String, NoProps),
+  declared("assets", Schema.String, AssetsProps),
+  declared("browser", Schema.String, NoProps),
+  declared("container", Schema.String, ContainerProps),
+  declared("cron", Schema.String, CronProps),
+  declared("dispatchNamespace", Schema.String, NoProps),
+  declared("durableObject", Schema.String, DurableObjectProps),
+  declared("email", Schema.String, EmailProps),
+  declared("iceberg", Schema.String, Schema.Struct({ warehouse: R2Resource })),
+  declared("images", Schema.String, NoProps),
+  declared("pipeline", Schema.String, NoProps),
+  declared("rateLimit", Schema.String, RateLimitProps),
+  declared("route", Schema.String, RouteProps),
+  declared("secret", Schema.String, NoProps),
+  declared("vectorize", Schema.String, VectorizeProps),
+  declared("workerLoader", Schema.String, NoProps),
+  declared("workflow", Schema.String, WorkflowProps)
+] as const
+
+const Binding = Schema.Union([...bindable, WorkerRef])
+export type Binding = typeof Binding.Type
+
+export const WorkerResource = declared(
+  "worker",
+  DnsName,
+  Schema.Struct({
+    entrypoint: Schema.String,
+    bindings: Schema.Record(Schema.String, Binding),
+    assets: Schema.optionalKey(declared("assets", Schema.String, AssetsProps)),
+    crons: Schema.optionalKey(Schema.Array(declared("cron", Schema.String, CronProps))),
+    routes: Schema.optionalKey(Schema.Array(declared("route", Schema.String, RouteProps))),
+    secrets: Schema.optionalKey(Schema.Array(declared("secret", Schema.String, NoProps))),
+    consumes: Schema.optionalKey(Schema.Array(QueueResource)),
+    tail: Schema.optionalKey(WorkerRef),
+    compatibilityDate: Schema.optionalKey(Schema.String)
+  })
+)
+export type WorkerResource = typeof WorkerResource.Type
+
+/** A declaration whose props have been decoded and checked for its kind. */
+export const DeclaredResource = Schema.Union([...bindable, WorkerResource])
+export type DeclaredResource = typeof DeclaredResource.Type
+
+export type AccountResource = Extract<DeclaredResource, { readonly kind: AccountKind }>
+
+const decodeDeclared = Schema.decodeUnknownEffect(DeclaredResource)
+
+/** The one place props are checked. Everything after it uses the decoded types. */
+export const decodeResource = (resource: Resource) =>
+  decodeDeclared(resource).pipe(
+    Effect.mapError(
+      (error) =>
+        new ResourceRejected({
+          kind: resource.kind,
+          logicalName: resource.logicalName,
+          message: `${resource.physicalName}: ${error.message}`
+        })
+    )
+  )

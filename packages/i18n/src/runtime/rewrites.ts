@@ -1,17 +1,16 @@
 /**
  * Phonological rewrites at token boundaries, ported from fbt / fbtee (MIT).
  *
- * Translators write shorthand next to a token, e.g. Turkish `{name}'(y)i`,
- * and the rules for the message's locale resolve it once the value is known
- * ("Ahmet'i", "Ayşe'yi"). Substituted values are wrapped in `\u0001`
- * markers so rules can see where a value starts and ends; the markers are
- * removed afterwards. (fbtee 6 dropped the markers, which left most of these
- * rules unable to match; this restores fbt's behaviour.)
+ * Substituted values are wrapped in `\u0001` markers so rules can see where
+ * a value starts and ends; the markers are removed afterwards. fbtee 6
+ * dropped the markers, leaving most rules unable to match; this restores
+ * fbt's behaviour.
  *
- * Rule syntax: `/regex/` keys and `$n` replacements; metaclasses such as
- * `_C` (consonant), `_V` (vowel), `_B` (word start) and `_E` (word end)
- * expand before compiling.
+ * Metaclasses such as `_C` (consonant), `_V` (vowel), `_B` (word start) and
+ * `_E` (word end) expand before compiling.
  */
+import type { LocaleTag } from "../domain/schema.ts"
+import { BoundedCache } from "./cache.ts"
 import { localeHierarchy } from "./locale.ts"
 
 export const TOKEN_MARKER = "\u0001"
@@ -185,7 +184,7 @@ const rewrites = new Map<string, RuleSet>([
 
 /** One compiled rule: rewrites a whole piece of text. */
 type Rule = (text: string) => string
-const compiled = new Map<string, ReadonlyArray<Rule>>()
+const compiled = new BoundedCache<LocaleTag, ReadonlyArray<Rule>>(512)
 
 const unwrap = (rule: string): string => rule.slice(1, -1)
 
@@ -211,19 +210,15 @@ function compile(set: RuleSet | undefined): ReadonlyArray<Rule> {
   })
 }
 
-function rulesFor(locale: string): ReadonlyArray<Rule> {
-  let rules = compiled.get(locale)
-  if (rules === undefined) {
+const rulesFor = (locale: LocaleTag): ReadonlyArray<Rule> =>
+  compiled.getOrSet(locale, () => {
     // Rules are per language; a tag or any parent may name them.
     const key = localeHierarchy(locale).find((tag) => rewrites.has(tag))
-    rules = compile(key === undefined ? undefined : rewrites.get(key))
-    compiled.set(locale, rules)
-  }
-  return rules
-}
+    return compile(key === undefined ? undefined : rewrites.get(key))
+  })
 
 /** Apply `locale`'s rewrites to text whose values are wrapped in markers, then drop the markers. */
-export function applyPhonologicalRules(text: string, locale: string): string {
+export function applyPhonologicalRules(text: string, locale: LocaleTag): string {
   return rulesFor(locale)
     .reduce((result, rule) => rule(result), text)
     .replaceAll(TOKEN_MARKER, "")

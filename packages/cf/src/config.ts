@@ -1,8 +1,9 @@
 import { Effect, FileSystem, Path } from "effect"
-import { isAccountKind, isRecord, resourceKey, workerView } from "./canonical.ts"
-import { InvalidInput, StateError } from "./errors.ts"
-import { failWith } from "./state-model.ts"
-import type { Resource } from "./resource.ts"
+import { resourceKey } from "./canonical.ts"
+import { InvalidInput, NotApplied, StateError } from "./errors.ts"
+import type { Binding, DeclaredResource, WorkerResource } from "./props.ts"
+import { isAccountKind } from "./resource.ts"
+import { ioError } from "./state-model.ts"
 
 const defaultCompatibilityDate = "2026-12-09"
 
@@ -10,106 +11,80 @@ const identifier = /^[A-Za-z_$][A-Za-z0-9_$]*$/
 
 const key = (name: string): string => (identifier.test(name) ? name : JSON.stringify(name))
 
-const stringField = (resource: Resource, name: string): string | undefined => {
-  if (!isRecord(resource.props)) {
-    return undefined
-  }
-  const value = resource.props[name]
-  return typeof value === "string" ? value : undefined
-}
+type BindingLine =
+  | { readonly line: string; readonly className?: string; readonly sqlite?: boolean }
+  | { readonly skipped: string }
 
 const bindingLine = (
   name: string,
-  resource: Resource,
+  binding: Binding,
   ids: ReadonlyMap<string, string>,
   workerName: string
-): { readonly line: string; readonly className?: string } | { readonly skipped: string } => {
-  if (resource.kind === "r2") {
-    return { line: `${key(name)}: bindings.r2({ name: ${JSON.stringify(resource.physicalName)} })` }
+): BindingLine => {
+  const withId = (render: (id: string) => string): BindingLine => {
+    const id = ids.get(resourceKey(binding))
+    return id === undefined
+      ? { skipped: `${name} (${binding.kind}) has no Cloudflare id in state` }
+      : { line: `${key(name)}: ${render(JSON.stringify(id))}` }
   }
-  if (resource.kind === "kv" || resource.kind === "d1" || resource.kind === "hyperdrive") {
-    const id = ids.get(resourceKey(resource))
-    if (id === undefined) {
-      return { skipped: `${name} (${resource.kind}) has no Cloudflare id in state` }
+  switch (binding.kind) {
+    case "r2":
+      return {
+        line: `${key(name)}: bindings.r2({ name: ${JSON.stringify(binding.physicalName)} })`
+      }
+    case "kv":
+      return withId((id) => `bindings.kv({ id: ${id} })`)
+    case "hyperdrive":
+      return withId((id) => `bindings.hyperdrive({ id: ${id} })`)
+    case "d1":
+      return withId(
+        (id) => `bindings.d1({ id: ${id}, name: ${JSON.stringify(binding.physicalName)} })`
+      )
+    case "queue":
+      return {
+        line: `${key(name)}: bindings.queue({ name: ${JSON.stringify(binding.physicalName)} })`
+      }
+    case "durableObject": {
+      const { className, sqlite } = binding.props
+      return {
+        className,
+        sqlite: sqlite === true,
+        line: `${key(name)}: bindings.durableObject({ worker: ${JSON.stringify(workerName)}, exportName: ${JSON.stringify(className)} })`
+      }
     }
-    if (resource.kind === "kv") {
-      return { line: `${key(name)}: bindings.kv({ id: ${JSON.stringify(id)} })` }
+    case "ai":
+      return { line: `${key(name)}: bindings.ai()` }
+    case "browser":
+      return { line: `${key(name)}: bindings.browser()` }
+    case "images":
+      return { line: `${key(name)}: bindings.images()` }
+    case "email": {
+      const destination = binding.props.destinationAddress
+      const call =
+        destination === undefined
+          ? "bindings.sendEmail()"
+          : `bindings.sendEmail({ destinationAddress: ${JSON.stringify(destination)} })`
+      return { line: `${key(name)}: ${call}` }
     }
-    if (resource.kind === "hyperdrive") {
-      return { line: `${key(name)}: bindings.hyperdrive({ id: ${JSON.stringify(id)} })` }
+    case "rateLimit": {
+      const { namespaceId, limit, period } = binding.props
+      return {
+        line: `${key(name)}: bindings.rateLimit({ namespace: ${JSON.stringify(namespaceId)}, simple: { limit: ${limit}, period: ${period} } })`
+      }
     }
-    return {
-      line: `${key(name)}: bindings.d1({ id: ${JSON.stringify(id)}, name: ${JSON.stringify(resource.physicalName)} })`
-    }
+    default:
+      return { skipped: `${name} (${binding.kind})` }
   }
-  if (resource.kind === "queue") {
-    return {
-      line: `${key(name)}: bindings.queue({ name: ${JSON.stringify(resource.physicalName)} })`
-    }
-  }
-  if (resource.kind === "durableObject") {
-    const className = stringField(resource, "className")
-    if (className === undefined) {
-      return { skipped: `${name} (durableObject) has no className` }
-    }
-    return {
-      className,
-      line: `${key(name)}: bindings.durableObject({ worker: ${JSON.stringify(workerName)}, exportName: ${JSON.stringify(className)} })`
-    }
-  }
-  if (resource.kind === "ai") {
-    return { line: `${key(name)}: bindings.ai()` }
-  }
-  if (resource.kind === "browser") {
-    return { line: `${key(name)}: bindings.browser()` }
-  }
-  if (resource.kind === "images") {
-    return { line: `${key(name)}: bindings.images()` }
-  }
-  if (resource.kind === "email") {
-    const destination = stringField(resource, "destinationAddress")
-    const call =
-      destination === undefined
-        ? "bindings.sendEmail()"
-        : `bindings.sendEmail({ destinationAddress: ${JSON.stringify(destination)} })`
-    return { line: `${key(name)}: ${call}` }
-  }
-  if (resource.kind === "rateLimit") {
-    if (!isRecord(resource.props)) {
-      return { skipped: `${name} (rateLimit)` }
-    }
-    const namespaceId = stringField(resource, "namespaceId")
-    const limit = resource.props["limit"]
-    const period = resource.props["period"]
-    if (
-      typeof namespaceId !== "string" ||
-      typeof limit !== "number" ||
-      !Number.isInteger(limit) ||
-      limit <= 0 ||
-      (period !== 10 && period !== 60)
-    ) {
-      return { skipped: `${name} (rateLimit)` }
-    }
-    return {
-      line: `${key(name)}: bindings.rateLimit({ namespace: ${JSON.stringify(namespaceId)}, simple: { limit: ${limit}, period: ${period} } })`
-    }
-  }
-  return { skipped: `${name} (${resource.kind})` }
 }
 
-const renderWorker = (resource: Resource, ids: ReadonlyMap<string, string>) => {
-  const view = workerView(resource)
-  if (view === undefined) {
-    return Effect.fail(
-      new InvalidInput({ message: `worker ${resource.logicalName} has no entrypoint` })
-    )
-  }
+const renderWorker = (worker: WorkerResource, ids: ReadonlyMap<string, string>) => {
+  const { props } = worker
   const env: Array<string> = []
   const envKeys = new Set<string>()
   const skipped: Array<string> = []
   const classes = new Map<string, "sqlite" | "legacy-kv">()
-  for (const [name, binding] of view.bindings) {
-    const rendered = bindingLine(name, binding, ids, resource.physicalName)
+  for (const [name, binding] of Object.entries(props.bindings)) {
+    const rendered = bindingLine(name, binding, ids, worker.physicalName)
     if ("skipped" in rendered) {
       skipped.push(rendered.skipped.replaceAll(/[\r\n]+/g, " "))
       continue
@@ -117,8 +92,7 @@ const renderWorker = (resource: Resource, ids: ReadonlyMap<string, string>) => {
     envKeys.add(name)
     env.push(rendered.line)
     if (rendered.className !== undefined) {
-      const sqlite = isRecord(binding.props) && binding.props["sqlite"] === true
-      const storage = sqlite ? "sqlite" : "legacy-kv"
+      const storage = rendered.sqlite === true ? "sqlite" : "legacy-kv"
       const previous = classes.get(rendered.className)
       if (previous !== undefined && previous !== storage) {
         return Effect.fail(
@@ -130,29 +104,30 @@ const renderWorker = (resource: Resource, ids: ReadonlyMap<string, string>) => {
       classes.set(rendered.className, storage)
     }
   }
-  for (const secret of view.secrets) {
-    if (envKeys.has(secret)) {
+  for (const secret of props.secrets ?? []) {
+    const secretName = secret.logicalName
+    if (envKeys.has(secretName)) {
       return Effect.fail(
         new InvalidInput({
-          message: `env key ${secret} is declared more than once on worker ${resource.logicalName}`
+          message: `env key ${secretName} is declared more than once on worker ${worker.logicalName}`
         })
       )
     }
-    envKeys.add(secret)
-    env.push(`${key(secret)}: bindings.secret()`)
+    envKeys.add(secretName)
+    env.push(`${key(secretName)}: bindings.secret()`)
   }
   const triggers: Array<string> = []
-  for (const schedule of view.crons) {
-    triggers.push(`triggers.scheduled({ schedule: ${JSON.stringify(schedule)} })`)
+  for (const cron of props.crons ?? []) {
+    triggers.push(`triggers.scheduled({ schedule: ${JSON.stringify(cron.props.schedule)} })`)
   }
-  for (const queue of view.consumes) {
-    triggers.push(`triggers.queue({ name: ${JSON.stringify(queue)} })`)
+  for (const queue of props.consumes ?? []) {
+    triggers.push(`triggers.queue({ name: ${JSON.stringify(queue.physicalName)} })`)
   }
-  for (const route of view.routes) {
-    const zone = route.zone === undefined ? "" : `, zone: ${JSON.stringify(route.zone)}`
-    triggers.push(`triggers.fetch({ pattern: ${JSON.stringify(route.pattern)}${zone} })`)
+  for (const route of props.routes ?? []) {
+    const zone = route.props.zone === undefined ? "" : `, zone: ${JSON.stringify(route.props.zone)}`
+    triggers.push(`triggers.fetch({ pattern: ${JSON.stringify(route.props.pattern)}${zone} })`)
   }
-  const date = view.compatibilityDate ?? defaultCompatibilityDate
+  const date = props.compatibilityDate ?? defaultCompatibilityDate
   const imported = ["defineConfig"]
   if (env.length > 0) {
     imported.push("bindings")
@@ -167,20 +142,20 @@ const renderWorker = (resource: Resource, ids: ReadonlyMap<string, string>) => {
     "// Generated by @chr33s/effected-cf. Do not edit.",
     "// Does not deploy. Run `cf deploy` with this file.",
     skipped.length === 0 ? undefined : `// Not emitted: ${skipped.join(", ")}.`,
-    view.compatibilityDate === undefined
+    props.compatibilityDate === undefined
       ? `// compatibilityDate defaults to ${defaultCompatibilityDate}. Set it on Worker.of to change it.`
       : undefined,
     `import { ${imported.join(", ")} } from "cf/config"`,
-    `import * as entrypoint from ${JSON.stringify(view.entrypoint)} with { type: "cf-worker" }`,
+    `import * as entrypoint from ${JSON.stringify(props.entrypoint)} with { type: "cf-worker" }`,
     "",
     "export default defineConfig({",
     "  worker: {",
-    `    name: ${JSON.stringify(resource.physicalName)},`,
+    `    name: ${JSON.stringify(worker.physicalName)},`,
     "    entrypoint,",
     `    compatibilityDate: ${JSON.stringify(date)},`
   ]
-  if (view.assetsDirectory !== undefined) {
-    lines.push(`    assets: { directory: ${JSON.stringify(view.assetsDirectory)} },`)
+  if (props.assets !== undefined) {
+    lines.push(`    assets: { directory: ${JSON.stringify(props.assets.props.directory)} },`)
   }
   if (classes.size > 0) {
     lines.push("    exports: {")
@@ -207,9 +182,12 @@ const renderWorker = (resource: Resource, ids: ReadonlyMap<string, string>) => {
   return Effect.succeed(lines.filter((line) => line !== undefined).join("\n"))
 }
 
+const isWorker = (resource: DeclaredResource): resource is WorkerResource =>
+  resource.kind === "worker"
+
 export const writeWorkerConfigs = Effect.fn("effected-cf/writeWorkerConfigs")(function* (
   cwd: string,
-  resources: ReadonlyArray<Resource>,
+  resources: ReadonlyArray<DeclaredResource>,
   ids: ReadonlyMap<string, string>
 ) {
   const fs = yield* FileSystem.FileSystem
@@ -217,17 +195,15 @@ export const writeWorkerConfigs = Effect.fn("effected-cf/writeWorkerConfigs")(fu
   for (const resource of resources) {
     if (isAccountKind(resource.kind) && !ids.has(resourceKey(resource))) {
       return yield* new StateError({
-        message: `${resource.kind} ${resource.logicalName} has no Cloudflare id`
+        reason: new NotApplied({ kind: resource.kind, logicalName: resource.logicalName })
       })
     }
   }
   const written: Array<string> = []
-  for (const worker of resources.filter((resource) => resource.kind === "worker")) {
+  for (const worker of resources.filter(isWorker)) {
     const body = yield* renderWorker(worker, ids)
     const fileName = "cloudflare.config.ts"
-    yield* fs
-      .writeFileString(path.join(cwd, fileName), body)
-      .pipe(Effect.mapError(failWith(`could not write ${fileName}`)))
+    yield* fs.writeFileString(path.join(cwd, fileName), body).pipe(Effect.mapError(ioError))
     written.push(fileName)
   }
   return written

@@ -1,11 +1,15 @@
-// Component
-export { Editor, EditorModel, EditorProps, createEditor, defaultToolbar } from "./editor/Editor.ts"
+export {
+  Editor,
+  EditorModel,
+  EditorProps,
+  WriteClipboard,
+  createEditor,
+  defaultToolbar
+} from "./editor/Editor.ts"
 export type { CreateEditorOptions, ToolbarItem } from "./editor/Editor.ts"
 export { EditorEvents, EditorMessage } from "./editor/messages.ts"
-export type { EditorEventType, EditorMessageType } from "./editor/messages.ts"
 export type { MarkViewRenderer, NodeViewRenderer } from "./editor/render.ts"
 
-// Document model & serialization
 export {
   blockquote,
   bulletList,
@@ -14,9 +18,9 @@ export {
   doc,
   element,
   emptyDoc,
-  fromJSON,
   fromText,
   heading,
+  headingLevel,
   horizontalRule,
   isElement,
   isEmptyDoc,
@@ -30,8 +34,7 @@ export {
   orderedList,
   paragraph,
   text,
-  textOf,
-  toJSON
+  textOf
 } from "./domain/node.ts"
 export type {
   AttrValue,
@@ -40,7 +43,7 @@ export type {
   BuiltInBlockType,
   Edit,
   ElementNode,
-  FromJSONOptions,
+  HeadingLevel,
   JSONElementNode,
   JSONMark,
   JSONNode,
@@ -60,16 +63,29 @@ export type {
   ToHTMLOptions
 } from "./domain/html.ts"
 export {
+  AttrsSchema,
   DocSchema,
+  EditorStateSchema,
+  ElementNodeSchema,
+  HeadingAttrsSchema,
+  HeadingLevelInputSchema,
+  HeadingLevelSchema,
   MarkSchema,
   NodeSchema,
+  PathSchema,
   PositionSchema,
   SelectionSchema,
+  SnapshotSchema,
+  TextNodeSchema,
+  decodeAttrs,
   decodeDoc,
-  encodeDoc
+  encodeDoc,
+  fromJSON,
+  documentSchemas,
+  toJSON
 } from "./domain/schema.ts"
+export type { DocumentSchemas, FromJSONOptions } from "./domain/schema.ts"
 
-// Runtime, plugins & extension API
 export {
   Extension,
   Mark,
@@ -91,10 +107,10 @@ export {
   keyAction,
   plainText,
   selectedText,
+  withArgs,
   wordCount
 } from "./domain/runtime.ts"
 export type {
-  ArgValue,
   Args,
   BaseExtensionConfig,
   BuildSchemaOptions,
@@ -113,14 +129,15 @@ export type {
   KeyPress,
   MarkConfig,
   NodeConfig,
+  RegisteredCommand,
   Shortcut,
   ShortcutTarget,
   Snapshot,
   Transaction
 } from "./domain/runtime.ts"
+export { DirectionSchema } from "./domain/edit.ts"
 export type { Direction, EditContext, InputRule, InputRuleInput } from "./domain/edit.ts"
 
-// Built-in extensions
 export {
   Blockquote,
   Bold,

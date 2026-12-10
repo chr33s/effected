@@ -10,7 +10,7 @@ interface Options {
   readonly allow: ReadonlyArray<string>
 }
 
-/** The schema has validated the shape; this narrows it without a cast. */
+/** The schema already validated the shape; this narrows without a cast. */
 const readOptions = (value: unknown): Options => {
   if (typeof value !== "object" || value === null) {
     return { allow: [] }
@@ -29,7 +29,6 @@ const exportName = (node: ESTree.ModuleExportName): string =>
 
 const isRelative = (source: string): boolean => source.startsWith("./") || source.startsWith("../")
 
-/** Keep dependency-bearing Effect service constructors local to their owning capability modules. */
 export const noServiceConstructorImportsRule: Rule = {
   meta: {
     type: "problem",

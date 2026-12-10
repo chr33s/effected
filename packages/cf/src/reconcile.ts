@@ -1,32 +1,25 @@
-import { Duration, Effect, Option, Predicate, Ref, Schedule } from "effect"
+import { Duration, Effect, Option, Ref, Schedule, Schema } from "effect"
+import { Digest } from "effect/crypto"
 import { Account } from "./account.ts"
 import type { AccountApi } from "./account.ts"
-import {
-  adoptOf,
-  apiPropsHash,
-  isAccountKind,
-  isLocationHint,
-  locationHintOf,
-  locationHints,
-  originOf,
-  parseOrigin,
-  physicalNameProblem,
-  rateLimitProblem,
-  resourceKey,
-  retentionOf,
-  retentionOutOfRange
-} from "./canonical.ts"
+import { apiPropsHash, resourceKey } from "./canonical.ts"
 import { writeWorkerConfigs } from "./config.ts"
 import {
   AccountOperationFailed,
+  ImmutableProp,
   InvalidInput,
+  LockRenewal,
   MissingAccount,
   MultipleWorkers,
   ResourceRejected,
-  StateError
+  StateError,
+  StateLocked
 } from "./errors.ts"
+import { decodeResource } from "./props.ts"
+import type { AccountResource, DeclaredResource } from "./props.ts"
+import { isAccountKind } from "./resource.ts"
 import type { Resource } from "./resource.ts"
-import { StateStore, checkKey, randomId, sortResources } from "./state-model.ts"
+import { StateResources, StateStore, checkKey, randomId, sortResources } from "./state-model.ts"
 import type { StageKey, StateResource, StateSnapshot, StateStoreApi } from "./state-model.ts"
 
 export interface ReconcileReport {
@@ -37,17 +30,36 @@ export interface ReconcileReport {
 
 export interface ReconcileOptions {
   readonly mode: "plan" | "apply"
-  /** Directory for `cloudflare.config.ts`. */
   readonly cwd: string
-  /** Apply lock lifetime, renewed every fifth of it. 1 s to 24 h, default 5 min. */
-  readonly lockTtlMs?: number
+  /** Renewed every fifth of its lifetime. */
+  readonly lockTtl?: Duration.Input
 }
 
-const defaultLockTtlMs = 300_000
+const defaultLockTtl = Duration.minutes(5)
+
+const lockTtlMessage = "lockTtl must be a whole number of milliseconds from 1 second to 24 hours"
+
+const decodeLockTtl = Schema.decodeUnknownEffect(
+  Schema.Number.check(
+    Schema.isInt({ message: lockTtlMessage }),
+    Schema.isBetween({ minimum: 1000, maximum: 86_400_000 }, { message: lockTtlMessage })
+  )
+)
+
+const lockTtlMillis = (ttl: Duration.Input) =>
+  decodeLockTtl(
+    Option.match(Duration.fromInput(ttl), { onNone: () => Number.NaN, onSome: Duration.toMillis })
+  ).pipe(Effect.mapError((error) => new InvalidInput({ message: error.message })))
+
+/** An account resource with the hash of the props the API sees. */
+interface Planned {
+  readonly resource: AccountResource
+  readonly hash: string
+}
 
 interface AccountDiff {
-  readonly create: ReadonlyArray<Resource>
-  readonly update: ReadonlyArray<{ readonly id: string; readonly resource: Resource }>
+  readonly create: ReadonlyArray<Planned>
+  readonly update: ReadonlyArray<Planned & { readonly id: string }>
   readonly keep: ReadonlyArray<StateResource>
   readonly remove: ReadonlyArray<StateResource>
   /** The store's own resources: dropped from state, never deleted. */
@@ -57,137 +69,109 @@ interface AccountDiff {
 const nameKey = (resource: { readonly kind: string; readonly physicalName: string }) =>
   `${resource.kind}:${resource.physicalName}`
 
-const diffAccount = (
-  resources: ReadonlyArray<Resource>,
-  state: StateSnapshot,
-  store: StateStoreApi
-) =>
-  Effect.gen(function* () {
-    const previous = new Map(state.resources.map((resource) => [resourceKey(resource), resource]))
-    const reserved = new Set(store.reserved.map(nameKey))
-    const names = new Map<string, string>()
-    const create: Array<Resource> = []
-    const update: Array<{ id: string; resource: Resource }> = []
-    const keep: Array<StateResource> = []
-    const desired = new Set<string>()
-    for (const resource of resources) {
-      if (!isAccountKind(resource.kind)) {
-        continue
-      }
-      const key = resourceKey(resource)
-      desired.add(key)
-      const existing = previous.get(key)
-      const nameProblem = physicalNameProblem(resource.kind, resource.physicalName)
-      if (nameProblem !== undefined) {
-        return yield* new ResourceRejected({
-          kind: resource.kind,
-          logicalName: resource.logicalName,
-          message: nameProblem
-        })
-      }
-      if (reserved.has(nameKey(resource))) {
-        return yield* new ResourceRejected({
-          kind: resource.kind,
-          logicalName: resource.logicalName,
-          message: `${resource.physicalName} is the state store's own ${resource.kind}`
-        })
-      }
-      const sameName = names.get(nameKey(resource))
-      if (sameName !== undefined) {
-        return yield* new ResourceRejected({
-          kind: resource.kind,
-          logicalName: resource.logicalName,
-          message: `${resource.physicalName} is also the physical name of ${sameName}`
-        })
-      }
-      names.set(nameKey(resource), resource.logicalName)
-      if (resource.kind === "r2") {
-        const hint = locationHintOf(resource)
-        if (hint !== undefined && !isLocationHint(hint)) {
-          return yield* new ResourceRejected({
-            kind: resource.kind,
-            logicalName: resource.logicalName,
-            message: `locationHint must be one of ${locationHints.join(", ")}`
-          })
-        }
-      }
-      if (resource.kind === "queue") {
-        const retention = retentionOf(resource)
-        if (retention !== undefined && retentionOutOfRange(retention)) {
-          return yield* new ResourceRejected({
-            kind: resource.kind,
-            logicalName: resource.logicalName,
-            message: "messageRetentionSeconds must be an integer between 60 and 1209600"
-          })
-        }
-      }
-      if (existing === undefined || existing.pending === true) {
-        create.push(resource)
-        continue
-      }
-      if (existing.physicalName !== resource.physicalName) {
-        return yield* new AccountOperationFailed({
-          kind: resource.kind,
-          logicalName: resource.logicalName,
-          operation: "update",
-          message: `physical name changed from ${existing.physicalName} to ${resource.physicalName}. Refusing to replace it.`
-        })
-      }
-      const hash = apiPropsHash(resource)
-      if (hash === existing.propsHash) {
-        keep.push(existing)
-        continue
-      }
-      if (resource.kind === "r2") {
-        return yield* new AccountOperationFailed({
-          kind: resource.kind,
-          logicalName: resource.logicalName,
-          operation: "update",
-          message: "locationHint cannot be changed after the bucket is created"
-        })
-      }
-      if (resource.kind === "queue") {
-        if (retentionOf(resource) === undefined) {
-          return yield* new AccountOperationFailed({
-            kind: resource.kind,
-            logicalName: resource.logicalName,
-            operation: "update",
-            message: "messageRetentionSeconds cannot be cleared after the queue is created"
-          })
-        }
-        update.push({ id: existing.cloudflareId, resource })
-        continue
-      }
-      if (resource.kind === "hyperdrive") {
-        update.push({ id: existing.cloudflareId, resource })
-        continue
-      }
-      keep.push({ ...existing, propsHash: hash })
-    }
-    const gone = state.resources.filter((resource) => !desired.has(resourceKey(resource)))
-    const remove = gone.filter((resource) => !reserved.has(nameKey(resource)))
-    const forget = gone.filter((resource) => reserved.has(nameKey(resource)))
-    const diff: AccountDiff = { create, update, keep, remove, forget }
-    return diff
+const isAccountResource = (resource: DeclaredResource): resource is AccountResource =>
+  isAccountKind(resource.kind)
+
+const immutable = (resource: AccountResource, prop: ImmutableProp["prop"]) =>
+  new AccountOperationFailed({
+    kind: resource.kind,
+    logicalName: resource.logicalName,
+    operation: "update",
+    reason: new ImmutableProp({ prop })
   })
 
-const checkClaims = (diff: AccountDiff, key: StageKey, store: StateStoreApi) =>
-  Effect.gen(function* () {
-    if (diff.create.length === 0) {
-      return
+const diffAccount = Effect.fnUntraced(function* (
+  resources: ReadonlyArray<DeclaredResource>,
+  declarations: ReadonlyArray<Resource>,
+  state: StateSnapshot,
+  store: StateStoreApi
+) {
+  const previous = new Map(state.resources.map((resource) => [resourceKey(resource), resource]))
+  const reserved = new Set(store.reserved.map(nameKey))
+  const names = new Map<string, string>()
+  const create: Array<Planned> = []
+  const update: Array<Planned & { readonly id: string }> = []
+  const keep: Array<StateResource> = []
+  const desired = new Set<string>()
+  for (const [index, resource] of resources.entries()) {
+    if (!isAccountResource(resource)) {
+      continue
     }
-    const claimed = new Map((yield* store.claimed(key)).map((claim) => [nameKey(claim), claim]))
-    for (const resource of diff.create) {
-      const claim = claimed.get(nameKey(resource))
-      if (claim !== undefined) {
-        return yield* new ResourceRejected({
-          kind: resource.kind,
-          logicalName: resource.logicalName,
-          message: `${resource.physicalName} is managed by app ${claim.app}, stage ${claim.stage}`
-        })
-      }
+    const key = resourceKey(resource)
+    desired.add(key)
+    if (reserved.has(nameKey(resource))) {
+      return yield* new ResourceRejected({
+        kind: resource.kind,
+        logicalName: resource.logicalName,
+        message: `${resource.physicalName} is the state store's own ${resource.kind}`
+      })
     }
-  })
+    const sameName = names.get(nameKey(resource))
+    if (sameName !== undefined) {
+      return yield* new ResourceRejected({
+        kind: resource.kind,
+        logicalName: resource.logicalName,
+        message: `${resource.physicalName} is also the physical name of ${sameName}`
+      })
+    }
+    names.set(nameKey(resource), resource.logicalName)
+    const hash = yield* apiPropsHash(resource, declarations[index])
+    const existing = previous.get(key)
+    if (existing === undefined || existing.pending === true) {
+      create.push({ resource, hash })
+      continue
+    }
+    if (existing.physicalName !== resource.physicalName) {
+      return yield* immutable(resource, "physicalName")
+    }
+    if (hash === existing.propsHash) {
+      keep.push(existing)
+      continue
+    }
+    switch (resource.kind) {
+      case "r2":
+        return yield* immutable(resource, "locationHint")
+      case "queue":
+        if (resource.props.messageRetentionSeconds === undefined) {
+          return yield* immutable(resource, "messageRetentionSeconds")
+        }
+        update.push({ id: existing.cloudflareId, resource, hash })
+        break
+      case "hyperdrive":
+        update.push({ id: existing.cloudflareId, resource, hash })
+        break
+      case "d1":
+      case "kv":
+        keep.push({ ...existing, propsHash: hash })
+    }
+  }
+  const gone = state.resources.filter((resource) => !desired.has(resourceKey(resource)))
+  const remove = gone.filter((resource) => !reserved.has(nameKey(resource)))
+  const forget = gone.filter((resource) => reserved.has(nameKey(resource)))
+  const diff: AccountDiff = { create, update, keep, remove, forget }
+  return diff
+}, Effect.provide(Digest.layerWebCrypto))
+
+const checkClaims = Effect.fnUntraced(function* (
+  diff: AccountDiff,
+  key: StageKey,
+  store: StateStoreApi
+) {
+  if (diff.create.length === 0) {
+    return
+  }
+  const claimed = new Map((yield* store.claimed(key)).map((claim) => [nameKey(claim), claim]))
+  for (const { resource } of diff.create) {
+    const claim = claimed.get(nameKey(resource))
+    if (claim !== undefined) {
+      return yield* new ResourceRejected({
+        kind: resource.kind,
+        logicalName: resource.logicalName,
+        message: `${resource.physicalName} is managed by app ${claim.app}, stage ${claim.stage}`
+      })
+    }
+  }
+})
 
 const counts = (diff: AccountDiff): ReconcileReport => ({
   created: diff.create.length,
@@ -195,73 +179,33 @@ const counts = (diff: AccountDiff): ReconcileReport => ({
   deleted: diff.remove.length
 })
 
-/** Checks that need no state. Shared by apply and `writeConfig`. */
+const decodeAll = (resources: ReadonlyArray<Resource>) => Effect.forEach(resources, decodeResource)
+
+/** Checks that need no state, and returns the decoded declarations. Shared by apply and `writeConfig`. */
 export const checkStack = Effect.fn("effected-cf/checkStack")(function* (
   resources: ReadonlyArray<Resource>
 ) {
-  yield* validate(resources)
-  const workers = resources.filter((resource) => resource.kind === "worker")
+  const declared = yield* decodeAll(resources)
+  const workers = declared.filter((resource) => resource.kind === "worker")
   if (workers.length > 1) {
     return yield* new MultipleWorkers({
       message: `cf deploy reads cloudflare.config.ts, so a stack can declare one Worker. This stack declares ${workers.length}.`
     })
   }
+  return declared
 })
 
-const validate = (resources: ReadonlyArray<Resource>) =>
-  Effect.gen(function* () {
-    for (const resource of resources) {
-      if (resource.kind === "worker") {
-        const nameProblem = physicalNameProblem(resource.kind, resource.physicalName)
-        if (nameProblem !== undefined) {
-          return yield* new ResourceRejected({
-            kind: resource.kind,
-            logicalName: resource.logicalName,
-            message: nameProblem
-          })
-        }
-      }
-      if (resource.kind === "hyperdrive") {
-        const origin = originOf(resource)
-        if (origin === undefined || parseOrigin(origin) === undefined) {
-          return yield* new ResourceRejected({
-            kind: resource.kind,
-            logicalName: resource.logicalName,
-            message:
-              "origin must be a postgres or mysql connection string with a user, password, host, and database"
-          })
-        }
-      }
-      if (resource.kind === "rateLimit") {
-        const problem = rateLimitProblem(resource)
-        if (problem !== undefined) {
-          return yield* new ResourceRejected({
-            kind: resource.kind,
-            logicalName: resource.logicalName,
-            message: problem
-          })
-        }
-      }
-    }
-  })
+const entryOf = ({ resource, hash }: Planned, cloudflareId: string): StateResource => ({
+  kind: resource.kind,
+  logicalName: resource.logicalName,
+  physicalName: resource.physicalName,
+  cloudflareId,
+  propsHash: hash
+})
 
-const entryOf = (resource: Resource, cloudflareId: string): StateResource | undefined =>
-  isAccountKind(resource.kind)
-    ? {
-        kind: resource.kind,
-        logicalName: resource.logicalName,
-        physicalName: resource.physicalName,
-        cloudflareId,
-        propsHash: apiPropsHash(resource)
-      }
-    : undefined
+const sameState = Schema.toEquivalence(StateResources)
 
-const sameState = (left: ReadonlyArray<StateResource>, right: ReadonlyArray<StateResource>) =>
-  JSON.stringify(sortResources(left)) === JSON.stringify(sortResources(right))
-
-const minLockTtlMs = 1000
-const maxLockTtlMs = 86_400_000
-const lockedTag = "@chr33s/effected-cf/StateLocked"
+const isLocked = Schema.is(StateLocked)
 
 /**
  * Retries until the lock would expire. Renewals are uninterruptible, so one in flight
@@ -269,9 +213,13 @@ const lockedTag = "@chr33s/effected-cf/StateLocked"
  */
 const renewLock = (store: StateStoreApi, key: StageKey, owner: string, ttl: number) => {
   const interval = Duration.millis(Math.floor(ttl / 5))
+  const lost = (cause: InvalidInput | StateError) =>
+    Effect.fail(
+      new StateError({ reason: new LockRenewal({ app: key.app, stage: key.stage, cause }) })
+    )
   const renewOnce = Effect.uninterruptible(store.lock(key, owner, ttl)).pipe(
     Effect.tapError((error) =>
-      Predicate.isTagged(error, lockedTag)
+      isLocked(error)
         ? Effect.void
         : Effect.logWarning(
             `Could not renew the lock for ${key.app}/${key.stage}. Retrying. ${error.message}`
@@ -280,18 +228,12 @@ const renewLock = (store: StateStoreApi, key: StageKey, owner: string, ttl: numb
     Effect.retry({
       schedule: Schedule.spaced(interval),
       times: 3,
-      while: (error) => !Predicate.isTagged(error, lockedTag)
+      while: (error) => !isLocked(error)
     }),
-    Effect.catchIf(
-      (error) => !Predicate.isTagged(error, lockedTag),
-      (error) =>
-        Effect.fail(
-          new StateError({
-            message: `could not renew the lock for ${key.app}/${key.stage} before it expired: ${error.message}`,
-            cause: error
-          })
-        )
-    )
+    Effect.catchTags({
+      "@chr33s/effected-cf/InvalidInput": lost,
+      "@chr33s/effected-cf/StateError": lost
+    })
   )
   return Effect.sleep(interval).pipe(Effect.andThen(renewOnce), Effect.forever)
 }
@@ -305,13 +247,14 @@ interface Ledger {
 }
 
 const applyChanges = Effect.fn("effected-cf/applyChanges")(function* (
-  resources: ReadonlyArray<Resource>,
+  declared: ReadonlyArray<DeclaredResource>,
+  declarations: ReadonlyArray<Resource>,
   key: StageKey,
   store: StateStoreApi,
   client: AccountApi
 ) {
   const state = yield* store.read(key)
-  const diff = yield* diffAccount(resources, state, store)
+  const diff = yield* diffAccount(declared, declarations, state, store)
   yield* checkClaims(diff, key, store)
 
   const initial = new Map(state.resources.map((entry) => [resourceKey(entry), entry]))
@@ -349,11 +292,8 @@ const applyChanges = Effect.fn("effected-cf/applyChanges")(function* (
   const mark = (name: string, step: CreateProgress) =>
     Ref.update(progress, (current) => new Map(current).set(name, step))
 
-  for (const resource of diff.create) {
-    const entry = entryOf(resource, "")
-    if (entry !== undefined) {
-      yield* setEntry(resourceKey(resource), { ...entry, pending: true })
-    }
+  for (const planned of diff.create) {
+    yield* setEntry(resourceKey(planned.resource), { ...entryOf(planned, ""), pending: true })
   }
   if (diff.create.length > 0) {
     yield* save
@@ -361,83 +301,77 @@ const applyChanges = Effect.fn("effected-cf/applyChanges")(function* (
 
   const dropUnusedPending = Effect.gen(function* () {
     const steps = yield* Ref.get(progress)
-    const unused = diff.create.map(resourceKey).filter((name) => {
-      const step = steps.get(name)
-      const neverTried = step === undefined && !pendingBefore.has(name)
-      return neverTried || step === "conflicted"
-    })
+    const unused = diff.create
+      .map(({ resource }) => resourceKey(resource))
+      .filter((name) => {
+        const step = steps.get(name)
+        const neverTried = step === undefined && !pendingBefore.has(name)
+        return neverTried || step === "conflicted"
+      })
     if (unused.length > 0) {
       yield* Effect.forEach(unused, dropEntry, { discard: true })
       yield* save.pipe(Effect.ignore)
     }
   })
 
-  const adoptExisting = (resource: Resource, name: string) =>
-    Effect.gen(function* () {
-      const granted = pendingBefore.has(name)
-      if (!granted) {
-        yield* mark(name, "conflicted")
-      }
-      if (!granted && !adoptOf(resource)) {
-        return yield* new ResourceRejected({
-          kind: resource.kind,
-          logicalName: resource.logicalName,
-          message: `${resource.physicalName} already exists and was not created by this stack. Declare it with { adopt: true } to manage it. Removing an adopted resource from the stack deletes it.`
-        })
-      }
-      const id = yield* client.adopt(resource)
-      yield* Effect.logInfo(`Adopted ${resource.kind} ${resource.physicalName}`)
-      return id
-    })
+  const adoptExisting = Effect.fnUntraced(function* (resource: AccountResource, name: string) {
+    const granted = pendingBefore.has(name)
+    if (!granted) {
+      yield* mark(name, "conflicted")
+    }
+    if (!granted && resource.props.adopt !== true) {
+      return yield* new ResourceRejected({
+        kind: resource.kind,
+        logicalName: resource.logicalName,
+        message: `${resource.physicalName} already exists and was not created by this stack. Declare it with { adopt: true } to manage it. Removing an adopted resource from the stack deletes it.`
+      })
+    }
+    const id = yield* client.adopt(resource)
+    yield* Effect.logInfo(`Adopted ${resource.kind} ${resource.physicalName}`)
+    return id
+  })
 
-  const createOne = (resource: Resource) =>
-    Effect.gen(function* () {
-      const name = resourceKey(resource)
-      const entry = entryOf(resource, "")
-      if (entry === undefined) {
-        return false
-      }
-      yield* mark(name, "attempted")
-      const outcome = yield* client.create(resource)
-      const id = outcome.exists ? yield* adoptExisting(resource, name) : outcome.id
-      yield* setEntry(name, { ...entry, cloudflareId: id })
-      yield* mark(name, "settled")
-      yield* save
-      return !outcome.exists
-    })
+  const createOne = Effect.fnUntraced(function* (planned: Planned) {
+    const name = resourceKey(planned.resource)
+    yield* mark(name, "attempted")
+    const outcome = yield* client.create(planned.resource)
+    const id = outcome.exists ? yield* adoptExisting(planned.resource, name) : outcome.id
+    yield* setEntry(name, entryOf(planned, id))
+    yield* mark(name, "settled")
+    yield* save
+    return !outcome.exists
+  })
+
+  const updateOne = Effect.fnUntraced(function* (change: Planned & { readonly id: string }) {
+    yield* client.update(change.id, change.resource)
+    yield* setEntry(resourceKey(change.resource), entryOf(change, change.id))
+    yield* save
+  })
+
+  const deleteOne = Effect.fnUntraced(function* (entry: StateResource) {
+    const pending = entry.pending === true
+    if (pending) {
+      yield* Effect.logWarning(
+        `Dropped ${entry.kind} ${entry.physicalName} from state. Its create did not finish, so check whether it exists.`
+      )
+    } else {
+      yield* client.remove(entry.kind, entry.cloudflareId, entry.logicalName)
+    }
+    yield* dropEntry(resourceKey(entry))
+    yield* save
+    return !pending
+  })
 
   const created = yield* Effect.forEach(diff.create, createOne).pipe(
     Effect.map((results) => results.filter(Boolean).length),
     Effect.onError(() => dropUnusedPending)
   )
 
-  const updated = yield* Effect.forEach(diff.update, (change) =>
-    Effect.gen(function* () {
-      const entry = entryOf(change.resource, change.id)
-      if (entry === undefined) {
-        return false
-      }
-      yield* client.update(change.id, change.resource)
-      yield* setEntry(resourceKey(change.resource), entry)
-      yield* save
-      return true
-    })
-  ).pipe(Effect.map((results) => results.filter(Boolean).length))
+  yield* Effect.forEach(diff.update, updateOne, { discard: true })
 
-  const deleted = yield* Effect.forEach(diff.remove, (entry) =>
-    Effect.gen(function* () {
-      if (entry.pending === true) {
-        yield* Effect.logWarning(
-          `Dropped ${entry.kind} ${entry.physicalName} from state. Its create did not finish, so check whether it exists.`
-        )
-      } else {
-        yield* client.remove(entry.kind, entry.cloudflareId, entry.logicalName)
-      }
-      yield* dropEntry(resourceKey(entry))
-      yield* save
-      return entry.pending !== true
-    })
-  ).pipe(Effect.map((results) => results.filter(Boolean).length))
+  const deleted = yield* Effect.forEach(diff.remove, deleteOne).pipe(
+    Effect.map((results) => results.filter(Boolean).length)
+  )
 
   for (const entry of diff.forget) {
     yield* Effect.logWarning(
@@ -448,10 +382,10 @@ const applyChanges = Effect.fn("effected-cf/applyChanges")(function* (
 
   const final = yield* Ref.get(ledger)
   const next = [...final.entries.values()]
-  if (!sameState(next, final.saved)) {
+  if (!sameState(sortResources(next), sortResources(final.saved))) {
     yield* save
   }
-  return { created, updated, deleted, next }
+  return { created, updated: diff.update.length, deleted, next }
 })
 
 /** Plan writes nothing. Apply holds the lock, saves state after each call, then writes the config. */
@@ -461,23 +395,15 @@ export const reconcile = Effect.fn("effected-cf/reconcile")(function* (
   options: ReconcileOptions
 ) {
   yield* checkKey(key)
-  if (options.mode === "apply") {
-    yield* checkStack(resources)
-  } else {
-    yield* validate(resources)
-  }
-  const ttl = options.lockTtlMs ?? defaultLockTtlMs
-  if (!Number.isInteger(ttl) || ttl < minLockTtlMs || ttl > maxLockTtlMs) {
-    return yield* new InvalidInput({
-      message: `lockTtlMs must be a whole number of milliseconds from ${minLockTtlMs} to ${maxLockTtlMs}`
-    })
-  }
+  const declared =
+    options.mode === "apply" ? yield* checkStack(resources) : yield* decodeAll(resources)
+  const ttl = yield* lockTtlMillis(options.lockTtl ?? defaultLockTtl)
   const store = yield* StateStore
   const label = `${key.app}/${key.stage}`
 
   if (options.mode === "plan") {
     const state = yield* store.read(key)
-    const diff = yield* diffAccount(resources, state, store)
+    const diff = yield* diffAccount(declared, resources, state, store)
     yield* checkClaims(diff, key, store)
     const report = counts(diff)
     yield* Effect.logInfo(
@@ -490,7 +416,7 @@ export const reconcile = Effect.fn("effected-cf/reconcile")(function* (
   if (Option.isNone(account)) {
     return yield* new MissingAccount({
       message:
-        "mode is apply, but no Account layer is provided. Install cloudflare and provide Account.layer(new Cloudflare({ apiToken }), accountId)."
+        "mode is apply, but no Account layer is provided. Install cloudflare and provide Account.layer with CloudflareClient.layerConfig((apiToken) => new Cloudflare({ apiToken }))."
     })
   }
   const owner = yield* randomId
@@ -508,7 +434,7 @@ export const reconcile = Effect.fn("effected-cf/reconcile")(function* (
   ).pipe(
     Effect.andThen(
       Effect.raceFirst(
-        applyChanges(resources, key, store, account.value),
+        applyChanges(declared, resources, key, store, account.value),
         renewLock(store, key, owner, ttl)
       )
     ),
@@ -516,7 +442,7 @@ export const reconcile = Effect.fn("effected-cf/reconcile")(function* (
   )
 
   const ids = new Map(next.map((entry) => [resourceKey(entry), entry.cloudflareId]))
-  const files = yield* writeWorkerConfigs(options.cwd, resources, ids)
+  const files = yield* writeWorkerConfigs(options.cwd, declared, ids)
   const report: ReconcileReport = { created, updated, deleted }
   yield* Effect.logInfo(
     `Applied ${label}: created ${created}, updated ${updated}, deleted ${deleted}${

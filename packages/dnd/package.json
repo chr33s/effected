@@ -1,7 +1,7 @@
 {
   "name": "@chr33s/effected-dnd",
-  "version": "0.1.0",
-  "description": "Sortable drag-and-drop built on Effect and @effect/ui",
+  "version": "0.2.0",
+  "description": "Sortable drag-and-drop built on Effect and effect/ui",
   "license": "MIT",
   "files": [
     "dist",
@@ -55,11 +55,9 @@
     "test": "node --test test/**/*.test.ts"
   },
   "devDependencies": {
-    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@main",
-    "effect": "^4.2.0"
+    "effect": "^4.2.1"
   },
   "peerDependencies": {
-    "@effect/ui": "*",
-    "effect": "^4.2.0"
+    "effect": "^4.2.1"
   }
 }

@@ -1,55 +1,248 @@
 /**
- * Effect `Schema` codecs for documents, selections, marks, and history snapshots.
+ * Effect `Schema` codecs for documents, selections, marks, and history
+ * snapshots. The document types are derived from these Schemas.
+ *
+ * The document codecs are also the Tiptap JSON codec: they decode JSON whose
+ * `attrs`, `marks` and `content` may be missing, check each built-in node's
+ * attrs and children, and encode back to JSON without the empty ones.
  */
 
-import { Schema } from "effect"
-import type { ElementNode, Mark, Node, Position, Selection, TextNode } from "./node.ts"
+import { Effect, Option, Schema, SchemaGetter } from "effect"
+import type { Result } from "effect"
+
+export const builtInBlockTypes = [
+  "doc",
+  "paragraph",
+  "heading",
+  "blockquote",
+  "bulletList",
+  "orderedList",
+  "listItem",
+  "codeBlock",
+  "horizontalRule"
+] as const
+
+export type BuiltInBlockType = (typeof builtInBlockTypes)[number]
+
+/** Any built-in block type or a custom extension node type. */
+export type BlockType = BuiltInBlockType | (string & {})
+
+/** Types an extension node can't take: the built-in ones and `text`. */
+const reservedTypes: ReadonlySet<string> = new Set<string>([...builtInBlockTypes, "text"])
 
 export const AttrValueSchema = Schema.Union([Schema.String, Schema.Finite])
 
+export type AttrValue = typeof AttrValueSchema.Type
+
 export const AttrsSchema = Schema.Record(Schema.String, AttrValueSchema)
+
+export type Attrs = typeof AttrsSchema.Type
+
+/**
+ * A key JSON may leave out: decoded as `empty` when missing, and left out of
+ * the JSON again when it is empty.
+ */
+const optionalWhenEmpty = <S extends Schema.Top>(
+  schema: S,
+  empty: S["Encoded"],
+  isEmpty: (value: S["Encoded"]) => boolean
+) =>
+  Schema.optionalKey(Schema.toEncoded(schema)).pipe(
+    Schema.decodeTo(schema, {
+      decode: SchemaGetter.transformOptional((value: Option.Option<S["Encoded"]>) =>
+        Option.some(Option.getOrElse(value, () => empty))
+      ),
+      encode: SchemaGetter.transformOptional((value: Option.Option<S["Encoded"]>) =>
+        Option.filter(value, (present) => !isEmpty(present))
+      )
+    })
+  )
+
+const optionalAttrs = <S extends Schema.Top & { readonly Encoded: object }>(schema: S) =>
+  optionalWhenEmpty(schema, {}, (value) => Object.keys(value).length === 0)
+
+const optionalArray = <S extends Schema.Top>(item: S) =>
+  optionalWhenEmpty(Schema.Array(item), [], (value) => value.length === 0)
 
 export const MarkSchema = Schema.Struct({
   type: Schema.String,
-  attrs: AttrsSchema
+  attrs: optionalAttrs(AttrsSchema)
 })
+
+export type Mark = typeof MarkSchema.Type
+
+/** A mark as Tiptap JSON writes it, `attrs` left out when empty. */
+export type JSONMark = typeof MarkSchema.Encoded
 
 export const MarkListSchema = Schema.Array(MarkSchema)
 
 export const TextNodeSchema = Schema.Struct({
   type: Schema.Literal("text"),
   text: Schema.String,
-  marks: MarkListSchema
+  marks: optionalArray(MarkSchema)
 })
 
-export const ElementNodeSchema = Schema.Struct({
-  type: Schema.String,
-  attrs: AttrsSchema,
-  content: Schema.Array(Schema.suspend((): Schema.Codec<Node> => NodeSchema))
-})
+export type TextNode = typeof TextNodeSchema.Type
 
-export const NodeSchema: Schema.Codec<Node> = Schema.suspend(() =>
-  Schema.Union([TextNodeSchema, ElementNodeSchema])
-)
+/** A text node as Tiptap JSON writes it, `marks` left out when empty. */
+export type JSONTextNode = typeof TextNodeSchema.Encoded
 
-export const DocSchema: Schema.Codec<ElementNode> = Schema.suspend(() =>
+export const HeadingLevelSchema = Schema.Literals([1, 2, 3, 4, 5, 6])
+
+export type HeadingLevel = typeof HeadingLevelSchema.Type
+
+/** A heading level as a number, or as a numeric string such as a toolbar's `"2"`. */
+export const HeadingLevelInputSchema = Schema.Union([
+  HeadingLevelSchema,
+  Schema.FiniteFromString.pipe(Schema.decodeTo(HeadingLevelSchema))
+])
+
+/** A heading's attrs: `level` is always a number from 1 to 6, and 1 when missing. */
+export const HeadingAttrsSchema = Schema.StructWithRest(
   Schema.Struct({
-    type: Schema.Literal("doc"),
-    attrs: AttrsSchema,
-    content: Schema.Array(NodeSchema)
-  })
+    level: HeadingLevelInputSchema.pipe(Schema.withDecodingDefaultKey(Effect.succeed(1)))
+  }),
+  [AttrsSchema]
 )
 
-export const PositionSchema: Schema.Codec<Position> = Schema.Struct({
-  path: Schema.Array(Schema.Finite),
-  offset: Schema.Finite
+const decodeHeadingAttrs = Schema.decodeUnknownResult(HeadingAttrsSchema)
+const decodeAnyAttrs = Schema.decodeUnknownResult(AttrsSchema)
+
+/** Decodes the attrs of a node of `type` with that node's attrs Schema. */
+export const decodeAttrs = (
+  type: BlockType,
+  attrs: unknown
+): Result.Result<Attrs, Schema.SchemaError> =>
+  type === "heading" ? decodeHeadingAttrs(attrs) : decodeAnyAttrs(attrs)
+
+// A recursive Schema needs its type declared, so `ElementNode` and its JSON
+// form are interfaces. Their fields come from the Schemas above.
+
+/**
+ * An element node: a block, a list item, the document, or an extension's
+ * node. A type alias, not an interface, so a node is plain JSON data and can
+ * be passed as a command arg.
+ */
+export type ElementNode = {
+  readonly type: BlockType
+  readonly attrs: Attrs
+  readonly content: ReadonlyArray<Node>
+}
+
+export type Node = TextNode | ElementNode
+
+/** An element node as Tiptap JSON writes it, `attrs` and `content` left out when empty. */
+export interface JSONElementNode {
+  readonly type: BlockType
+  readonly attrs?: typeof AttrsSchema.Encoded
+  readonly content?: ReadonlyArray<JSONNode>
+}
+
+export type JSONNode = JSONTextNode | JSONElementNode
+
+type ElementCodec = Schema.Codec<ElementNode, JSONElementNode>
+
+const elementOf = <
+  T extends Schema.Top,
+  A extends Schema.Top & { readonly Encoded: object },
+  C extends Schema.Top
+>(
+  type: T,
+  attrs: A,
+  child: C
+) =>
+  Schema.Struct({
+    type,
+    attrs: optionalAttrs(attrs),
+    content: optionalArray(child)
+  })
+
+const ParagraphSchema = elementOf(Schema.Literal("paragraph"), AttrsSchema, TextNodeSchema)
+const HeadingSchema = elementOf(Schema.Literal("heading"), HeadingAttrsSchema, TextNodeSchema)
+const CodeBlockSchema = elementOf(Schema.Literal("codeBlock"), AttrsSchema, TextNodeSchema)
+const HorizontalRuleSchema = elementOf(Schema.Literal("horizontalRule"), AttrsSchema, Schema.Never)
+
+export interface DocumentSchemas {
+  readonly node: Schema.Codec<Node, JSONNode>
+  /** Any element node, the document and list items included. */
+  readonly element: ElementCodec
+  readonly doc: ElementCodec
+}
+
+/**
+ * Builds the document codecs. A built-in node has its own attrs Schema and children: a textblock holds
+ * text, a list holds list items, and the document, a blockquote or a list
+ * item holds blocks. Any other type is an extension's node, which takes any
+ * attrs and children. With `nodeTypes`, only the extension types it lists
+ * decode.
+ */
+export const documentSchemas = (nodeTypes?: ReadonlySet<string>): DocumentSchemas => {
+  const ExtensionType = Schema.String.check(
+    Schema.makeFilter(
+      (type: string) =>
+        !reservedTypes.has(type) && (nodeTypes === undefined || nodeTypes.has(type)),
+      { expected: nodeTypes === undefined ? "an extension node type" : "a registered node type" }
+    )
+  )
+  const block: ElementCodec = Schema.suspend(() =>
+    Schema.Union([
+      ParagraphSchema,
+      HeadingSchema,
+      CodeBlockSchema,
+      BlockquoteSchema,
+      ListSchema,
+      HorizontalRuleSchema,
+      ExtensionNodeSchema
+    ])
+  )
+  const node: Schema.Codec<Node, JSONNode> = Schema.suspend(() =>
+    Schema.Union([TextNodeSchema, element])
+  )
+  const BlockquoteSchema = elementOf(Schema.Literal("blockquote"), AttrsSchema, block)
+  const ListItemSchema = elementOf(Schema.Literal("listItem"), AttrsSchema, block)
+  const ListSchema = elementOf(
+    Schema.Literals(["bulletList", "orderedList"]),
+    AttrsSchema,
+    ListItemSchema
+  )
+  const ExtensionNodeSchema = elementOf(ExtensionType, AttrsSchema, node)
+  const doc: ElementCodec = elementOf(Schema.Literal("doc"), AttrsSchema, block)
+  const element: ElementCodec = Schema.suspend(() => Schema.Union([doc, ListItemSchema, block]))
+  return { node, element, doc }
+}
+
+const openSchemas = documentSchemas()
+
+/** Any node, with extension nodes of any type. */
+export const NodeSchema: Schema.Codec<Node, JSONNode> = openSchemas.node
+
+/** Any element node, with extension nodes of any type. */
+export const ElementNodeSchema: ElementCodec = openSchemas.element
+
+/** A whole document, with extension nodes of any type. */
+export const DocSchema: ElementCodec = openSchemas.doc
+
+const IndexSchema = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
+
+/** The child indexes from the document down to a node. */
+export const PathSchema = Schema.Array(IndexSchema)
+
+export const PositionSchema = Schema.Struct({
+  path: PathSchema,
+  /** A Unicode code point offset into the textblock at `path`. */
+  offset: IndexSchema
 })
 
-export const SelectionSchema: Schema.Codec<Selection> = Schema.Struct({
+export type Position = typeof PositionSchema.Type
+
+export const SelectionSchema = Schema.Struct({
   anchor: PositionSchema,
   head: PositionSchema,
-  nodePath: Schema.optional(Schema.Array(Schema.Finite))
+  /** When set, selects the whole element node at this path (e.g. a horizontalRule). */
+  nodePath: Schema.optional(PathSchema)
 })
+
+export type Selection = typeof SelectionSchema.Type
 
 export const SnapshotSchema = Schema.Struct({
   doc: DocSchema,
@@ -57,51 +250,55 @@ export const SnapshotSchema = Schema.Struct({
   storedMarks: Schema.NullOr(MarkListSchema)
 })
 
-/** Tiptap-compatible JSON codec where `attrs`, `marks`, and `content` are optional. */
-const JSONMarkSchema = Schema.Struct({
-  type: Schema.String,
-  attrs: Schema.optional(AttrsSchema)
+/** A document, its selection and the marks typed text takes next. */
+export type Snapshot = typeof SnapshotSchema.Type
+
+export const EditorStateSchema = Schema.Struct({
+  ...SnapshotSchema.fields,
+  undo: Schema.Array(SnapshotSchema),
+  redo: Schema.Array(SnapshotSchema)
 })
 
-const JSONTextNodeSchema = Schema.Struct({
-  type: Schema.Literal("text"),
-  text: Schema.String,
-  marks: Schema.optional(Schema.Array(JSONMarkSchema))
-})
+export type EditorState = typeof EditorStateSchema.Type
 
-interface RawJSONElement {
-  readonly type: string
-  readonly attrs?: Readonly<Record<string, string | number>> | undefined
-  readonly content?: ReadonlyArray<RawJSONNode> | undefined
+/** Decodes a document, Tiptap JSON included, with extension nodes of any type. */
+export const decodeDoc: (input: unknown) => Result.Result<ElementNode, Schema.SchemaError> =
+  Schema.decodeUnknownResult(DocSchema)
+
+/** Encodes a document as Tiptap JSON. */
+export const encodeDoc: (doc: ElementNode) => Result.Result<JSONElementNode, Schema.SchemaError> =
+  Schema.encodeResult(DocSchema)
+
+export interface FromJSONOptions {
+  /** Extension node types allowed beyond the built-in StarterKit types. */
+  readonly allowedTypes?: ReadonlySet<string>
 }
 
-type RawJSONNode =
-  | {
-      readonly type: "text"
-      readonly text: string
-      readonly marks?:
-        | ReadonlyArray<{
-            readonly type: string
-            readonly attrs?: Readonly<Record<string, string | number>> | undefined
-          }>
-        | undefined
-    }
-  | RawJSONElement
+const noExtensionTypes: ReadonlySet<string> = new Set()
+const restrictedDecoders = new WeakMap<
+  ReadonlySet<string>,
+  (input: unknown) => Result.Result<ElementNode, Schema.SchemaError>
+>()
 
-const JSONElementSchema: Schema.Codec<RawJSONElement> = Schema.Struct({
-  type: Schema.String,
-  attrs: Schema.optional(AttrsSchema),
-  content: Schema.optional(
-    Schema.Array(Schema.suspend((): Schema.Codec<RawJSONNode> => JSONNodeSchema))
-  )
-})
+const decoderFor = (allowedTypes: ReadonlySet<string>) => {
+  let decode = restrictedDecoders.get(allowedTypes)
+  if (decode === undefined) {
+    decode = Schema.decodeUnknownResult(documentSchemas(allowedTypes).doc)
+    restrictedDecoders.set(allowedTypes, decode)
+  }
+  return decode
+}
 
-const JSONNodeSchema: Schema.Codec<RawJSONNode> = Schema.suspend(() =>
-  Schema.Union([JSONTextNodeSchema, JSONElementSchema])
-)
+/**
+ * Decodes Tiptap JSON into a document. Extension nodes decode only when
+ * `allowedTypes` lists their type.
+ */
+export const fromJSON = (
+  value: unknown,
+  options?: FromJSONOptions
+): Result.Result<ElementNode, Schema.SchemaError> =>
+  decoderFor(options?.allowedTypes ?? noExtensionTypes)(value)
 
-export const decodeJSONNode = Schema.decodeUnknownOption(JSONNodeSchema)
-export const decodeDoc = Schema.decodeUnknownSync(DocSchema)
-export const encodeDoc = Schema.encodeSync(DocSchema)
-
-export type { ElementNode, Mark, Node, Position, RawJSONNode, Selection, TextNode }
+/** Encodes a node as Tiptap JSON, leaving out empty attrs, marks, and content. */
+export const toJSON: (node: Node) => Result.Result<JSONNode, Schema.SchemaError> =
+  Schema.encodeResult(NodeSchema)

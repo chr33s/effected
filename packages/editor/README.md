@@ -1,19 +1,19 @@
 # @chr33s/effected-editor
 
-A rich text editor built on [Effect](https://effect.website) and [`@effect/ui`](https://github.com/Effect-TS/ui), inspired by [Tiptap](https://tiptap.dev).
+A rich text editor built on [Effect](https://effect.website) and its built-in UI library, `effect/ui`, inspired by [Tiptap](https://tiptap.dev).
 
-Extensions contribute nodes, marks, commands, keyboard shortcuts, input rules, and HTML renderers. The document is an immutable tree with Unicode code-point offsets, pure transforms, atomic command chains, and an Elm-style `@effect/ui` component.
+Extensions contribute nodes, marks, commands, keyboard shortcuts, input rules, and HTML renderers. The document is an immutable tree with Unicode code-point offsets, typed and validated by Effect `Schema`, with pure transforms, atomic command chains, and an Elm-style `effect/ui` component.
 
 ## Installation
 
 ```sh
-npm install @chr33s/effected-editor effect @effect/ui
+npm install @chr33s/effected-editor effect
 ```
 
 ## Quick Start
 
 ```ts
-import { BrowserHost } from "@effect/ui/html"
+import { BrowserHost } from "effect/ui/html"
 import { Effect, Layer } from "effect"
 import { Editor, doc, heading, paragraph, text } from "@chr33s/effected-editor"
 import "@chr33s/effected-editor/styles.css"
@@ -23,14 +23,16 @@ const initial = doc(
   paragraph(text("Start typing or use Markdown shortcuts like # and **bold**."))
 )
 
-const Main = BrowserHost.mount(
-  Editor,
-  {
-    content: initial,
-    editable: true,
-    placeholder: "Write something..."
-  },
-  document.querySelector("#app")!
+const Main = Layer.suspend(() =>
+  BrowserHost.mount(
+    Editor,
+    {
+      initialContent: initial,
+      editable: true,
+      placeholder: "Write something..."
+    },
+    document.querySelector("#app")!
+  )
 )
 
 Layer.launch(Main).pipe(Effect.runFork)
@@ -62,34 +64,39 @@ Pass `toolbar: false` (or `showToolbar: false` as a prop) to render only the edi
 
 ### Props (`EditorProps`)
 
-| Prop          | Type          | Default             | Description                                   |
-| ------------- | ------------- | ------------------- | --------------------------------------------- |
-| `content`     | `ElementNode` | Empty paragraph doc | Initial document seed (read once on `init`).  |
-| `editable`    | `boolean`     | `true`              | Enables or disables editing.                  |
-| `placeholder` | `string`      | `""`                | Placeholder shown when the document is empty. |
-| `autofocus`   | `boolean`     | `false`             | Focuses the editor surface on mount.          |
-| `showToolbar` | `boolean`     | `true`              | Shows or hides the toolbar.                   |
-| `ariaLabel`   | `string`      | `"Editor"`          | Accessible label for the textbox.             |
+| Prop             | Type          | Default             | Description                                   |
+| ---------------- | ------------- | ------------------- | --------------------------------------------- |
+| `initialContent` | `ElementNode` | Empty paragraph doc | Initial document seed (read once on `init`).  |
+| `editable`       | `boolean`     | `true`              | Enables or disables editing.                  |
+| `placeholder`    | `string`      | `""`                | Placeholder shown when the document is empty. |
+| `autofocus`      | `boolean`     | `false`             | Focuses the editor surface on mount.          |
+| `showToolbar`    | `boolean`     | `true`              | Shows or hides the toolbar.                   |
+| `ariaLabel`      | `string`      | `"Editor"`          | Accessible label for the textbox.             |
 
 ### Events (`EditorEvents`)
 
-- `Changed`: `{ json: string; html: string; text: string }`
-- `Selected`: `{ anchorPath: number[]; anchorOffset: number; headPath: number[]; headOffset: number }`
+- `Changed`: `{ doc: ElementNode }`. Derive HTML or text with `toHTML(doc, schema.htmlOptions)` or `plainText(doc)` where you need them.
+- `Selected`: `{ selection: Selection }`, when the selection moves without changing the document.
+- `Copied`: `{ text: string }`, once the text is on the clipboard.
 - `Focused`: `{}`
 - `Blurred`: `{}`
 
+Copy and cut write to the clipboard with the `WriteClipboard` Command. A cut removes the selection only after the write succeeds, so a failed write loses nothing.
+
+On Back and forward, the Router restores the document and selection, but not focus, a drag in progress, a pending cut, or the undo and redo stacks.
+
 ## Headless Runtime API
 
-The document model and command runtime are completely decoupled from the DOM and can be used directly on the server or in tests:
+The document model and command runtime are decoupled from the DOM and can be used directly on the server or in tests:
 
 ```ts
+import { Result } from "effect"
 import {
   StarterKit,
   buildSchema,
   can,
   chain,
   createState,
-  dispatch,
   doc,
   isActive,
   paragraph,
@@ -108,18 +115,72 @@ const next = chain(schema, state, [
 
 if (next !== null) {
   toHTML(next.doc, schema.htmlOptions)
-  toJSON(next.doc)
+  Result.getOrThrow(toJSON(next.doc))
   isActive(schema, next, "bold")
   can(schema, next, "undo")
 }
 ```
 
+## Documents and Schemas
+
+The document types are derived from Effect `Schema`s. `DocSchema` is also the Tiptap JSON codec: it decodes JSON whose `attrs`, `marks`, and `content` may be missing, checks each built-in node's attrs (a heading's `level` is a number from 1 to 6, and `"2"` decodes to 2) and children (a paragraph holds text, a list holds list items, and so on), and encodes back to JSON without the empty fields.
+
+Decoding returns a `Result` with the `SchemaError` that says what was wrong:
+
+```ts
+import { Result } from "effect"
+import { decodeDoc, fromHTML, fromJSON } from "@chr33s/effected-editor"
+
+decodeDoc({ type: "doc", content: [{ type: "heading", attrs: { level: "2" } }] }) // Success, level 2
+fromJSON({ type: "doc", content: [{ type: "callout" }] }) // Failure: an unregistered node type
+fromJSON(json, { allowedTypes: schema.nodeTypes }) // Accepts this editor's extension nodes
+Result.getOrThrow(fromHTML("<h2>Title</h2>")) // The HTML parser's output is decoded too
+```
+
+Extension node types are open: any type that isn't built-in decodes with any attrs and children. `documentSchemas(nodeTypes)` builds codecs that accept only the listed extension types, and `buildSchema` puts the editor's own as `schema.documents`.
+
+## Commands
+
+A command reads its arguments by decoding them with a Schema. `withArgs` builds one, and the command does not apply (returns `null`) when its args don't decode. An extension's options, after `configure`, reach its commands as `options` and its `storage` function:
+
+```ts
+import { Schema } from "effect"
+import {
+  Extension,
+  StarterKit,
+  buildSchema,
+  dispatch,
+  editOutcome,
+  withArgs
+} from "@chr33s/effected-editor"
+
+const Stamp = Extension.define({
+  name: "stamp",
+  options: { mark: "*" },
+  commands: {
+    stamp: withArgs(
+      Schema.Struct({ times: Schema.Int }),
+      ({ state, schema, options }, { times }) => {
+        const next = dispatch(schema, state, "insertText", {
+          text: String(options.mark).repeat(times)
+        })
+        return next === null ? null : editOutcome(next)
+      }
+    )
+  }
+})
+
+buildSchema([...StarterKit, Stamp.configure({ mark: "!" })])
+```
+
+Extensions apply by ascending `priority`, then by their position in the `extensions` array, so of two that register the same command the later one wins.
+
 ## Subpath Exports
 
 - `@chr33s/effected-editor` — Full API (component, runtime, domain, extensions, schemas)
 - `@chr33s/effected-editor/extensions` — `StarterKit`, `createStarterKit`, and individual extensions
-- `@chr33s/effected-editor/html` — Static `toHTML` serializer and escaping utilities
-- `@chr33s/effected-editor/schema` — Effect `Schema` codecs (`DocSchema`, `SelectionSchema`, `decodeDoc`, `encodeDoc`)
+- `@chr33s/effected-editor/html` — Static `toHTML` serializer, the `fromHTML` parser, and escaping utilities
+- `@chr33s/effected-editor/schema` — Effect `Schema` codecs (`DocSchema`, `NodeSchema`, `SelectionSchema`, `HeadingAttrsSchema`, `decodeDoc`, `encodeDoc`, `fromJSON`, `toJSON`)
 - `@chr33s/effected-editor/styles.css` — Optional themeable stylesheet using CSS custom properties
 
 ## Keyboard Shortcuts & Input Rules
@@ -128,6 +189,7 @@ if (next !== null) {
 - **Headings**: `Mod-Alt-1` through `Mod-Alt-6`
 - **Lists**: `Tab` (sink item), `Shift-Tab` (lift item)
 - **History**: `Mod-Z` (undo), `Mod-Shift-Z` / `Mod-Y` (redo)
+- **Clipboard**: `Mod-C` (copy), `Mod-X` (cut)
 - **Navigation**: Arrows, `Home`/`End`, `Alt-ArrowLeft`/`Right` (word), `Mod-ArrowLeft`/`Right` (line), `Mod-ArrowUp`/`Down` (document), `Mod-A` (select all)
 - **Deletion**: `Backspace`, `Delete`, `Alt-Backspace` (word backward), `Alt-Delete` (word forward)
 - **Input rules**: `# `..`###### `, `- `, `* `, `1. `, `> `, `---`, `**bold**`, `*italic*`, `~~strike~~`, `` `code` ``

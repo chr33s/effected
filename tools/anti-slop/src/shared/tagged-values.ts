@@ -70,11 +70,7 @@ const isBroadEffectHandler = (node: FunctionNode): boolean => {
   return isNamedMethodCall(call, "Effect", broadEffectCatchMethods) && call.arguments.includes(node)
 }
 
-/**
- * Names bound by a handler's error parameter, mapped to the error path they
- * hold: `(error) =>` binds `error` to `""`, `({ reason }) =>` binds `reason`
- * to `"reason"`.
- */
+/** Maps names bound by a handler's error parameter to their error path: `(error) =>` gives `error: ""`, `({ reason }) =>` gives `reason: "reason"`. */
 const errorBindings = (handler: FunctionNode): Map<string, string> => {
   const bindings = new Map<string, string>()
   const param = handler.params[0]
@@ -119,11 +115,7 @@ const errorPath = (
   return [root, ...path].filter((part) => part !== "").join(".")
 }
 
-/**
- * Where a `_tag` member reads the error of an enclosing broad `Effect.catch*`
- * handler, the error path it reads (`""` for the error, `"reason"` for its
- * reason). Undefined for any other `_tag` read.
- */
+/** The error path (`""` or `"reason"`) a `_tag` read takes from an enclosing broad `Effect.catch*` handler, else undefined. */
 export const handlerErrorPath = (tag: ESTree.MemberExpression): string | undefined => {
   let current: ESTree.Node | null | undefined = tag.parent
   while (current !== null && current !== undefined) {

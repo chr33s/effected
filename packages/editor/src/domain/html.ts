@@ -4,12 +4,14 @@
  * extension renderers and `parseHTML` rules.
  */
 
+import type { Result, Schema } from "effect"
 import {
   addMark,
   defaultMarkRank,
   doc,
   element,
   emptyDoc,
+  headingLevel,
   horizontalRule,
   isSafeHref,
   isText,
@@ -17,6 +19,7 @@ import {
   text
 } from "./node.ts"
 import type { Attrs, BlockType, ElementNode, Mark, Node } from "./node.ts"
+import { decodeDoc } from "./schema.ts"
 
 export type NodeHTMLRenderer = (
   node: ElementNode,
@@ -106,11 +109,6 @@ const renderInline = (
         .reduce((html, mark) => wrapMark(mark, html, options), value)
     })
     .join("")
-}
-
-const headingLevel = (node: ElementNode): number => {
-  const level = node.attrs.level
-  return typeof level === "number" && level >= 1 && level <= 6 ? level : 1
 }
 
 export const toHTML = (node: Node, options?: ToHTMLOptions): string => {
@@ -419,9 +417,15 @@ const convertBlocks = (
   return blocks
 }
 
-/** Parses an HTML string into a document `ElementNode` without requiring a DOM. */
-export const fromHTML = (html: string, options?: FromHTMLOptions): ElementNode => {
-  const tree = parseHtmlTree(html)
-  const blocks = convertBlocks(tree, options)
-  return blocks.length === 0 ? emptyDoc() : doc(...blocks)
+/**
+ * Parses an HTML string into a document without requiring a DOM, then
+ * decodes it with `DocSchema`. A custom `parseHTML` rule can build a node
+ * the Schema refuses, such as a paragraph holding blocks, which fails.
+ */
+export const fromHTML = (
+  html: string,
+  options?: FromHTMLOptions
+): Result.Result<ElementNode, Schema.SchemaError> => {
+  const blocks = convertBlocks(parseHtmlTree(html), options)
+  return decodeDoc(blocks.length === 0 ? emptyDoc() : doc(...blocks))
 }

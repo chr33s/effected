@@ -1,6 +1,15 @@
-import { UiSchema } from "@effect/ui"
-import type { View } from "@effect/ui"
-import { Html, HtmlCommand } from "@effect/ui/html"
+/**
+ * A headless sortable tree: rows move with their subtrees, and the
+ * horizontal offset of a drag picks the depth. The consumer owns `items`, a
+ * flattened tree: a drop that changes it emits `MovedItem`, which
+ * `moveTreeItem` applies, and a toggle emits `Toggled`.
+ *
+ * @since 0.1.0
+ */
+import { Command, Renderer, UiSchema, View } from "effect/ui"
+import type { Component, UiStruct } from "effect/ui"
+import { Html, HtmlCommand } from "effect/ui/html"
+import { DirectionProvider, ListNavigation } from "effect/ui/kit"
 import { Schema } from "effect"
 import { DEFAULT_STRIDE, isActivePhase, overAt, overFromDelta } from "../domain/drag.ts"
 import type { Modifier } from "../domain/modifiers.ts"
@@ -10,7 +19,7 @@ import {
   SlotSchema,
   TreeItemSchema
 } from "../domain/schema.ts"
-import type { FeedbackMode, Slot, TreeItem } from "../domain/schema.ts"
+import type { FeedbackMode, Phase, Slot, TreeItem } from "../domain/schema.ts"
 import { PointerSensor, matchSensor } from "../domain/sensors.ts"
 import type { SensorDescriptor } from "../domain/sensors.ts"
 import {
@@ -24,95 +33,187 @@ import {
 } from "../domain/session.ts"
 import type { DropAnimationConfig } from "../domain/strategies.ts"
 import { getProjection, moveTreeItem, removeChildrenOf } from "../domain/tree.ts"
-import { renderDragOverlay } from "./DragOverlay.ts"
+import { overlayAttributes } from "./overlay.ts"
 import {
+  classes,
+  flag,
+  lookup,
+  keyedAs,
+  keyedById,
+  preventDefault,
+  withDragHandlers,
+  withOwnStyle
+} from "./parts.ts"
+import type { Keyed } from "./parts.ts"
+import {
+  changedPropsSubscription,
   commonDragSubscriptions,
-  defaultItemContent,
-  prefersReducedMotion,
-  toSlot
+  lostActive,
+  measure,
+  waitForAnimations
 } from "./shared.ts"
 
+/**
+ * What a `SortableTree`'s `status` part should say, as data for the
+ * consumer to phrase. `depth` is 0-based: level `depth + 1`.
+ */
+export const SortableTreeAnnouncement = UiSchema.TaggedEnum({
+  PickedUp: { id: Schema.String, depth: Schema.Finite },
+  Moved: { id: Schema.String, overId: Schema.String, depth: Schema.Finite },
+  Dropped: { id: Schema.String, depth: Schema.Finite, parentId: Schema.NullOr(Schema.String) },
+  Cancelled: { id: Schema.String }
+})
+export type SortableTreeAnnouncement = typeof SortableTreeAnnouncement.Type
+
+/** Drag-session state only: the tree lives in the parent's `items`. */
 export const SortableTreeModel = Schema.Struct({
-  items: Schema.Array(TreeItemSchema),
   session: DragSessionSchema,
   activeId: Schema.NullOr(Schema.String),
   overId: Schema.NullOr(Schema.String),
   projectedDepth: Schema.Finite,
   projectedParentId: Schema.NullOr(Schema.String),
   itemRects: Schema.Record(Schema.String, SlotSchema),
-  pressedAt: Schema.Finite,
   reduceMotion: Schema.Boolean,
-  announcement: Schema.String
+  announcement: Schema.NullOr(SortableTreeAnnouncement)
 })
+export type SortableTreeModel = typeof SortableTreeModel.Type
 
 export const SortableTreeProps = Schema.Struct({
-  items: Schema.optional(Schema.Array(TreeItemSchema)),
-  controlled: Schema.optional(Schema.Boolean),
+  items: Schema.Array(TreeItemSchema),
   indentationWidth: Schema.optional(Schema.Finite),
   activationDistance: Schema.optional(Schema.Finite),
   feedback: Schema.optional(FeedbackModeSchema),
   portalOverlay: Schema.optional(Schema.Boolean),
-  disabled: Schema.optional(Schema.Boolean),
-  ariaLabel: Schema.optional(Schema.String)
+  disabled: Schema.optional(Schema.Boolean)
 })
+export type SortableTreeProps = typeof SortableTreeProps.Type
 
 export const SortableTreeMessage = UiSchema.TaggedEnum({
-  Pressed: {
+  PressedItem: {
     id: Schema.String,
     x: Schema.Finite,
     y: Schema.Finite,
-    pointerType: Schema.optional(Schema.String),
-    timeStamp: Schema.optional(Schema.Finite)
+    pointerType: Schema.String
   },
-  Moved: {
-    x: Schema.Finite,
-    y: Schema.Finite,
-    timeStamp: Schema.optional(Schema.Finite)
+  MovedPointer: { x: Schema.Finite, y: Schema.Finite },
+  ReleasedPointer: {},
+  CancelledPointer: {},
+  PressedKey: { id: Schema.String, key: Schema.String },
+  PressedEscape: {},
+  ElapsedActivationDelay: { epoch: Schema.Finite },
+  PressedToggle: {},
+  ClickedToggle: { id: Schema.String },
+  CompletedMeasureItem: {
+    epoch: Schema.Finite,
+    id: Schema.String,
+    rect: Schema.NullOr(SlotSchema)
   },
-  Released: {},
-  Cancelled: {},
-  Picked: { id: Schema.String },
-  SteppedRow: { delta: Schema.Finite },
-  SteppedDepth: { delta: Schema.Finite },
-  DelayElapsed: { epoch: Schema.Finite },
-  ToggledCollapse: { id: Schema.String },
-  Measured: { epoch: Schema.Finite, id: Schema.String, rect: Schema.NullOr(SlotSchema) },
-  Settled: { generation: Schema.Finite },
-  ChangedMotion: { reduce: Schema.Boolean },
-  Ignored: {}
+  CompletedWaitForAnimations: { generation: Schema.Finite },
+  ChangedMotionPreference: { reduce: Schema.Boolean },
+  ChangedProps: {}
 })
 
+/**
+ * What a `SortableTree` emits: the drag's lifecycle, and two requests for
+ * the parent, which owns `items`:
+ *
+ * - `MovedItem`: move `id`, with its subtree, next to `overId` at `depth`
+ *   under `parentId`. Apply it with `moveTreeItem`. It follows `Dropped` only
+ *   when the drop changes the tree.
+ * - `Toggled`: set `collapsed` on `id`.
+ */
 export const SortableTreeEvents = UiSchema.TaggedEnum({
-  DragPending: {
+  HeldItem: {
     id: Schema.String,
     sensor: Schema.String
   },
-  DragAborted: {
+  AbortedDrag: {
     id: Schema.String,
     reason: Schema.Literals(["tolerance", "released", "beforeDragStart"])
   },
-  DragStarted: {
+  StartedDrag: {
     id: Schema.String,
     depth: Schema.Finite,
     input: Schema.Literals(["pointer", "keyboard"])
   },
-  DragMoved: {
+  MovedOver: {
     id: Schema.String,
     overId: Schema.String,
     depth: Schema.Finite,
     parentId: Schema.NullOr(Schema.String)
   },
-  DragEnded: {
-    items: Schema.Array(TreeItemSchema),
+  Dropped: {
     id: Schema.String,
     depth: Schema.Finite,
     parentId: Schema.NullOr(Schema.String)
   },
-  DragCancelled: { id: Schema.String }
+  MovedItem: {
+    id: Schema.String,
+    overId: Schema.String,
+    depth: Schema.Finite,
+    parentId: Schema.NullOr(Schema.String)
+  },
+  CancelledDrag: { id: Schema.String },
+  Toggled: { id: Schema.String, collapsed: Schema.Boolean }
 })
 
 export type SortableTreeMessageType = typeof SortableTreeMessage.Type
 export type SortableTreeEventType = typeof SortableTreeEvents.Type
+
+/**
+ * One row to draw: the item, the depth to show it at (the projected one for
+ * the dragged row), whether it has children, and whether they show.
+ */
+export interface SortableTreeRow {
+  readonly item: TreeItem
+  readonly depth: number
+  readonly hasChildren: boolean
+  readonly expanded: boolean
+}
+
+/**
+ * - `rows`: the rows to draw, without the children of collapsed rows or of
+ *   the dragged one.
+ * - `active`: the dragged item while a drag is active.
+ * - `projection`: the depth and parent it would land at.
+ * - `overlayVisible`: whether to draw `overlay`.
+ * - `announcement`: what `status` should say, for the consumer to phrase.
+ */
+export interface SortableTreeParts {
+  readonly phase: Phase
+  readonly dragging: boolean
+  readonly rows: ReadonlyArray<SortableTreeRow>
+  readonly active: TreeItem | undefined
+  readonly projection: { readonly depth: number; readonly parentId: string | null } | undefined
+  readonly overlayVisible: boolean
+  readonly announcement: SortableTreeAnnouncement | undefined
+  readonly root: View.Part<string, []>
+  readonly tree: View.Part<string, []>
+  readonly item: <B extends Keyed>(options: {
+    readonly element: B
+    readonly id: string
+  }) => ReturnType<B["attr"]>
+  readonly toggle: <B extends View.PartTarget<"button">>(options: {
+    readonly element: B
+    readonly id: string
+  }) => ReturnType<B["attr"]>
+  readonly overlay: <B extends Keyed>(element: B) => ReturnType<B["attr"]>
+  readonly status: View.Part<string, []>
+}
+
+export type SortableTreeComponent = Component.Headless<
+  SortableTreeProps,
+  SortableTreeEventType,
+  SortableTreeParts,
+  never,
+  never,
+  never,
+  never,
+  never,
+  never,
+  SortableTreeModel,
+  SortableTreeMessageType
+>
 
 export interface CreateSortableTreeOptions {
   readonly name?: string
@@ -120,41 +221,20 @@ export interface CreateSortableTreeOptions {
   readonly sensors?: ReadonlyArray<SensorDescriptor>
   readonly modifiers?: ReadonlyArray<Modifier>
   readonly dropAnimation?: DropAnimationConfig
-  readonly now?: () => number
   readonly onBeforeDragStart?: (ctx: {
     readonly id: string
     readonly input: "pointer" | "keyboard"
   }) => boolean
-  readonly renderItem?: (
-    h: Html.H<SortableTreeMessageType>,
-    item: TreeItem,
-    ctx: { readonly depth: number; readonly isDragging: boolean; readonly classPrefix: string }
-  ) => View.Content<SortableTreeMessageType> | ReadonlyArray<View.Content<SortableTreeMessageType>>
-  readonly renderOverlay?: (
-    h: Html.H<SortableTreeMessageType>,
-    item: TreeItem,
-    ctx: { readonly depth: number; readonly classPrefix: string }
-  ) => View.Content<SortableTreeMessageType> | ReadonlyArray<View.Content<SortableTreeMessageType>>
 }
 
 const visibleTreeItems = (
   items: ReadonlyArray<TreeItem>,
   activeId: string | null
-): ReadonlyArray<TreeItem> => {
-  const collapsedIds: Array<string> = []
-  for (const item of items) {
-    if (item.collapsed === true || item.id === activeId) {
-      collapsedIds.push(item.id)
-    }
-  }
-  return removeChildrenOf(items, collapsedIds)
-}
-
-const defaultTreeItemRender: NonNullable<CreateSortableTreeOptions["renderItem"]> = (
-  h,
-  item,
-  ctx
-) => defaultItemContent(h, item, ctx.classPrefix)
+): ReadonlyArray<TreeItem> =>
+  removeChildrenOf(
+    items,
+    items.flatMap((item) => (item.collapsed === true || item.id === activeId ? [item.id] : []))
+  )
 
 const collectVisibleBoxes = (
   visible: ReadonlyArray<TreeItem>,
@@ -174,73 +254,82 @@ const collectVisibleBoxes = (
   return boxes
 }
 
-/**
- * Hierarchical sortable tree component with depth projection, subtree dragging,
- * and collapsible branches.
- */
-export const createSortableTree = (options: CreateSortableTreeOptions = {}) => {
+/** Whether moving the tree changed the order, a depth or a parent. */
+const changedTree = (before: ReadonlyArray<TreeItem>, after: ReadonlyArray<TreeItem>): boolean =>
+  before !== after &&
+  after.some((item, index) => {
+    const was = before[index]
+    return was?.id !== item.id || was.depth !== item.depth || was.parentId !== item.parentId
+  })
+
+/** Whether the dragged item left `items` under an active session. */
+const outdated = (model: SortableTreeModel, props: SortableTreeProps): boolean =>
+  lostActive(model.session.phase, model.activeId, props.items)
+
+const changedProps = changedPropsSubscription(SortableTreeMessage.ChangedProps())
+
+const idleFields = {
+  session: resetSession,
+  activeId: null,
+  overId: null,
+  projectedDepth: 0,
+  projectedParentId: null,
+  itemRects: {}
+} satisfies UiStruct.EvolveFields<SortableTreeModel>
+
+export const createSortableTree = (
+  options: CreateSortableTreeOptions = {}
+): SortableTreeComponent => {
   const name = options.name ?? "SortableTree"
   const classPrefix = options.classPrefix ?? "effected-dnd"
   const sensors = options.sensors ?? [PointerSensor()]
-  const now = options.now ?? Date.now
-  const ListRef = Html.ref(`${name}.list`, "ul")
-  const RowRef = Html.ref(`${name}.row`, "li")
-  const renderItem = options.renderItem ?? defaultTreeItemRender
-  const renderOverlay =
-    options.renderOverlay ??
-    ((h, item, ctx) =>
-      renderItem(h, item, {
-        depth: ctx.depth,
-        isDragging: true,
-        classPrefix: ctx.classPrefix
-      }))
+  const ListRef = Renderer.ref(`${name}.list`)
+  const RowRef = Renderer.ref(`${name}.row`)
 
-  const resetDrag = (model: typeof SortableTreeModel.Type): typeof SortableTreeModel.Type => ({
-    ...model,
-    session: resetSession(model.session),
-    activeId: null,
-    overId: null,
-    projectedDepth: 0,
-    projectedParentId: null,
-    itemRects: {},
-    pressedAt: 0
-  })
+  const waitForSettle = (generation: number) =>
+    waitForAnimations(ListRef, () => SortableTreeMessage.CompletedWaitForAnimations({ generation }))
 
   return Html.component({
     name,
     props: SortableTreeProps,
     model: SortableTreeModel,
     message: SortableTreeMessage,
-    events: SortableTreeEvents
+    events: SortableTreeEvents,
+    restore: false,
+    reads: {
+      provider: { provider: DirectionProvider, optional: true }
+    }
   }).make({
-    init: ($) => ({
-      items: $.props.items ?? [],
+    init: () => ({
       session: idleSession,
       activeId: null,
       overId: null,
       projectedDepth: 0,
       projectedParentId: null,
       itemRects: {},
-      pressedAt: 0,
-      reduceMotion: prefersReducedMotion(),
-      announcement: ""
+      reduceMotion: false,
+      announcement: null
     }),
 
     update: ($, message) => {
+      const { items } = $.props
       const indentation = $.props.indentationWidth ?? 24
       const reduceMotion = $.model.reduceMotion || options.dropAnimation?.disabled === true
-      const currentItems = (): ReadonlyArray<TreeItem> =>
-        $.props.controlled === true &&
-        $.props.items !== undefined &&
-        $.model.session.phase === "idle"
-          ? $.props.items
-          : $.model.items
 
-      const evaluatePointerMove = (model: typeof SortableTreeModel.Type, x: number, y: number) => {
+      // End a stale session before handling the message.
+      if (outdated($.model, $.props)) {
+        const { activeId, session } = $.model
+        const next = $.evolve(idleFields)
+        return isActivePhase(session.phase) && activeId !== null
+          ? next.emit(SortableTreeEvents.CancelledDrag({ id: activeId }))
+          : next
+      }
+
+      const evaluatePointerMove = (model: SortableTreeModel, x: number, y: number) => {
         if (model.activeId === null) {
           return undefined
         }
-        const visible = visibleTreeItems(model.items, model.activeId)
+        const visible = visibleTreeItems(items, model.activeId)
         const fromIdx = visible.findIndex((i) => i.id === model.activeId)
         const boxes = collectVisibleBoxes(visible, model.itemRects)
         const overIdx =
@@ -252,10 +341,125 @@ export const createSortableTree = (options: CreateSortableTreeOptions = {}) => {
         return { overId, projection }
       }
 
+      const moved = (id: string, overId: string, depth: number, parentId: string | null) =>
+        $.evolve({
+          overId,
+          projectedDepth: depth,
+          projectedParentId: parentId,
+          announcement: SortableTreeAnnouncement.Moved({ id, overId, depth })
+        }).emit(SortableTreeEvents.MovedOver({ id, overId, depth, parentId }))
+
+      const drop = (id: string) => {
+        const { projectedDepth: depth, projectedParentId: parentId } = $.model
+        const overId = $.model.overId ?? id
+        const dropped = SortableTreeEvents.Dropped({ id, depth, parentId })
+        return $.evolve({
+          ...idleFields,
+          announcement: SortableTreeAnnouncement.Dropped({ id, depth, parentId })
+        }).emit(
+          ...(changedTree(items, moveTreeItem(items, id, overId, depth, parentId))
+            ? [dropped, SortableTreeEvents.MovedItem({ id, overId, depth, parentId })]
+            : [dropped])
+        )
+      }
+
+      const cancel = () => {
+        const { activeId, session } = $.model
+        if (session.phase === "idle" || session.phase === "restoring" || activeId === null) {
+          return $
+        }
+        if (session.phase === "pressed") {
+          return $.evolve(idleFields)
+        }
+        const announcement = SortableTreeAnnouncement.Cancelled({ id: activeId })
+        if (reduceMotion) {
+          return $.evolve({ ...idleFields, announcement }).emit(
+            SortableTreeEvents.CancelledDrag({ id: activeId })
+          )
+        }
+        const restoring = beginSettleSession(session, "restoring")
+        return $.evolve({ session: restoring, announcement })
+          .emit(SortableTreeEvents.CancelledDrag({ id: activeId }))
+          .run(waitForSettle(restoring.generation))
+      }
+
+      const pick = (id: string) => {
+        const { session } = $.model
+        if (session.phase === "idle") {
+          const item = items.find((i) => i.id === id)
+          if ($.props.disabled === true || item === undefined || item.disabled === true) {
+            return $
+          }
+          if (
+            options.onBeforeDragStart !== undefined &&
+            !options.onBeforeDragStart({ id, input: "keyboard" })
+          ) {
+            return $.emit(SortableTreeEvents.AbortedDrag({ id, reason: "beforeDragStart" }))
+          }
+          return $.evolve({
+            session: startKeyboardSession(session),
+            activeId: id,
+            overId: id,
+            projectedDepth: item.depth,
+            projectedParentId: item.parentId,
+            announcement: SortableTreeAnnouncement.PickedUp({ id, depth: item.depth })
+          }).emit(SortableTreeEvents.StartedDrag({ id, depth: item.depth, input: "keyboard" }))
+        }
+        if (session.phase === "dragging" && !session.pointer && $.model.activeId === id) {
+          return drop(id).run(HtmlCommand.Focus.make({ ref: RowRef.at(id) }).pipe(Command.asNoop))
+        }
+        return $
+      }
+
+      const moveToRow = (activeId: string, visible: ReadonlyArray<TreeItem>, index: number) => {
+        const target = visible[index]
+        const activeItem = items.find((i) => i.id === activeId)
+        if (target === undefined || target.id === $.model.overId) {
+          return $
+        }
+        const dragOffsetX =
+          activeItem !== undefined ? ($.model.projectedDepth - activeItem.depth) * indentation : 0
+        const projection = getProjection(visible, activeId, target.id, dragOffsetX, indentation)
+        return moved(activeId, target.id, projection.depth, projection.parentId)
+      }
+
+      const stepDepth = (activeId: string, visible: ReadonlyArray<TreeItem>, delta: number) => {
+        const overId = $.model.overId ?? activeId
+        const activeItem = items.find((i) => i.id === activeId)
+        if (activeItem === undefined) {
+          return $
+        }
+        const desiredOffsetX = ($.model.projectedDepth + delta - activeItem.depth) * indentation
+        const projection = getProjection(visible, activeId, overId, desiredOffsetX, indentation)
+        return projection.depth === $.model.projectedDepth
+          ? $
+          : moved(activeId, overId, projection.depth, projection.parentId)
+      }
+
+      /** Up, Down, Home and End move between rows; the inline arrows change depth. */
+      const navigate = (activeId: string, key: string) => {
+        const visible = visibleTreeItems(items, activeId)
+        const at = visible.findIndex((i) => i.id === ($.model.overId ?? activeId))
+        const row = ListNavigation.target(key, {
+          at,
+          last: visible.length - 1,
+          orientation: "vertical",
+          loop: "none"
+        })
+        if (row !== undefined) {
+          return moveToRow(activeId, visible, row)
+        }
+        const depth = ListNavigation.arrowKeys("horizontal", $.reads.provider?.direction === "rtl")
+        return key === depth.next
+          ? stepDepth(activeId, visible, 1)
+          : key === depth.previous
+            ? stepDepth(activeId, visible, -1)
+            : $
+      }
+
       return SortableTreeMessage.match(message, {
-        Pressed: ({ id, x, y, pointerType, timeStamp }) => {
-          const baseItems = currentItems()
-          const item = baseItems.find((i) => i.id === id)
+        PressedItem: ({ id, x, y, pointerType }) => {
+          const item = items.find((i) => i.id === id)
           if (
             $.props.disabled === true ||
             $.model.session.phase !== "idle" ||
@@ -268,66 +472,54 @@ export const createSortableTree = (options: CreateSortableTreeOptions = {}) => {
             options.onBeforeDragStart !== undefined &&
             !options.onBeforeDragStart({ id, input: "pointer" })
           ) {
-            return $.emit(SortableTreeEvents.DragAborted({ id, reason: "beforeDragStart" }))
+            return $.emit(SortableTreeEvents.AbortedDrag({ id, reason: "beforeDragStart" }))
           }
-          const matched = matchSensor(sensors, {
-            pointerType: pointerType ?? "mouse",
-            button: 0
-          })
+          const matched = matchSensor(sensors, { pointerType, button: 0 })
           if (matched === undefined) {
             return $
           }
-          const visible = visibleTreeItems(baseItems, id)
           const session = startPointerSession($.model.session, x, y, matched.type)
-          return $.set({
-            ...$.model,
-            items: baseItems,
+          return $.evolve({
             session,
             activeId: id,
             overId: id,
             projectedDepth: item.depth,
             projectedParentId: item.parentId,
-            itemRects: {},
-            pressedAt: timeStamp ?? 0
+            itemRects: {}
           })
-            .emit(SortableTreeEvents.DragPending({ id, sensor: matched.type }))
+            .emit(SortableTreeEvents.HeldItem({ id, sensor: matched.type }))
             .run(
-              ...visible.map((vis) =>
-                HtmlCommand.measure(RowRef.at(vis.id), (rect) =>
-                  SortableTreeMessage.Measured({
+              ...visibleTreeItems(items, id).map((row) =>
+                measure(RowRef.at(row.id), (rect) =>
+                  SortableTreeMessage.CompletedMeasureItem({
                     epoch: session.epoch,
-                    id: vis.id,
-                    rect: toSlot(rect)
+                    id: row.id,
+                    rect
                   })
                 )
               )
             )
         },
-        Moved: ({ x: pointerX, y: pointerY, timeStamp }) => {
-          if ($.model.activeId === null) {
+        MovedPointer: ({ x: pointerX, y: pointerY }) => {
+          const activeId = $.model.activeId
+          if (activeId === null) {
             return $
           }
           const matched = sensors.find((s) => s.type === $.model.session.sensor)
-          const elapsedMs =
-            timeStamp !== undefined && $.model.pressedAt > 0
-              ? Math.max(0, timeStamp - $.model.pressedAt)
-              : 0
           const moveResult = movePointerSession($.model.session, pointerX, pointerY, {
             activationDistance: $.props.activationDistance,
             activationConstraint: matched?.activationConstraint,
             modifiers: options.modifiers,
-            activeRect: $.model.itemRects[$.model.activeId] ?? null,
-            activeId: $.model.activeId,
-            overId: $.model.overId,
-            elapsedMs
+            activeRect: $.model.itemRects[activeId] ?? null,
+            activeId,
+            overId: $.model.overId
           })
           if (moveResult.status === "ignored" || moveResult.status === "pending") {
             return $
           }
           if (moveResult.status === "aborted") {
-            const abortedId = $.model.activeId
-            return $.set(resetDrag($.model)).emit(
-              SortableTreeEvents.DragAborted({ id: abortedId, reason: "tolerance" })
+            return $.evolve(idleFields).emit(
+              SortableTreeEvents.AbortedDrag({ id: activeId, reason: "tolerance" })
             )
           }
           const nextTarget = evaluatePointerMove(
@@ -341,520 +533,302 @@ export const createSortableTree = (options: CreateSortableTreeOptions = {}) => {
           const { overId, projection } = nextTarget
           const started = moveResult.status === "started"
           const changed = overId !== $.model.overId || projection.depth !== $.model.projectedDepth
-
-          let next = $.set({
-            ...$.model,
+          const { depth, parentId } = projection
+          return $.evolve({
             session: moveResult.session,
             overId,
-            projectedDepth: projection.depth,
-            projectedParentId: projection.parentId,
-            announcement: started
-              ? `Picked up ${$.model.activeId} at level ${projection.depth + 1}.`
-              : $.model.announcement
-          })
-          if (started) {
-            next = next.emit(
-              SortableTreeEvents.DragStarted({
-                id: $.model.activeId,
-                depth: projection.depth,
-                input: "pointer"
-              })
-            )
-          }
-          if (changed) {
-            next = next.emit(
-              SortableTreeEvents.DragMoved({
-                id: $.model.activeId,
-                overId,
-                depth: projection.depth,
-                parentId: projection.parentId
-              })
-            )
-          }
-          return next
-        },
-        DelayElapsed: ({ epoch }) => {
-          const activated = activateDelaySession($.model.session, epoch)
-          if (activated === undefined || $.model.activeId === null) {
-            return $
-          }
-          return $.set({
-            ...$.model,
-            session: activated,
-            announcement: `Picked up ${$.model.activeId} at level ${$.model.projectedDepth + 1}.`
+            projectedDepth: depth,
+            projectedParentId: parentId,
+            announcement: (announcement) =>
+              started
+                ? SortableTreeAnnouncement.PickedUp({ id: activeId, depth })
+                : changed
+                  ? SortableTreeAnnouncement.Moved({ id: activeId, overId, depth })
+                  : announcement
           }).emit(
-            SortableTreeEvents.DragStarted({
-              id: $.model.activeId,
-              depth: $.model.projectedDepth,
-              input: "pointer"
-            })
+            ...(started
+              ? [SortableTreeEvents.StartedDrag({ id: activeId, depth, input: "pointer" })]
+              : []),
+            ...(changed
+              ? [SortableTreeEvents.MovedOver({ id: activeId, overId, depth, parentId })]
+              : [])
           )
         },
-        Released: () => {
-          if (!$.model.session.pointer || $.model.activeId === null) {
+        ElapsedActivationDelay: ({ epoch }) => {
+          const activated = activateDelaySession($.model.session, epoch)
+          const activeId = $.model.activeId
+          if (activated === undefined || activeId === null) {
             return $
           }
-          const activeId = $.model.activeId
-          if ($.model.session.phase === "pressed") {
-            return $.set(resetDrag($.model)).emit(
-              SortableTreeEvents.DragAborted({ id: activeId, reason: "released" })
+          const depth = $.model.projectedDepth
+          return $.evolve({
+            session: activated,
+            announcement: SortableTreeAnnouncement.PickedUp({ id: activeId, depth })
+          }).emit(SortableTreeEvents.StartedDrag({ id: activeId, depth, input: "pointer" }))
+        },
+        ReleasedPointer: () => {
+          const { activeId, session } = $.model
+          if (!session.pointer || activeId === null) {
+            return $
+          }
+          if (session.phase === "pressed") {
+            return $.evolve(idleFields).emit(
+              SortableTreeEvents.AbortedDrag({ id: activeId, reason: "released" })
             )
           }
-          if ($.model.session.phase !== "dragging") {
+          if (session.phase !== "dragging") {
             return $
           }
           if (reduceMotion) {
-            const nextItems = moveTreeItem(
-              $.model.items,
-              activeId,
-              $.model.overId ?? activeId,
-              $.model.projectedDepth,
-              $.model.projectedParentId
-            )
-            return $.set({
-              ...resetDrag($.model),
-              items: nextItems,
-              announcement: `Dropped ${activeId} at level ${$.model.projectedDepth + 1}.`
-            }).emit(
-              SortableTreeEvents.DragEnded({
-                items: nextItems,
-                id: activeId,
-                depth: $.model.projectedDepth,
-                parentId: $.model.projectedParentId
-              })
-            )
+            return drop(activeId)
           }
           const activeRect = $.model.itemRects[activeId]
           const overRect = $.model.overId !== null ? $.model.itemRects[$.model.overId] : undefined
+          const startDepth = items.find((i) => i.id === activeId)?.depth ?? $.model.projectedDepth
           const place =
             activeRect !== undefined && overRect !== undefined
               ? {
-                  x:
-                    ($.model.projectedDepth -
-                      ($.model.items.find((i) => i.id === activeId)?.depth ??
-                        $.model.projectedDepth)) *
-                    indentation,
+                  x: ($.model.projectedDepth - startDepth) * indentation,
                   y: overRect.top - activeRect.top
                 }
               : { x: 0, y: 0 }
-          const session = beginSettleSession($.model.session, "dropping", place)
-          return $.set({ ...$.model, session }).run(
-            HtmlCommand.waitForAnimations(ListRef, () =>
-              SortableTreeMessage.Settled({ generation: session.generation })
-            )
-          )
+          const dropping = beginSettleSession(session, "dropping", place)
+          return $.evolve({ session: dropping }).run(waitForSettle(dropping.generation))
         },
-        Cancelled: () => {
-          if (
-            $.model.session.phase === "idle" ||
-            $.model.session.phase === "restoring" ||
-            $.model.activeId === null
-          ) {
-            return $
+        CancelledPointer: cancel,
+        PressedEscape: cancel,
+        PressedKey: ({ id, key }) => {
+          if (key === " " || key === "Enter") {
+            return pick(id)
           }
-          const activeId = $.model.activeId
-          if ($.model.session.phase === "pressed") {
-            return $.set(resetDrag($.model))
+          if (key === "Escape") {
+            return cancel()
           }
-          if (reduceMotion) {
-            return $.set({
-              ...resetDrag($.model),
-              announcement: `Cancelled dragging ${activeId}.`
-            }).emit(SortableTreeEvents.DragCancelled({ id: activeId }))
-          }
-          const session = beginSettleSession($.model.session, "restoring")
-          return $.set({
-            ...$.model,
-            session,
-            announcement: `Cancelled dragging ${activeId}.`
-          })
-            .emit(SortableTreeEvents.DragCancelled({ id: activeId }))
-            .run(
-              HtmlCommand.waitForAnimations(ListRef, () =>
-                SortableTreeMessage.Settled({ generation: session.generation })
-              )
-            )
+          const { session } = $.model
+          return session.phase !== "dragging" || session.pointer || $.model.activeId !== id
+            ? $
+            : navigate(id, key)
         },
-        Picked: ({ id }) => {
-          if ($.model.session.phase === "idle") {
-            const baseItems = currentItems()
-            const item = baseItems.find((i) => i.id === id)
-            if ($.props.disabled === true || item === undefined || item.disabled === true) {
-              return $
-            }
-            if (
-              options.onBeforeDragStart !== undefined &&
-              !options.onBeforeDragStart({ id, input: "keyboard" })
-            ) {
-              return $.emit(SortableTreeEvents.DragAborted({ id, reason: "beforeDragStart" }))
-            }
-            return $.set({
-              ...$.model,
-              items: baseItems,
-              session: startKeyboardSession($.model.session),
-              activeId: id,
-              overId: id,
-              projectedDepth: item.depth,
-              projectedParentId: item.parentId,
-              announcement: `Picked up ${id} at level ${item.depth + 1}.`
-            }).emit(SortableTreeEvents.DragStarted({ id, depth: item.depth, input: "keyboard" }))
-          }
-          if (
-            $.model.session.phase === "dragging" &&
-            !$.model.session.pointer &&
-            $.model.activeId === id
-          ) {
-            const nextItems = moveTreeItem(
-              $.model.items,
-              id,
-              $.model.overId ?? id,
-              $.model.projectedDepth,
-              $.model.projectedParentId
-            )
-            return $.set({
-              ...resetDrag($.model),
-              items: nextItems,
-              announcement: `Dropped ${id} at level ${$.model.projectedDepth + 1}.`
-            })
-              .emit(
-                SortableTreeEvents.DragEnded({
-                  items: nextItems,
-                  id,
-                  depth: $.model.projectedDepth,
-                  parentId: $.model.projectedParentId
-                })
-              )
-              .run(HtmlCommand.focus(RowRef.at(id), () => SortableTreeMessage.Ignored()))
-          }
-          return $
+        // The toggle's own pointerdown keeps a press on it from starting a drag of its row.
+        PressedToggle: () => $,
+        ClickedToggle: ({ id }) => {
+          const item = items.find((i) => i.id === id)
+          return item === undefined
+            ? $
+            : $.emit(SortableTreeEvents.Toggled({ id, collapsed: item.collapsed !== true }))
         },
-        SteppedRow: ({ delta }) => {
-          if (
-            $.model.session.phase !== "dragging" ||
-            $.model.session.pointer ||
-            $.model.activeId === null
-          ) {
-            return $
-          }
-          const visible = visibleTreeItems($.model.items, $.model.activeId)
-          const currentIdx = visible.findIndex((i) => i.id === ($.model.overId ?? $.model.activeId))
-          const nextIdx = Math.min(visible.length - 1, Math.max(0, currentIdx + delta))
-          const target = visible[nextIdx]
-          if (target === undefined) {
-            return $
-          }
-          const activeItem = $.model.items.find((i) => i.id === $.model.activeId)
-          const dragOffsetX =
-            activeItem !== undefined ? ($.model.projectedDepth - activeItem.depth) * indentation : 0
-          const projection = getProjection(
-            visible,
-            $.model.activeId,
-            target.id,
-            dragOffsetX,
-            indentation
-          )
-          return $.set({
-            ...$.model,
-            overId: target.id,
-            projectedDepth: projection.depth,
-            projectedParentId: projection.parentId
-          }).emit(
-            SortableTreeEvents.DragMoved({
-              id: $.model.activeId,
-              overId: target.id,
-              depth: projection.depth,
-              parentId: projection.parentId
-            })
-          )
-        },
-        SteppedDepth: ({ delta }) => {
-          if (
-            $.model.session.phase !== "dragging" ||
-            $.model.session.pointer ||
-            $.model.activeId === null
-          ) {
-            return $
-          }
-          const visible = visibleTreeItems($.model.items, $.model.activeId)
-          const overId = $.model.overId ?? $.model.activeId
-          const activeItem = $.model.items.find((i) => i.id === $.model.activeId)
-          if (activeItem === undefined) {
-            return $
-          }
-          const desiredOffsetX = ($.model.projectedDepth + delta - activeItem.depth) * indentation
-          const projection = getProjection(
-            visible,
-            $.model.activeId,
-            overId,
-            desiredOffsetX,
-            indentation
-          )
-          if (projection.depth === $.model.projectedDepth) {
-            return $
-          }
-          return $.set({
-            ...$.model,
-            projectedDepth: projection.depth,
-            projectedParentId: projection.parentId
-          }).emit(
-            SortableTreeEvents.DragMoved({
-              id: $.model.activeId,
-              overId,
-              depth: projection.depth,
-              parentId: projection.parentId
-            })
-          )
-        },
-        ToggledCollapse: ({ id }) =>
-          $.evolve({
-            items: currentItems().map((item) =>
-              item.id === id ? { ...item, collapsed: item.collapsed !== true } : item
-            )
-          }),
-        Measured: ({ epoch, id, rect }) => {
+        CompletedMeasureItem: ({ epoch, id, rect }) => {
           if (epoch !== $.model.session.epoch || rect === null) {
             return $
           }
-          const nextModel = {
-            ...$.model,
-            itemRects: { ...$.model.itemRects, [id]: rect }
+          const itemRects = { ...$.model.itemRects, [id]: rect }
+          const { activeId, session } = $.model
+          const target =
+            session.phase === "dragging" && session.pointer
+              ? evaluatePointerMove({ ...$.model, itemRects }, session.x, session.y)
+              : undefined
+          if (
+            target === undefined ||
+            activeId === null ||
+            (target.overId === $.model.overId && target.projection.depth === $.model.projectedDepth)
+          ) {
+            return $.evolve({ itemRects })
           }
-          if (nextModel.session.phase === "dragging" && nextModel.session.pointer) {
-            const target = evaluatePointerMove(nextModel, nextModel.session.x, nextModel.session.y)
-            if (
-              target !== undefined &&
-              nextModel.activeId !== null &&
-              (target.overId !== nextModel.overId ||
-                target.projection.depth !== nextModel.projectedDepth)
-            ) {
-              return $.set({
-                ...nextModel,
-                overId: target.overId,
-                projectedDepth: target.projection.depth,
-                projectedParentId: target.projection.parentId
-              }).emit(
-                SortableTreeEvents.DragMoved({
-                  id: nextModel.activeId,
-                  overId: target.overId,
-                  depth: target.projection.depth,
-                  parentId: target.projection.parentId
-                })
-              )
-            }
-          }
-          return $.set(nextModel)
+          return moved(
+            activeId,
+            target.overId,
+            target.projection.depth,
+            target.projection.parentId
+          ).evolve({ itemRects })
         },
-        Settled: ({ generation }) => {
-          if (generation !== $.model.session.generation || $.model.activeId === null) {
+        CompletedWaitForAnimations: ({ generation }) => {
+          const { activeId, session } = $.model
+          if (generation !== session.generation || activeId === null) {
             return $
           }
-          if ($.model.session.phase === "dropping") {
-            const nextItems = moveTreeItem(
-              $.model.items,
-              $.model.activeId,
-              $.model.overId ?? $.model.activeId,
-              $.model.projectedDepth,
-              $.model.projectedParentId
-            )
-            const id = $.model.activeId
-            const depth = $.model.projectedDepth
-            const parentId = $.model.projectedParentId
-            return $.set({
-              ...resetDrag($.model),
-              items: nextItems,
-              announcement: `Dropped ${id} at level ${depth + 1}.`
-            }).emit(SortableTreeEvents.DragEnded({ items: nextItems, id, depth, parentId }))
+          if (session.phase === "dropping") {
+            return drop(activeId)
           }
-          if ($.model.session.phase === "restoring") {
-            return $.set(resetDrag($.model))
+          if (session.phase === "restoring") {
+            return $.evolve(idleFields)
           }
           return $
         },
-        ChangedMotion: ({ reduce }) => $.evolve({ reduceMotion: reduce }),
-        Ignored: () => $
+        ChangedMotionPreference: ({ reduce }) => $.evolve({ reduceMotion: reduce }),
+        // Handled by the `outdated` check above.
+        ChangedProps: () => $
       })
     },
 
-    subscriptions: ({ model }) =>
-      commonDragSubscriptions({
+    subscriptions: ({ model, props }) => [
+      ...commonDragSubscriptions<SortableTreeMessageType>({
         phase: model.session.phase,
         epoch: model.session.epoch,
         sensor: model.session.sensor,
         sensors,
-        delayKeyPrefix: "dnd-tree-delay",
-        onMotion: (reduce) => SortableTreeMessage.ChangedMotion({ reduce }),
-        onDelay: (epoch) => SortableTreeMessage.DelayElapsed({ epoch }),
-        onCancel: () => SortableTreeMessage.Cancelled()
+        delayKey: `${name}-activation-delay`,
+        onMotionPreference: (reduce) => SortableTreeMessage.ChangedMotionPreference({ reduce }),
+        onActivationDelay: (epoch) => SortableTreeMessage.ElapsedActivationDelay({ epoch }),
+        onEscape: () => SortableTreeMessage.PressedEscape(),
+        onPointerCancel: () => SortableTreeMessage.CancelledPointer()
       }),
+      outdated(model, props) && changedProps
+    ],
 
-    view: (h, model) => {
-      const props = h.props
+    parts: (p, model) => {
+      const props = p.props
+      const { items } = props
       const indentation = props.indentationWidth ?? 24
       const treeDisabled = props.disabled === true
       const feedback: FeedbackMode = props.feedback ?? "default"
-      const { session } = model
+      const stale = outdated(model, props)
+      const session = stale ? resetSession(model.session) : model.session
+      const activeId = stale ? null : model.activeId
       const moving = isActivePhase(session.phase)
-      const items =
-        props.controlled === true && props.items !== undefined && session.phase === "idle"
-          ? props.items
-          : model.items
-      const visible = visibleTreeItems(items, moving ? model.activeId : null)
+      const find = lookup(name, items)
+      const parents = new Set(items.map((item) => item.parentId))
 
-      const rows = visible.map((item) => {
+      const rows = visibleTreeItems(items, moving ? activeId : null).map(
+        (item): SortableTreeRow => ({
+          item,
+          depth: moving && item.id === activeId ? model.projectedDepth : item.depth,
+          hasChildren: parents.has(item.id),
+          expanded: parents.has(item.id) && item.collapsed !== true
+        })
+      )
+      const active = moving ? items.find((item) => item.id === activeId) : undefined
+
+      const itemPart = p.part((b, id: string) => {
+        const item = find(id).entry
         const disabled = treeDisabled || item.disabled === true
-        const isDragging = moving && model.activeId === item.id
-        const isPlaceholder = isDragging && feedback !== "none" && feedback !== "move"
-        const isMovingInPlace = isDragging && feedback === "move"
-        const displayDepth = isDragging ? model.projectedDepth : item.depth
-        const hasChildren = items.some((candidate) => candidate.parentId === item.id)
-
-        const content = renderItem(h, item, { depth: displayDepth, isDragging, classPrefix })
-        const row = h.li
-          .key(item.id)
-          .ref(RowRef.at(item.id))
-          .class(
-            `${classPrefix}-item`,
-            `${classPrefix}-tree-item`,
-            isPlaceholder && `${classPrefix}-placeholder`,
-            isPlaceholder && feedback === "clone" && `${classPrefix}-clone-source`,
-            isMovingInPlace && `${classPrefix}-moving-item`,
-            isMovingInPlace &&
-              session.pointer &&
-              session.phase === "dragging" &&
-              `${classPrefix}-no-transition`,
-            disabled && `${classPrefix}-disabled`
-          )
-          .attr("tabindex", disabled ? undefined : "0")
-          .attr("role", "treeitem")
-          .attr("aria-level", String(displayDepth + 1))
-          .attr(
-            "aria-expanded",
-            hasChildren ? (item.collapsed !== true ? "true" : "false") : undefined
-          )
-          .attr("data-id", item.id)
-          .attr("data-depth", String(displayDepth))
-          .style(
-            isMovingInPlace
-              ? {
-                  paddingLeft: `${16 + displayDepth * indentation}px`,
-                  "--dnd-shift": `${session.x}px ${session.y}px`
-                }
-              : { paddingLeft: `${16 + displayDepth * indentation}px` }
-          )
-          .on(
-            "pointerdown",
-            (event) =>
-              !disabled && session.phase === "idle" && event.button === 0
-                ? SortableTreeMessage.Pressed({
-                    id: item.id,
-                    x: event.x,
-                    y: event.y,
-                    pointerType: event.pointerType === "" ? "mouse" : event.pointerType,
-                    timeStamp: now()
-                  })
-                : undefined,
-            { capturePointer: true }
-          )
-          .on("pointermove", (event) =>
-            session.pointer && (session.phase === "pressed" || session.phase === "dragging")
-              ? SortableTreeMessage.Moved({ x: event.x, y: event.y, timeStamp: now() })
-              : undefined
-          )
-          .on("pointerup", () =>
-            session.pointer && (session.phase === "pressed" || session.phase === "dragging")
-              ? SortableTreeMessage.Released()
-              : undefined
-          )
-          .on("pointercancel", () =>
-            session.phase !== "idle" ? SortableTreeMessage.Cancelled() : undefined
-          )
-          .on(
-            "keydown",
-            ({ key }) => {
-              if (
-                (key === " " || key === "Enter") &&
-                ((!disabled && session.phase === "idle") ||
-                  (!session.pointer && session.phase === "dragging" && model.activeId === item.id))
-              ) {
-                return SortableTreeMessage.Picked({ id: item.id })
-              }
-              if (!session.pointer && session.phase === "dragging" && model.activeId === item.id) {
-                if (key === "ArrowDown") {
-                  return SortableTreeMessage.SteppedRow({ delta: 1 })
-                }
-                if (key === "ArrowUp") {
-                  return SortableTreeMessage.SteppedRow({ delta: -1 })
-                }
-                if (key === "ArrowRight") {
-                  return SortableTreeMessage.SteppedDepth({ delta: 1 })
-                }
-                if (key === "ArrowLeft") {
-                  return SortableTreeMessage.SteppedDepth({ delta: -1 })
-                }
-              }
-              if (key === "Escape" && session.phase !== "idle") {
-                return SortableTreeMessage.Cancelled()
-              }
-              return undefined
-            },
-            { preventDefault: true }
-          )
-
-        return row.children(
-          hasChildren
-            ? h.button
-                .attr("type", "button")
-                .class(`${classPrefix}-tree-toggle`)
-                .attr("aria-label", item.collapsed === true ? "Expand" : "Collapse")
-                .on("pointerdown", () => SortableTreeMessage.Ignored())
-                .on("click", () => SortableTreeMessage.ToggledCollapse({ id: item.id }))
-                .children(item.collapsed === true ? "▸" : "▾")
-            : undefined,
-          content
+        const isDragging = moving && activeId === id
+        const placeholder = isDragging && feedback !== "none" && feedback !== "move"
+        const movingInPlace = isDragging && feedback === "move"
+        const depth = isDragging ? model.projectedDepth : item.depth
+        const hasChildren = parents.has(id)
+        const keyboardDragging = !session.pointer && session.phase === "dragging" && activeId === id
+        const own = withOwnStyle(
+          b
+            .attrs({
+              class: classes(
+                `${classPrefix}-item`,
+                `${classPrefix}-tree-item`,
+                placeholder && `${classPrefix}-placeholder`,
+                placeholder && feedback === "clone" && `${classPrefix}-clone-source`,
+                movingInPlace && `${classPrefix}-moving-item`,
+                movingInPlace &&
+                  session.pointer &&
+                  session.phase === "dragging" &&
+                  `${classPrefix}-no-transition`,
+                disabled && `${classPrefix}-disabled`
+              ),
+              tabindex: disabled ? undefined : "0",
+              role: "treeitem",
+              "aria-level": String(depth + 1),
+              "aria-expanded": hasChildren ? String(item.collapsed !== true) : undefined,
+              "aria-disabled": flag(disabled),
+              "data-id": id,
+              "data-depth": String(depth),
+              "data-dragging": flag(isDragging)
+            })
+            .ref(RowRef.at(id)),
+          {
+            paddingLeft: `${16 + depth * indentation}px`,
+            "--dnd-depth": String(depth),
+            "--dnd-shift": movingInPlace ? `${session.x}px ${session.y}px` : undefined
+          }
+        )
+        return withDragHandlers(
+          own,
+          { phase: session.phase, pointer: session.pointer, disabled, keyboardDragging },
+          {
+            pressed: (press) => SortableTreeMessage.PressedItem({ id, ...press }),
+            moved: (x, y) => SortableTreeMessage.MovedPointer({ x, y }),
+            released: () => SortableTreeMessage.ReleasedPointer(),
+            cancelled: () => SortableTreeMessage.CancelledPointer(),
+            key: (key) => SortableTreeMessage.PressedKey({ id, key })
+          }
         )
       })
 
-      const activeItem =
-        model.activeId !== null ? items.find((i) => i.id === model.activeId) : undefined
-      const overlay =
-        activeItem !== undefined
-          ? renderDragOverlay({
-              h,
-              key: `${name}-overlay`,
-              phase: session.phase,
-              pointer: session.pointer,
-              x: session.x,
-              y: session.y,
-              sourceRect: model.itemRects[activeItem.id] ?? null,
-              classPrefix,
-              feedback,
-              dropAnimation: options.dropAnimation,
-              portal: props.portalOverlay,
-              content: renderOverlay(h, activeItem, {
-                depth: model.projectedDepth,
-                classPrefix
-              })
+      const togglePart = p.part("button", (b, id: string) => {
+        const item = find(id).entry
+        return (
+          b
+            .attrs({
+              type: "button",
+              class: `${classPrefix}-tree-toggle`,
+              "aria-expanded": item.collapsed === true ? "false" : "true"
             })
-          : undefined
-
-      return h.div
-        .class(classPrefix, `${classPrefix}-tree`, moving && `${classPrefix}-dragging`)
-        .attr("data-phase", session.phase)
-        .children(
-          h.ul
-            .ref(ListRef)
-            .class(`${classPrefix}-list`)
-            .attr("role", "tree")
-            .attr("aria-label", props.ariaLabel ?? "Sortable tree")
-            .children(rows, overlay),
-          h.div
-            .class(`${classPrefix}-live`)
-            .attr("role", "status")
-            .attr("aria-live", "polite")
-            .children(model.announcement)
+            .on("pointerdown", SortableTreeMessage.PressedToggle())
+            .on("click", SortableTreeMessage.ClickedToggle({ id }))
+            // Its own keydown handler keeps Space and Enter from reaching the row.
+            .on(
+              "keydown",
+              ({ key }) =>
+                key === " " || key === "Enter"
+                  ? SortableTreeMessage.ClickedToggle({ id })
+                  : undefined,
+              preventDefault
+            )
         )
+      })
+
+      const overlayPart = p.part((b) =>
+        overlayAttributes(b, {
+          classPrefix,
+          session,
+          sourceRect: activeId === null ? null : (model.itemRects[activeId] ?? null),
+          feedback,
+          dropAnimation: options.dropAnimation,
+          portal: props.portalOverlay === true
+        })
+      )
+
+      return {
+        phase: session.phase,
+        dragging: moving,
+        rows,
+        active,
+        projection: moving
+          ? { depth: model.projectedDepth, parentId: model.projectedParentId }
+          : undefined,
+        overlayVisible:
+          active !== undefined &&
+          model.itemRects[active.id] !== undefined &&
+          feedback !== "none" &&
+          feedback !== "move",
+        announcement: model.announcement ?? undefined,
+        root: p.part((b) =>
+          b.attrs({
+            class: classes(classPrefix, `${classPrefix}-tree`, moving && `${classPrefix}-dragging`),
+            "data-phase": session.phase
+          })
+        ),
+        tree: p.part((b) => b.attrs({ class: `${classPrefix}-list`, role: "tree" }).ref(ListRef)),
+        item: keyedById(itemPart),
+        toggle: View.wrapPart(
+          togglePart,
+          <B extends View.PartTarget<"button">>({
+            element,
+            id
+          }: {
+            readonly element: B
+            readonly id: string
+          }): ReturnType<B["attr"]> => togglePart(element, id)
+        ),
+        overlay: keyedAs(overlayPart, `${name}-overlay`),
+        status: p.part((b) =>
+          b.attrs({
+            class: `${classPrefix}-live`,
+            role: "status",
+            "aria-live": "polite",
+            "aria-atomic": "true"
+          })
+        )
+      }
     }
   })
 }
 
-export const SortableTree = createSortableTree()
+export const SortableTree: SortableTreeComponent = createSortableTree()

@@ -1,25 +1,19 @@
-import { Command, Renderer, Subscription } from "@effect/ui"
-import { HtmlSubscription } from "@effect/ui/html"
-import type { Html } from "@effect/ui/html"
-import { Effect, Option, Schema, Stream } from "effect"
+import { Command, Renderer, Subscription } from "effect/ui"
+import { HtmlCommand, HtmlSubscription } from "effect/ui/html"
+import type { Html } from "effect/ui/html"
+import { Effect, Option, Predicate, Schema, Stream } from "effect"
 import type { Phase, Slot } from "../domain/schema.ts"
 import type { SensorDescriptor } from "../domain/sensors.ts"
-
-export const prefersReducedMotion = (): boolean =>
-  typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches
 
 export const toSlot = (rect: Option.Option<Html.Rect>): Slot | null =>
   Option.getOrNull(
     Option.map(rect, ({ top, left, width, height }) => ({ top, left, width, height }))
   )
 
-const isScrollableElement = (node: unknown): node is globalThis.Element =>
-  typeof node === "object" &&
-  node !== null &&
-  "scrollLeft" in node &&
-  "scrollTop" in node &&
-  typeof node.scrollLeft === "number" &&
-  typeof node.scrollTop === "number"
+const isScrollable = Predicate.compose(
+  Predicate.and(Predicate.hasProperty("scrollLeft"), Predicate.hasProperty("scrollTop")),
+  Predicate.Struct({ scrollLeft: Predicate.isNumber, scrollTop: Predicate.isNumber })
+)
 
 /** Command that scrolls the element targeted by `ref` to `(left, top)`. */
 export const ScrollTo = Command.make(
@@ -40,70 +34,81 @@ export const ScrollTo = Command.make(
       }),
       (element) =>
         Effect.sync(() => {
-          if (Option.isSome(element) && isScrollableElement(element.value)) {
-            element.value.scrollLeft = left
-            element.value.scrollTop = top
+          if (Option.isSome(element) && isScrollable(element.value)) {
+            Object.assign(element.value, { scrollLeft: left, scrollTop: top })
           }
           return { found: Option.isSome(element) }
         })
     )
 )
 
-/** Issues `ScrollTo` for `ref` and maps `{ found }` to a component message. */
-export const scrollTo = <N extends globalThis.Element, Msg>(
-  ref: Renderer.Ref<N>,
-  left: number,
-  top: number,
-  f: (result: { readonly found: boolean }) => Msg
-) => Command.map(ScrollTo.make({ ref, left, top }), f)
+/** Measures the element behind `ref` and sends `f`'s message with its box, or `null`. */
+export const measure = <Msg>(ref: Renderer.Ref<unknown>, f: (rect: Slot | null) => Msg) =>
+  Command.map(HtmlCommand.Measure.make({ ref }), (rect) => f(toSlot(rect)))
 
-export function defaultItemContent<Msg>(
-  h: Html.H<Msg>,
-  item: { readonly label: string; readonly description?: string | undefined },
-  classPrefix: string
-) {
-  const label = h.span.class(`${classPrefix}-label`).children(item.label)
-  if (item.description !== undefined && item.description !== "") {
-    return [label, h.span.class(`${classPrefix}-description`).children(item.description)]
-  }
-  return label
+/** Waits for the animations under `ref` to finish, then sends `f`'s message. */
+export const waitForAnimations = <Msg>(ref: Renderer.Ref<unknown>, f: () => Msg) =>
+  Command.map(HtmlCommand.WaitForAnimations.make({ ref }), f)
+
+/** The delay, in ms, of the activation constraint of the sensor named `sensor`, if any. */
+export const activationDelayOf = (
+  sensors: ReadonlyArray<SensorDescriptor> | undefined,
+  sensor: string
+): number | undefined => {
+  const constraint = sensors?.find((s) => s.type === sensor)?.activationConstraint
+  return constraint !== undefined && "delay" in constraint ? constraint.delay : undefined
 }
 
-export interface CommonDragSubArgs<M1, M2, M3 = never> {
+export interface CommonDragSubArgs<M> {
   readonly phase: Phase
   readonly epoch: number
   readonly sensor: string
   readonly sensors?: ReadonlyArray<SensorDescriptor> | undefined
-  readonly delayKeyPrefix?: string | undefined
-  readonly onMotion: (reduce: boolean) => M1
-  readonly onDelay?: ((epoch: number) => M3) | undefined
-  readonly onCancel: () => M2
+  readonly delayKey: string
+  readonly onMotionPreference: (reduce: boolean) => M
+  readonly onActivationDelay: (epoch: number) => M
+  readonly onEscape: () => M
+  readonly onPointerCancel: () => M
 }
 
-export function commonDragSubscriptions<M1, M2, M3 = never>(
-  args: CommonDragSubArgs<M1, M2, M3>
-): ReadonlyArray<Subscription.Subscription<M1 | M2 | M3> | false> {
-  const matched = args.sensors?.find((s) => s.type === args.sensor)
-  const delayMs =
-    matched?.activationConstraint !== undefined && "delay" in matched.activationConstraint
-      ? matched.activationConstraint.delay
-      : undefined
-  const onDelay = args.onDelay
-
+/**
+ * The Subscriptions every drag component shares: the reduced-motion media
+ * query, the activation delay timer while a press is pending, and the
+ * page-wide Escape key and `pointercancel` while a drag is in progress.
+ */
+export function commonDragSubscriptions<M>(
+  args: CommonDragSubArgs<M>
+): ReadonlyArray<Subscription.Subscription<M> | false> {
+  const delayMs = activationDelayOf(args.sensors, args.sensor)
   return [
-    HtmlSubscription.onMediaQuery("(prefers-reduced-motion: reduce)", args.onMotion),
+    HtmlSubscription.onMediaQuery("(prefers-reduced-motion: reduce)", args.onMotionPreference),
     args.phase === "pressed" &&
       delayMs !== undefined &&
-      onDelay !== undefined &&
-      Subscription.make(args.delayKeyPrefix ?? "dnd-delay", [args.epoch, delayMs], () =>
-        Stream.fromEffect(Effect.sleep(`${delayMs} millis`).pipe(Effect.as(onDelay(args.epoch))))
+      Subscription.make(args.delayKey, [args.epoch, delayMs], () =>
+        Stream.fromEffect(
+          Effect.sleep(`${delayMs} millis`).pipe(Effect.as(args.onActivationDelay(args.epoch)))
+        )
       ),
     args.phase !== "idle" &&
       HtmlSubscription.onDocument(
         "keydown",
-        ({ key }) => (key === "Escape" ? args.onCancel() : undefined),
+        ({ key }) => (key === "Escape" ? args.onEscape() : undefined),
         { preventDefault: true }
       ),
-    args.phase !== "idle" && HtmlSubscription.onDocument("pointercancel", args.onCancel)
+    args.phase !== "idle" && HtmlSubscription.onDocument("pointercancel", args.onPointerCancel)
   ]
 }
+
+/** Whether the active entry left `entries` under a session that isn't idle. */
+export const lostActive = (
+  phase: Phase,
+  activeId: string | null,
+  entries: ReadonlyArray<{ readonly id: string }>
+): boolean => phase !== "idle" && (activeId === null || !entries.some((e) => e.id === activeId))
+
+/**
+ * Sends `message` once, so `update` can end a session whose props changed
+ * under it. Include it only while the session is outdated.
+ */
+export const changedPropsSubscription = <M>(message: M): Subscription.Subscription<M> =>
+  Subscription.make("changedProps", Stream.make(message))

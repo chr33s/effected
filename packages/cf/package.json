@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/effected-cf",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Effect declarations for Cloudflare resources. Applies R2, KV, D1, queues, and Hyperdrive, then writes cloudflare.config.ts.",
   "license": "MIT",
   "files": [
@@ -27,11 +27,11 @@
     "test": "node --test test/**/*.test.ts"
   },
   "devDependencies": {
-    "@effect/platform-node": "^4.2.0",
+    "@effect/platform-node": "^4.2.1",
     "cloudflare": "^7.5.0",
-    "effect": "^4.2.0"
+    "effect": "^4.2.1"
   },
   "peerDependencies": {
-    "effect": "^4.2.0"
+    "effect": "^4.2.1"
   }
 }

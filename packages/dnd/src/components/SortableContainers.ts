@@ -1,33 +1,65 @@
-import { UiSchema } from "@effect/ui"
-import type { View } from "@effect/ui"
-import { Html, HtmlCommand } from "@effect/ui/html"
-import { Schema } from "effect"
+/**
+ * A headless multi-container sortable, such as Kanban columns: items move
+ * within and across containers, into empty ones, and only where `accepts`
+ * allows. The consumer owns `containers`: a drop that changes them emits
+ * `MovedItem`, which `moveBetweenContainers` applies.
+ *
+ * @since 0.1.0
+ */
+import { Command, Renderer, UiSchema } from "effect/ui"
+import type { Component, View } from "effect/ui"
+import { Html, HtmlCommand } from "effect/ui/html"
+import { DirectionProvider } from "effect/ui/kit"
+import { Match, Predicate, Schema } from "effect"
 import type { CollisionDetection } from "../domain/collision.ts"
-import { findItemLocation, idleContainersDrag, stepContainers } from "../domain/containers.ts"
-import { MultiContainerEvent, MultiContainerTransition } from "../domain/containers.ts"
-import type { MultiContainerOptions } from "../domain/containers.ts"
+import {
+  MultiContainerEvent,
+  findItemLocation,
+  idleContainersDrag,
+  restContainers,
+  stepContainers
+} from "../domain/containers.ts"
+import type { MultiContainerOptions, MultiContainerTransition } from "../domain/containers.ts"
 import { isActivePhase } from "../domain/drag.ts"
 import type { Modifier } from "../domain/modifiers.ts"
-import {
-  ContainerSchema,
-  DragSessionSchema,
-  FeedbackModeSchema,
-  RectSchema
-} from "../domain/schema.ts"
-import type { Container, FeedbackMode, SortableItem } from "../domain/schema.ts"
-import { PointerSensor, matchSensor } from "../domain/sensors.ts"
+import { DragSessionSchema, FeedbackModeSchema, RectSchema } from "../domain/schema.ts"
+import { ContainerSchema } from "../domain/schema.ts"
+import type { FeedbackMode, Phase, SortableItem } from "../domain/schema.ts"
+import { PointerSensor, matchSensor, multiContainerKeyboardCoordinates } from "../domain/sensors.ts"
 import type { SensorDescriptor } from "../domain/sensors.ts"
 import type { DropAnimationConfig } from "../domain/strategies.ts"
-import { renderDragOverlay } from "./DragOverlay.ts"
+import { overlayAttributes } from "./overlay.ts"
 import {
+  classes,
+  flag,
+  lookup,
+  keyedAs,
+  keyedById,
+  withDragHandlers,
+  withOwnStyle
+} from "./parts.ts"
+import type { Keyed } from "./parts.ts"
+import {
+  changedPropsSubscription,
   commonDragSubscriptions,
-  defaultItemContent,
-  prefersReducedMotion,
-  toSlot
+  measure,
+  waitForAnimations
 } from "./shared.ts"
 
+/**
+ * What a `SortableContainers`' `status` part should say, as data for the
+ * consumer to phrase. `position` is 1-based.
+ */
+export const SortableContainersAnnouncement = UiSchema.TaggedEnum({
+  PickedUp: { itemId: Schema.String, containerId: Schema.String },
+  Moved: { itemId: Schema.String, containerId: Schema.String, position: Schema.Finite },
+  Dropped: { itemId: Schema.String, containerId: Schema.String, position: Schema.Finite },
+  Cancelled: { itemId: Schema.String, containerId: Schema.String }
+})
+export type SortableContainersAnnouncement = typeof SortableContainersAnnouncement.Type
+
+/** Drag-session state only: the containers live in the parent's props. */
 export const SortableContainersModel = Schema.Struct({
-  containers: Schema.Array(ContainerSchema),
   drag: Schema.Struct({
     session: DragSessionSchema,
     activeId: Schema.NullOr(Schema.String),
@@ -40,83 +72,90 @@ export const SortableContainersModel = Schema.Struct({
     pressedAt: Schema.Finite
   }),
   reduceMotion: Schema.Boolean,
-  announcement: Schema.String
+  announcement: Schema.NullOr(SortableContainersAnnouncement)
 })
+export type SortableContainersModel = typeof SortableContainersModel.Type
 
 export const SortableContainersProps = Schema.Struct({
-  containers: Schema.optional(Schema.Array(ContainerSchema)),
-  controlled: Schema.optional(Schema.Boolean),
+  containers: Schema.Array(ContainerSchema),
   disabled: Schema.optional(Schema.Boolean),
   activationDistance: Schema.optional(Schema.Finite),
   feedback: Schema.optional(FeedbackModeSchema),
-  portalOverlay: Schema.optional(Schema.Boolean),
-  ariaLabel: Schema.optional(Schema.String)
+  portalOverlay: Schema.optional(Schema.Boolean)
 })
+export type SortableContainersProps = typeof SortableContainersProps.Type
 
 export const SortableContainersMessage = UiSchema.TaggedEnum({
-  Pressed: {
+  PressedItem: {
     itemId: Schema.String,
     x: Schema.Finite,
     y: Schema.Finite,
-    pointerType: Schema.optional(Schema.String),
-    timeStamp: Schema.optional(Schema.Finite)
+    pointerType: Schema.String
   },
-  Moved: {
-    x: Schema.Finite,
-    y: Schema.Finite,
-    timeStamp: Schema.optional(Schema.Finite)
-  },
-  Released: {},
-  Cancelled: {},
-  Picked: { itemId: Schema.String },
-  MovedStep: { deltaX: Schema.Finite, deltaY: Schema.Finite },
-  DelayElapsed: { epoch: Schema.Finite },
-  MeasuredContainer: {
+  MovedPointer: { x: Schema.Finite, y: Schema.Finite },
+  ReleasedPointer: {},
+  CancelledPointer: {},
+  PressedKey: { itemId: Schema.String, key: Schema.String },
+  PressedEscape: {},
+  ElapsedActivationDelay: { epoch: Schema.Finite },
+  CompletedMeasureContainer: {
     epoch: Schema.Finite,
     containerId: Schema.String,
     rect: Schema.NullOr(RectSchema)
   },
-  MeasuredItem: {
+  CompletedMeasureItem: {
     epoch: Schema.Finite,
     itemId: Schema.String,
     rect: Schema.NullOr(RectSchema)
   },
-  Settled: { generation: Schema.Finite },
-  ChangedMotion: { reduce: Schema.Boolean },
-  Ignored: {}
+  CompletedWaitForAnimations: { generation: Schema.Finite },
+  ChangedMotionPreference: { reduce: Schema.Boolean },
+  ChangedProps: {}
 })
 
+/**
+ * What a `SortableContainers` emits: the drag's lifecycle, and `MovedItem`,
+ * which asks the parent to move the item from `fromContainerId` at
+ * `fromIndex` to `toContainerId` at `toIndex`. Apply it with
+ * `moveBetweenContainers`. `MovedItem` follows `Dropped` only when the drop
+ * changes the containers.
+ */
 export const SortableContainersEvents = UiSchema.TaggedEnum({
-  DragPending: {
+  HeldItem: {
     itemId: Schema.String,
     containerId: Schema.String,
     sensor: Schema.String
   },
-  DragAborted: {
+  AbortedDrag: {
     itemId: Schema.String,
     containerId: Schema.String,
     reason: Schema.Literals(["tolerance", "released", "beforeDragStart"])
   },
-  DragStarted: {
+  StartedDrag: {
     itemId: Schema.String,
     containerId: Schema.String,
     input: Schema.Literals(["pointer", "keyboard"])
   },
-  DragOver: {
+  MovedOver: {
     itemId: Schema.String,
     overContainerId: Schema.String,
     overIndex: Schema.Finite
   },
-  DragEnded: {
-    containers: Schema.Array(ContainerSchema),
+  Dropped: {
     itemId: Schema.String,
     fromContainerId: Schema.String,
     toContainerId: Schema.String,
     fromIndex: Schema.Finite,
-    toIndex: Schema.Finite,
-    moved: Schema.Boolean
+    toIndex: Schema.Finite
   },
-  DragCancelled: {
+  MovedItem: {
+    itemId: Schema.String,
+    fromContainerId: Schema.String,
+    toContainerId: Schema.String,
+    fromIndex: Schema.Finite,
+    toIndex: Schema.Finite
+  },
+  CancelledDrag: {
     itemId: Schema.String,
     containerId: Schema.String
   }
@@ -124,6 +163,47 @@ export const SortableContainersEvents = UiSchema.TaggedEnum({
 
 export type SortableContainersMessageType = typeof SortableContainersMessage.Type
 export type SortableContainersEventType = typeof SortableContainersEvents.Type
+
+/**
+ * - `active`: the dragged item and its container while a drag is active.
+ * - `over`: the container and 0-based index it would land at.
+ * - `overlayVisible`: whether to draw `overlay`.
+ * - `announcement`: what `status` should say, for the consumer to phrase.
+ */
+export interface SortableContainersParts {
+  readonly phase: Phase
+  readonly dragging: boolean
+  readonly active: { readonly item: SortableItem; readonly containerId: string } | undefined
+  readonly over: { readonly containerId: string; readonly index: number } | undefined
+  readonly overlayVisible: boolean
+  readonly announcement: SortableContainersAnnouncement | undefined
+  readonly root: View.Part<string, []>
+  readonly container: <B extends Keyed>(options: {
+    readonly element: B
+    readonly id: string
+  }) => ReturnType<B["attr"]>
+  readonly list: View.Part<string, []>
+  readonly item: <B extends Keyed>(options: {
+    readonly element: B
+    readonly id: string
+  }) => ReturnType<B["attr"]>
+  readonly overlay: <B extends Keyed>(element: B) => ReturnType<B["attr"]>
+  readonly status: View.Part<string, []>
+}
+
+export type SortableContainersComponent = Component.Headless<
+  SortableContainersProps,
+  SortableContainersEventType,
+  SortableContainersParts,
+  never,
+  never,
+  never,
+  never,
+  never,
+  never,
+  SortableContainersModel,
+  SortableContainersMessageType
+>
 
 export interface CreateSortableContainersOptions {
   readonly name?: string
@@ -133,131 +213,123 @@ export interface CreateSortableContainersOptions {
   readonly sensors?: ReadonlyArray<SensorDescriptor>
   readonly dropAnimation?: DropAnimationConfig
   readonly onBeforeDragStart?: MultiContainerOptions["onBeforeDragStart"]
-  readonly now?: () => number
-  readonly renderItem?: (
-    h: Html.H<SortableContainersMessageType>,
-    item: SortableItem,
-    ctx: {
-      readonly containerId: string
-      readonly isDragging: boolean
-      readonly classPrefix: string
-    }
-  ) =>
-    | View.Content<SortableContainersMessageType>
-    | ReadonlyArray<View.Content<SortableContainersMessageType>>
 }
 
 interface MappedMultiTransition {
-  readonly event: SortableContainersEventType
-  readonly announcement?: string
+  readonly events: ReadonlyArray<SortableContainersEventType>
+  readonly announcement?: SortableContainersAnnouncement
 }
 
-function mapMultiTransition(
-  t: MultiContainerTransition,
-  nextContainers: ReadonlyArray<Container>
-): MappedMultiTransition {
-  return MultiContainerTransition.$match(t, {
-    Pending: (t): MappedMultiTransition => ({
-      event: SortableContainersEvents.DragPending({
-        itemId: t.itemId,
-        containerId: t.containerId,
-        sensor: t.sensor
+function mapMultiTransition(t: MultiContainerTransition): MappedMultiTransition {
+  return Match.typeTags<MultiContainerTransition, MappedMultiTransition>()({
+    Pending: ({ containerId, itemId, sensor }) => ({
+      events: [SortableContainersEvents.HeldItem({ itemId, containerId, sensor })]
+    }),
+    Aborted: ({ containerId, itemId, reason }) => ({
+      events: [SortableContainersEvents.AbortedDrag({ itemId, containerId, reason })]
+    }),
+    Started: ({ containerId, input, itemId }) => ({
+      events: [SortableContainersEvents.StartedDrag({ itemId, containerId, input })],
+      announcement: SortableContainersAnnouncement.PickedUp({ itemId, containerId })
+    }),
+    MovedOver: ({ itemId, overContainerId, overIndex }) => ({
+      events: [SortableContainersEvents.MovedOver({ itemId, overContainerId, overIndex })],
+      announcement: SortableContainersAnnouncement.Moved({
+        itemId,
+        containerId: overContainerId,
+        position: overIndex + 1
       })
     }),
-    Aborted: (t): MappedMultiTransition => ({
-      event: SortableContainersEvents.DragAborted({
-        itemId: t.itemId,
-        containerId: t.containerId,
-        reason: t.reason
-      })
-    }),
-    Started: (t): MappedMultiTransition => ({
-      event: SortableContainersEvents.DragStarted({
-        itemId: t.itemId,
-        containerId: t.containerId,
-        input: t.input
-      }),
-      announcement: `Picked up ${t.itemId} in ${t.containerId}.`
-    }),
-    MovedOver: (t): MappedMultiTransition => ({
-      event: SortableContainersEvents.DragOver({
-        itemId: t.itemId,
-        overContainerId: t.overContainerId,
-        overIndex: t.overIndex
-      }),
-      announcement: `${t.itemId} over ${t.overContainerId} position ${t.overIndex + 1}.`
-    }),
-    Ended: (t): MappedMultiTransition => ({
-      event: SortableContainersEvents.DragEnded({
-        containers: nextContainers,
-        itemId: t.itemId,
-        fromContainerId: t.fromContainerId,
-        toContainerId: t.toContainerId,
-        fromIndex: t.fromIndex,
-        toIndex: t.toIndex,
-        moved: t.moved
-      }),
-      announcement: `Dropped ${t.itemId} in ${t.toContainerId} at position ${t.toIndex + 1}.`
-    }),
-    Cancelled: (t): MappedMultiTransition => ({
-      event: SortableContainersEvents.DragCancelled({
-        itemId: t.itemId,
-        containerId: t.containerId
-      }),
-      announcement: `Cancelled dragging ${t.itemId}.`
+    Ended: ({ fromContainerId, fromIndex, itemId, moved, toContainerId, toIndex }) => {
+      const move = { itemId, fromContainerId, toContainerId, fromIndex, toIndex }
+      return {
+        events: moved
+          ? [SortableContainersEvents.Dropped(move), SortableContainersEvents.MovedItem(move)]
+          : [SortableContainersEvents.Dropped(move)],
+        announcement: SortableContainersAnnouncement.Dropped({
+          itemId,
+          containerId: toContainerId,
+          position: toIndex + 1
+        })
+      }
+    },
+    Cancelled: ({ containerId, itemId }) => ({
+      events: [SortableContainersEvents.CancelledDrag({ itemId, containerId })],
+      announcement: SortableContainersAnnouncement.Cancelled({ itemId, containerId })
     })
-  })
+  })(t)
 }
 
-const defaultContainerItemRender: NonNullable<CreateSortableContainersOptions["renderItem"]> = (
-  h,
-  item,
-  ctx
-) => defaultItemContent(h, item, ctx.classPrefix)
+/** Whether the dragged item left its source place under an active session. */
+const outdated = (model: SortableContainersModel, props: SortableContainersProps): boolean => {
+  const { drag } = model
+  if (drag.session.phase === "idle") {
+    return false
+  }
+  const location =
+    drag.activeId === null ? undefined : findItemLocation(props.containers, drag.activeId)
+  return (
+    location === undefined ||
+    location.containerId !== drag.sourceContainerId ||
+    location.itemIndex !== drag.sourceIndex
+  )
+}
 
-/**
- * Multi-container sortable component (Kanban columns, cross-list dragging,
- * empty container targets, and `accepts` filtering).
- */
-export const createSortableContainers = (options: CreateSortableContainersOptions = {}) => {
+const changedProps = changedPropsSubscription(SortableContainersMessage.ChangedProps())
+
+export const createSortableContainers = (
+  options: CreateSortableContainersOptions = {}
+): SortableContainersComponent => {
   const name = options.name ?? "SortableContainers"
   const classPrefix = options.classPrefix ?? "effected-dnd"
   const sensors = options.sensors ?? [PointerSensor()]
-  const now = options.now ?? Date.now
-  const RootRef = Html.ref(`${name}.root`, "div")
-  const ContainerRef = Html.ref(`${name}.container`, "div")
-  const ItemRef = Html.ref(`${name}.item`, "li")
-  const renderItem = options.renderItem ?? defaultContainerItemRender
+  const keyboardSensor = sensors.find((s) => s.type === "keyboard")
+  const RootRef = Renderer.ref(`${name}.root`)
+  const ContainerRef = Renderer.ref(`${name}.container`)
+  const ItemRef = Renderer.ref(`${name}.item`)
 
   return Html.component({
     name,
     props: SortableContainersProps,
     model: SortableContainersModel,
     message: SortableContainersMessage,
-    events: SortableContainersEvents
+    events: SortableContainersEvents,
+    restore: false,
+    reads: {
+      provider: { provider: DirectionProvider, optional: true }
+    }
   }).make({
-    init: ($) => ({
-      containers: $.props.containers ?? [],
+    init: () => ({
       drag: idleContainersDrag,
-      reduceMotion: prefersReducedMotion(),
-      announcement: ""
+      reduceMotion: false,
+      announcement: null
     }),
 
     update: ($, message) => {
-      const currentContainers = (): ReadonlyArray<Container> =>
-        $.props.controlled === true &&
-        $.props.containers !== undefined &&
-        $.model.drag.session.phase === "idle"
-          ? $.props.containers
-          : $.model.containers
+      const { containers } = $.props
+
+      // End a stale session before handling the message.
+      if (outdated($.model, $.props)) {
+        const { drag } = $.model
+        const next = $.evolve({ drag: restContainers(drag) })
+        return isActivePhase(drag.session.phase) &&
+          drag.activeId !== null &&
+          drag.sourceContainerId !== null
+          ? next.emit(
+              SortableContainersEvents.CancelledDrag({
+                itemId: drag.activeId,
+                containerId: drag.sourceContainerId
+              })
+            )
+          : next
+      }
 
       const follow = (event: MultiContainerEvent) => {
-        const baseContainers = currentContainers()
         const sensorName = MultiContainerEvent.$is("Pressed")(event)
           ? (event.pointerType ?? "pointer")
           : $.model.drag.session.sensor
         const matched = sensors.find((s) => s.type === sensorName)
-        const outcome = stepContainers(baseContainers, $.model.drag, event, {
+        const outcome = stepContainers(containers, $.model.drag, event, {
           collisionDetection: options.collisionDetection,
           modifiers: options.modifiers,
           activationDistance: $.props.activationDistance,
@@ -270,51 +342,36 @@ export const createSortableContainers = (options: CreateSortableContainersOption
         let keyboardDropId: string | undefined
         const events: Array<SortableContainersEventType> = []
         for (const t of outcome.transitions) {
-          const mapped = mapMultiTransition(t, outcome.containers)
-          events.push(mapped.event)
-          if (mapped.announcement !== undefined) {
-            announcement = mapped.announcement
-          }
-          if (MultiContainerTransition.$is("Ended")(t) && !t.pointer) {
+          const mapped = mapMultiTransition(t)
+          events.push(...mapped.events)
+          announcement = mapped.announcement ?? announcement
+          if (Predicate.isTagged(t, "Ended") && !t.pointer) {
             keyboardDropId = t.itemId
           }
         }
 
-        let next = $.set({
-          containers: outcome.containers,
-          drag: outcome.drag,
-          reduceMotion: $.model.reduceMotion,
-          announcement
-        })
-        for (const ev of events) {
-          next = next.emit(ev)
-        }
+        const next = $.evolve({ drag: outcome.drag, announcement }).emit(...events)
 
         if (outcome.followUp === "measure") {
           const epoch = outcome.drag.session.epoch
-          const commands = []
-          for (const container of outcome.containers) {
-            commands.push(
-              HtmlCommand.measure(ContainerRef.at(container.id), (rect) =>
-                SortableContainersMessage.MeasuredContainer({
+          const commands = containers.flatMap((container) => [
+            measure(ContainerRef.at(container.id), (rect) =>
+              SortableContainersMessage.CompletedMeasureContainer({
+                epoch,
+                containerId: container.id,
+                rect
+              })
+            ),
+            ...container.items.map((item) =>
+              measure(ItemRef.at(item.id), (rect) =>
+                SortableContainersMessage.CompletedMeasureItem({
                   epoch,
-                  containerId: container.id,
-                  rect: toSlot(rect)
+                  itemId: item.id,
+                  rect
                 })
               )
             )
-            for (const item of container.items) {
-              commands.push(
-                HtmlCommand.measure(ItemRef.at(item.id), (rect) =>
-                  SortableContainersMessage.MeasuredItem({
-                    epoch,
-                    itemId: item.id,
-                    rect: toSlot(rect)
-                  })
-                )
-              )
-            }
-          }
+          ])
           if (commands.length > 0) {
             return next.run(...commands)
           }
@@ -322,229 +379,251 @@ export const createSortableContainers = (options: CreateSortableContainersOption
         if (outcome.followUp === "settle") {
           const generation = outcome.drag.session.generation
           return next.run(
-            HtmlCommand.waitForAnimations(RootRef, () =>
-              SortableContainersMessage.Settled({ generation })
+            waitForAnimations(RootRef, () =>
+              SortableContainersMessage.CompletedWaitForAnimations({ generation })
             )
           )
         }
         if (keyboardDropId !== undefined) {
           return next.run(
-            HtmlCommand.focus(ItemRef.at(keyboardDropId), () => SortableContainersMessage.Ignored())
+            HtmlCommand.Focus.make({ ref: ItemRef.at(keyboardDropId) }).pipe(Command.asNoop)
           )
         }
         return next
       }
 
+      /** The step a keyboard drag takes for `key`, from the keyboard sensor's coordinates. */
+      const keyStep = (key: string) => {
+        const { drag } = $.model
+        const containerId = drag.overContainerId ?? drag.sourceContainerId
+        if (containerId === null) {
+          return undefined
+        }
+        const coordinateGetter =
+          keyboardSensor?.coordinateGetter ?? multiContainerKeyboardCoordinates
+        const container = containers.find((c) => c.id === containerId)
+        const target = coordinateGetter({
+          key,
+          activeIndex: drag.sourceIndex,
+          overIndex: drag.overIndex,
+          rects: [],
+          axis: "vertical",
+          count: container === undefined ? 0 : container.items.length + 1,
+          containerIds: containers.map((c) => c.id),
+          rtl: $.reads.provider?.direction === "rtl",
+          containerId
+        })
+        if (target === undefined) {
+          return undefined
+        }
+        if (target.containerId !== undefined && target.containerId !== containerId) {
+          const from = containers.findIndex((c) => c.id === containerId)
+          const to = containers.findIndex((c) => c.id === target.containerId)
+          return { deltaX: Math.sign(to - from), deltaY: 0 }
+        }
+        return { deltaX: 0, deltaY: target.overIndex - drag.overIndex }
+      }
+
+      const pressedKey = (itemId: string, key: string) => {
+        if (key === " " || key === "Enter") {
+          return $.props.disabled === true && $.model.drag.session.phase === "idle"
+            ? $
+            : follow(MultiContainerEvent.Picked({ itemId }))
+        }
+        if (key === "Escape") {
+          return follow(MultiContainerEvent.Cancelled())
+        }
+        const { drag } = $.model
+        if (drag.session.phase !== "dragging" || drag.session.pointer || drag.activeId !== itemId) {
+          return $
+        }
+        const step = keyStep(key)
+        return step === undefined || (step.deltaX === 0 && step.deltaY === 0)
+          ? $
+          : follow(MultiContainerEvent.MovedStep(step))
+      }
+
       return SortableContainersMessage.match(message, {
-        Pressed: (ev) => {
+        PressedItem: ({ itemId, x, y, pointerType }) => {
           if ($.props.disabled === true) {
             return $
           }
-          const matched = matchSensor(sensors, {
-            pointerType: ev.pointerType ?? "mouse",
-            button: 0
-          })
-          if (matched === undefined) {
-            return $
-          }
-          return follow({ ...ev, pointerType: matched.type })
+          const matched = matchSensor(sensors, { pointerType, button: 0 })
+          return matched === undefined
+            ? $
+            : follow(MultiContainerEvent.Pressed({ itemId, x, y, pointerType: matched.type }))
         },
-        Moved: (ev) => follow(ev),
-        Released: (ev) => follow(ev),
-        Cancelled: (ev) => follow(ev),
-        Picked: (ev) =>
-          $.props.disabled === true && $.model.drag.session.phase === "idle" ? $ : follow(ev),
-        MovedStep: (ev) => follow(ev),
-        DelayElapsed: (ev) => follow(ev),
-        MeasuredContainer: (ev) => follow(ev),
-        MeasuredItem: (ev) => follow(ev),
-        Settled: ({ generation }) =>
+        MovedPointer: ({ x, y }) => follow(MultiContainerEvent.Moved({ x, y })),
+        ReleasedPointer: () => follow(MultiContainerEvent.Released()),
+        CancelledPointer: () => follow(MultiContainerEvent.Cancelled()),
+        PressedEscape: () => follow(MultiContainerEvent.Cancelled()),
+        PressedKey: ({ itemId, key }) => pressedKey(itemId, key),
+        ElapsedActivationDelay: ({ epoch }) => follow(MultiContainerEvent.DelayElapsed({ epoch })),
+        CompletedMeasureContainer: ({ containerId, epoch, rect }) =>
+          follow(MultiContainerEvent.MeasuredContainer({ containerId, epoch, rect })),
+        CompletedMeasureItem: ({ epoch, itemId, rect }) =>
+          follow(MultiContainerEvent.MeasuredItem({ epoch, itemId, rect })),
+        CompletedWaitForAnimations: ({ generation }) =>
           generation === $.model.drag.session.generation
             ? follow(MultiContainerEvent.Settled())
             : $,
-        ChangedMotion: ({ reduce }) => $.evolve({ reduceMotion: reduce }),
-        Ignored: () => $
+        ChangedMotionPreference: ({ reduce }) => $.evolve({ reduceMotion: reduce }),
+        // Handled by the `outdated` check above.
+        ChangedProps: () => $
       })
     },
 
-    subscriptions: ({ model }) =>
-      commonDragSubscriptions({
+    subscriptions: ({ model, props }) => [
+      ...commonDragSubscriptions<SortableContainersMessageType>({
         phase: model.drag.session.phase,
         epoch: model.drag.session.epoch,
         sensor: model.drag.session.sensor,
         sensors,
-        delayKeyPrefix: "dnd-containers-delay",
-        onMotion: (reduce) => SortableContainersMessage.ChangedMotion({ reduce }),
-        onDelay: (epoch) => SortableContainersMessage.DelayElapsed({ epoch }),
-        onCancel: () => SortableContainersMessage.Cancelled()
+        delayKey: `${name}-activation-delay`,
+        onMotionPreference: (reduce) =>
+          SortableContainersMessage.ChangedMotionPreference({ reduce }),
+        onActivationDelay: (epoch) => SortableContainersMessage.ElapsedActivationDelay({ epoch }),
+        onEscape: () => SortableContainersMessage.PressedEscape(),
+        onPointerCancel: () => SortableContainersMessage.CancelledPointer()
       }),
+      outdated(model, props) && changedProps
+    ],
 
-    view: (h, model) => {
-      const props = h.props
+    parts: (p, model) => {
+      const props = p.props
+      const { containers } = props
       const boardDisabled = props.disabled === true
       const feedback: FeedbackMode = props.feedback ?? "default"
-      const { drag } = model
+      const drag = outdated(model, props) ? restContainers(model.drag) : model.drag
       const { session } = drag
       const moving = isActivePhase(session.phase)
-      const containers =
-        props.controlled === true && props.containers !== undefined && session.phase === "idle"
-          ? props.containers
-          : model.containers
+      const findContainer = lookup(name, containers)
+      const placed = containers.flatMap((container) =>
+        container.items.map((item) => ({ id: item.id, item, container }))
+      )
+      const locate = lookup(name, placed)
 
-      const columns = containers.map((container) => {
-        const containerDisabled = boardDisabled || container.disabled === true
-        const isOverContainer = moving && drag.overContainerId === container.id
-        const rows = container.items.map((item) => {
-          const itemDisabled = containerDisabled || item.disabled === true
-          const isDragging = moving && drag.activeId === item.id
-          const isPlaceholder = isDragging && feedback !== "none" && feedback !== "move"
-          const isMovingInPlace = isDragging && feedback === "move"
-          return h.li
-            .key(item.id)
-            .ref(ItemRef.at(item.id))
-            .class(
-              `${classPrefix}-item`,
-              isPlaceholder && `${classPrefix}-placeholder`,
-              isPlaceholder && feedback === "clone" && `${classPrefix}-clone-source`,
-              isMovingInPlace && `${classPrefix}-moving-item`,
-              isMovingInPlace &&
-                session.pointer &&
-                session.phase === "dragging" &&
-                `${classPrefix}-no-transition`,
-              itemDisabled && `${classPrefix}-disabled`
-            )
-            .attr("tabindex", itemDisabled ? undefined : "0")
-            .attr("data-id", item.id)
-            .attr("data-container-id", container.id)
-            .attr("data-placeholder", isPlaceholder ? "true" : undefined)
-            .style(isMovingInPlace ? { "--dnd-shift": `${session.x}px ${session.y}px` } : {})
-            .on(
-              "pointerdown",
-              (event) =>
-                !itemDisabled && session.phase === "idle" && event.button === 0
-                  ? SortableContainersMessage.Pressed({
-                      itemId: item.id,
-                      x: event.x,
-                      y: event.y,
-                      pointerType: event.pointerType === "" ? "mouse" : event.pointerType,
-                      timeStamp: now()
-                    })
-                  : undefined,
-              { capturePointer: true }
-            )
-            .on("pointermove", (event) =>
-              session.pointer && (session.phase === "pressed" || session.phase === "dragging")
-                ? SortableContainersMessage.Moved({ x: event.x, y: event.y, timeStamp: now() })
-                : undefined
-            )
-            .on("pointerup", () =>
-              session.pointer && (session.phase === "pressed" || session.phase === "dragging")
-                ? SortableContainersMessage.Released()
-                : undefined
-            )
-            .on("pointercancel", () =>
-              session.phase !== "idle" ? SortableContainersMessage.Cancelled() : undefined
-            )
-            .on(
-              "keydown",
-              ({ key }) => {
-                if (
-                  (key === " " || key === "Enter") &&
-                  ((!itemDisabled && session.phase === "idle") ||
-                    (!session.pointer && session.phase === "dragging" && drag.activeId === item.id))
-                ) {
-                  return SortableContainersMessage.Picked({ itemId: item.id })
-                }
-                if (!session.pointer && session.phase === "dragging" && drag.activeId === item.id) {
-                  if (key === "ArrowDown") {
-                    return SortableContainersMessage.MovedStep({ deltaX: 0, deltaY: 1 })
-                  }
-                  if (key === "ArrowUp") {
-                    return SortableContainersMessage.MovedStep({ deltaX: 0, deltaY: -1 })
-                  }
-                  if (key === "ArrowRight") {
-                    return SortableContainersMessage.MovedStep({ deltaX: 1, deltaY: 0 })
-                  }
-                  if (key === "ArrowLeft") {
-                    return SortableContainersMessage.MovedStep({ deltaX: -1, deltaY: 0 })
-                  }
-                }
-                if (key === "Escape" && session.phase !== "idle") {
-                  return SortableContainersMessage.Cancelled()
-                }
-                return undefined
-              },
-              { preventDefault: true }
-            )
-            .children(renderItem(h, item, { containerId: container.id, isDragging, classPrefix }))
-        })
-
-        return h.div
-          .key(container.id)
-          .ref(ContainerRef.at(container.id))
-          .class(
-            `${classPrefix}-container`,
-            isOverContainer && `${classPrefix}-container-over`,
-            containerDisabled && `${classPrefix}-disabled`
-          )
-          .attr("data-container-id", container.id)
-          .attr("data-over", isOverContainer ? "true" : undefined)
-          .children(
-            container.label !== undefined
-              ? h.h3.class(`${classPrefix}-container-title`).children(container.label)
-              : undefined,
-            h.ul
-              .class(`${classPrefix}-list`)
-              .attr("aria-label", container.label ?? container.id)
-              .children(rows)
-          )
-      })
-
-      const activeLocation =
-        drag.activeId !== null ? findItemLocation(containers, drag.activeId) : undefined
-      const activeContainer =
-        activeLocation !== undefined ? containers[activeLocation.containerIndex] : undefined
-      const activeItem =
-        activeLocation !== undefined ? activeContainer?.items[activeLocation.itemIndex] : undefined
-      const overlay =
-        activeItem !== undefined && activeContainer !== undefined
-          ? renderDragOverlay({
-              h,
-              key: `${name}-overlay`,
-              phase: session.phase,
-              pointer: session.pointer,
-              x: session.x,
-              y: session.y,
-              sourceRect: drag.itemRects[activeItem.id] ?? null,
-              classPrefix,
-              feedback,
-              dropAnimation: options.dropAnimation,
-              portal: props.portalOverlay,
-              content: renderItem(h, activeItem, {
-                containerId: activeContainer.id,
-                isDragging: true,
-                classPrefix
-              })
-            })
+      const activeFound = placed.find(({ item }) => item.id === drag.activeId)
+      const active =
+        moving && activeFound !== undefined
+          ? { item: activeFound.item, containerId: activeFound.container.id }
           : undefined
 
-      return h.div
-        .ref(RootRef)
-        .class(classPrefix, `${classPrefix}-containers`, moving && `${classPrefix}-dragging`)
-        .attr("role", "region")
-        .attr("aria-label", props.ariaLabel ?? "Sortable containers")
-        .attr("data-phase", session.phase)
-        .children(
-          columns,
-          overlay,
-          h.div
-            .class(`${classPrefix}-live`)
-            .attr("role", "status")
-            .attr("aria-live", "polite")
-            .children(model.announcement)
+      const itemPart = p.part((b, id: string) => {
+        const { container, item } = locate(id).entry
+        const disabled = boardDisabled || container.disabled === true || item.disabled === true
+        const isDragging = moving && drag.activeId === id
+        const placeholder = isDragging && feedback !== "none" && feedback !== "move"
+        const movingInPlace = isDragging && feedback === "move"
+        const keyboardDragging =
+          !session.pointer && session.phase === "dragging" && drag.activeId === id
+        const own = withOwnStyle(
+          b
+            .attrs({
+              class: classes(
+                `${classPrefix}-item`,
+                placeholder && `${classPrefix}-placeholder`,
+                placeholder && feedback === "clone" && `${classPrefix}-clone-source`,
+                movingInPlace && `${classPrefix}-moving-item`,
+                movingInPlace &&
+                  session.pointer &&
+                  session.phase === "dragging" &&
+                  `${classPrefix}-no-transition`,
+                disabled && `${classPrefix}-disabled`
+              ),
+              tabindex: disabled ? undefined : "0",
+              "aria-roledescription": "sortable",
+              "aria-disabled": flag(disabled),
+              "data-id": id,
+              "data-container-id": container.id,
+              "data-dragging": flag(isDragging),
+              "data-placeholder": flag(placeholder)
+            })
+            .ref(ItemRef.at(id)),
+          { "--dnd-shift": movingInPlace ? `${session.x}px ${session.y}px` : undefined }
         )
+        return withDragHandlers(
+          own,
+          { phase: session.phase, pointer: session.pointer, disabled, keyboardDragging },
+          {
+            pressed: (press) => SortableContainersMessage.PressedItem({ itemId: id, ...press }),
+            moved: (x, y) => SortableContainersMessage.MovedPointer({ x, y }),
+            released: () => SortableContainersMessage.ReleasedPointer(),
+            cancelled: () => SortableContainersMessage.CancelledPointer(),
+            key: (key) => SortableContainersMessage.PressedKey({ itemId: id, key })
+          }
+        )
+      })
+
+      const containerPart = p.part((b, id: string) => {
+        const container = findContainer(id).entry
+        const disabled = boardDisabled || container.disabled === true
+        const isOver = moving && drag.overContainerId === id
+        return b
+          .attrs({
+            class: classes(
+              `${classPrefix}-container`,
+              isOver && `${classPrefix}-container-over`,
+              disabled && `${classPrefix}-disabled`
+            ),
+            "data-container-id": id,
+            "data-over": flag(isOver)
+          })
+          .ref(ContainerRef.at(id))
+      })
+
+      const overlayPart = p.part((b) =>
+        overlayAttributes(b, {
+          classPrefix,
+          session,
+          sourceRect: drag.activeId === null ? null : (drag.itemRects[drag.activeId] ?? null),
+          feedback,
+          dropAnimation: options.dropAnimation,
+          portal: props.portalOverlay === true
+        })
+      )
+
+      return {
+        phase: session.phase,
+        dragging: moving,
+        active,
+        over:
+          moving && drag.overContainerId !== null
+            ? { containerId: drag.overContainerId, index: drag.overIndex }
+            : undefined,
+        overlayVisible:
+          active !== undefined &&
+          drag.itemRects[active.item.id] !== undefined &&
+          feedback !== "none" &&
+          feedback !== "move",
+        announcement: model.announcement ?? undefined,
+        root: p.part((b) =>
+          b
+            .attrs({
+              class: classes(
+                classPrefix,
+                `${classPrefix}-containers`,
+                moving && `${classPrefix}-dragging`
+              ),
+              "data-phase": session.phase
+            })
+            .ref(RootRef)
+        ),
+        container: keyedById(containerPart),
+        list: p.part((b) => b.attrs({ class: `${classPrefix}-list` })),
+        item: keyedById(itemPart),
+        overlay: keyedAs(overlayPart, `${name}-overlay`),
+        status: p.part((b) =>
+          b.attrs({
+            class: `${classPrefix}-live`,
+            role: "status",
+            "aria-live": "polite",
+            "aria-atomic": "true"
+          })
+        )
+      }
     }
   })
 }
 
-export const SortableContainers = createSortableContainers()
+export const SortableContainers: SortableContainersComponent = createSortableContainers()

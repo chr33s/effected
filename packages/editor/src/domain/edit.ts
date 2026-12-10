@@ -3,6 +3,7 @@
  * document and selection, or `null` when the command does not apply.
  */
 
+import { Match, Result, Schema } from "effect"
 import {
   addMark,
   atomsOf,
@@ -47,6 +48,7 @@ import type {
   Selection,
   Textblock
 } from "./node.ts"
+import { decodeAttrs } from "./schema.ts"
 
 export interface EditContext {
   readonly isTextblock: (type: BlockType) => boolean
@@ -68,19 +70,22 @@ export interface InputRuleInput {
   readonly context: EditContext
 }
 
-export type Direction =
-  | "left"
-  | "right"
-  | "up"
-  | "down"
-  | "home"
-  | "end"
-  | "wordLeft"
-  | "wordRight"
-  | "docStart"
-  | "docEnd"
-  | "pageUp"
-  | "pageDown"
+export const DirectionSchema = Schema.Literals([
+  "left",
+  "right",
+  "up",
+  "down",
+  "home",
+  "end",
+  "wordLeft",
+  "wordRight",
+  "docStart",
+  "docEnd",
+  "pageUp",
+  "pageDown"
+])
+
+export type Direction = typeof DirectionSchema.Type
 
 const isWordChar = (char: string | undefined): boolean =>
   char !== undefined && /[\p{L}\p{N}_]/u.test(char)
@@ -736,12 +741,13 @@ export const setTextblockType = (
   context: EditContext
 ): Edit | null => {
   const ranges = selectedRanges(state.doc, state.selection, context.isTextblock)
-  if (ranges.length === 0) {
+  const decoded = decodeAttrs(type, attrs)
+  if (ranges.length === 0 || Result.isFailure(decoded)) {
     return null
   }
   let doc = state.doc
   for (const { block } of ranges) {
-    doc = setBlock(doc, block, element(type, block.node.content, attrs))
+    doc = setBlock(doc, block, element(type, block.node.content, decoded.success))
   }
   return finish(doc, state.selection, state.storedMarks, context)
 }
@@ -1133,6 +1139,56 @@ export const selectAll = (state: Edit, context: EditContext): Edit | null => {
   }
 }
 
+interface Caret {
+  readonly index: number
+  readonly offset: number
+}
+
+/** Where the caret lands when it moves `direction` from `here`, by textblock index. */
+const moveTarget = (
+  blocks: ReadonlyArray<Textblock>,
+  here: Located,
+  direction: Direction
+): Caret => {
+  const { index, offset } = here
+  const blockText = textOf(here.block.node.content)
+  const length = charCount(blockText)
+  const last = blocks.length - 1
+  const lengthAt = (at: number): number => {
+    const block = blocks[at]
+    return block === undefined ? 0 : lengthOf(block.node.content)
+  }
+  const stay: Caret = { index, offset }
+  const endOfPrevious = (): Caret =>
+    index > 0 ? { index: index - 1, offset: lengthAt(index - 1) } : stay
+  const startOfNext = (): Caret => (index < last ? { index: index + 1, offset: 0 } : stay)
+  const sameColumn = (target: number): Caret => ({
+    index: target,
+    offset: Math.min(offset, lengthAt(target))
+  })
+  return Match.value(direction).pipe(
+    Match.when("home", (): Caret => ({ index, offset: 0 })),
+    Match.when("end", (): Caret => ({ index, offset: length })),
+    Match.when("docStart", (): Caret => ({ index: 0, offset: 0 })),
+    Match.when("docEnd", (): Caret => ({ index: last, offset: lengthAt(last) })),
+    Match.when("left", (): Caret => (offset > 0 ? { index, offset: offset - 1 } : endOfPrevious())),
+    Match.when("right", (): Caret =>
+      offset < length ? { index, offset: offset + 1 } : startOfNext()
+    ),
+    Match.when("wordLeft", (): Caret =>
+      offset > 0 ? { index, offset: prevWordOffset(blockText, offset) } : endOfPrevious()
+    ),
+    Match.when("wordRight", (): Caret =>
+      offset < length ? { index, offset: nextWordOffset(blockText, offset) } : startOfNext()
+    ),
+    Match.when("up", (): Caret => (index > 0 ? sameColumn(index - 1) : stay)),
+    Match.when("down", (): Caret => (index < last ? sameColumn(index + 1) : stay)),
+    Match.when("pageUp", (): Caret => sameColumn(Math.max(0, index - 5))),
+    Match.when("pageDown", (): Caret => sameColumn(Math.min(last, index + 5))),
+    Match.exhaustive
+  )
+}
+
 export const moveSelection = (
   state: Edit,
   direction: Direction,
@@ -1144,85 +1200,12 @@ export const moveSelection = (
   if (here === undefined) {
     return null
   }
-  let index = here.index
-  let offset = here.offset
-  const blockText = textOf(here.block.node.content)
-  const length = charCount(blockText)
-
-  if (direction === "home") {
-    offset = 0
-  }
-  if (direction === "end") {
-    offset = length
-  }
-  if (direction === "docStart") {
-    index = 0
-    offset = 0
-  }
-  if (direction === "docEnd") {
-    index = blocks.length - 1
-    const last = blocks[index]
-    offset = last === undefined ? 0 : lengthOf(last.node.content)
-  }
-  if (direction === "left") {
-    if (offset > 0) {
-      offset -= 1
-    } else if (index > 0) {
-      index -= 1
-      const previous = blocks[index]
-      offset = previous === undefined ? 0 : lengthOf(previous.node.content)
-    }
-  }
-  if (direction === "right") {
-    if (offset < length) {
-      offset += 1
-    } else if (index < blocks.length - 1) {
-      index += 1
-      offset = 0
-    }
-  }
-  if (direction === "wordLeft") {
-    if (offset > 0) {
-      offset = prevWordOffset(blockText, offset)
-    } else if (index > 0) {
-      index -= 1
-      const previous = blocks[index]
-      offset = previous === undefined ? 0 : lengthOf(previous.node.content)
-    }
-  }
-  if (direction === "wordRight") {
-    if (offset < length) {
-      offset = nextWordOffset(blockText, offset)
-    } else if (index < blocks.length - 1) {
-      index += 1
-      offset = 0
-    }
-  }
-  if (direction === "up" && index > 0) {
-    index -= 1
-    const previous = blocks[index]
-    offset = previous === undefined ? 0 : Math.min(offset, lengthOf(previous.node.content))
-  }
-  if (direction === "down" && index < blocks.length - 1) {
-    index += 1
-    const next = blocks[index]
-    offset = next === undefined ? 0 : Math.min(offset, lengthOf(next.node.content))
-  }
-  if (direction === "pageUp") {
-    index = Math.max(0, index - 5)
-    const target = blocks[index]
-    offset = target === undefined ? 0 : Math.min(offset, lengthOf(target.node.content))
-  }
-  if (direction === "pageDown") {
-    index = Math.min(blocks.length - 1, index + 5)
-    const target = blocks[index]
-    offset = target === undefined ? 0 : Math.min(offset, lengthOf(target.node.content))
-  }
-  const block = blocks[index]
+  const target = moveTarget(blocks, here, direction)
+  const block = blocks[target.index]
   if (block === undefined) {
     return null
   }
-  const head = { path: block.path, offset }
+  const head = { path: block.path, offset: target.offset }
   const selection: Selection = shift
     ? { anchor: state.selection.anchor, head }
     : { anchor: head, head }

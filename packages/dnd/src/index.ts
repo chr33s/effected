@@ -1,25 +1,22 @@
-// Components
 export {
   Sortable,
+  SortableAnnouncement,
   SortableModel,
   SortableProps,
   createSortable,
-  defaultAnnouncements,
-  defaultRenderItem,
   defaultScreenReaderInstructions
 } from "./sortable/Sortable.ts"
 export type {
-  Announcements,
   CreateSortableOptions,
-  HandleRenderer,
-  ItemRenderContext,
-  ItemRenderer
+  SortableComponent,
+  SortableParts
 } from "./sortable/Sortable.ts"
 export { SortableEvents, SortableMessage } from "./sortable/messages.ts"
 export type { SortableEventType, SortableMessageType } from "./sortable/messages.ts"
 
 export {
   DndContext,
+  DndContextAnnouncement,
   DndContextEvents,
   DndContextMessage,
   DndContextModel,
@@ -28,12 +25,15 @@ export {
 } from "./components/DndContext.ts"
 export type {
   CreateDndContextOptions,
+  DndContextComponent,
   DndContextEventType,
-  DndContextMessageType
+  DndContextMessageType,
+  DndContextParts
 } from "./components/DndContext.ts"
 
 export {
   SortableContainers,
+  SortableContainersAnnouncement,
   SortableContainersEvents,
   SortableContainersMessage,
   SortableContainersModel,
@@ -42,12 +42,15 @@ export {
 } from "./components/SortableContainers.ts"
 export type {
   CreateSortableContainersOptions,
+  SortableContainersComponent,
   SortableContainersEventType,
-  SortableContainersMessageType
+  SortableContainersMessageType,
+  SortableContainersParts
 } from "./components/SortableContainers.ts"
 
 export {
   SortableTree,
+  SortableTreeAnnouncement,
   SortableTreeEvents,
   SortableTreeMessage,
   SortableTreeModel,
@@ -56,15 +59,16 @@ export {
 } from "./components/SortableTree.ts"
 export type {
   CreateSortableTreeOptions,
+  SortableTreeComponent,
   SortableTreeEventType,
-  SortableTreeMessageType
+  SortableTreeMessageType,
+  SortableTreeParts,
+  SortableTreeRow
 } from "./components/SortableTree.ts"
 
-export { renderDragOverlay } from "./components/DragOverlay.ts"
-export type { RenderDragOverlayArgs } from "./components/DragOverlay.ts"
+export type { Keyed } from "./components/parts.ts"
 export { ScrollTo } from "./components/shared.ts"
 
-// Shared drag session core
 export {
   activateDelaySession,
   beginSettleSession,
@@ -76,7 +80,6 @@ export {
 } from "./domain/session.ts"
 export type { MoveSessionOptions, MoveSessionResult } from "./domain/session.ts"
 
-// Headless drag engine & geometry
 export {
   DEFAULT_ACTIVATION,
   DEFAULT_STRIDE,
@@ -110,7 +113,6 @@ export {
   zeroTransform
 } from "./domain/geometry.ts"
 
-// Multi-container & tree engines
 export {
   canDropInContainer,
   findItemLocation,
@@ -138,7 +140,6 @@ export {
 } from "./domain/tree.ts"
 export type { TreeNode, TreeProjection } from "./domain/tree.ts"
 
-// Collision detection
 export {
   acceptsPayload,
   closestCenter,
@@ -157,7 +158,6 @@ export type {
   DroppableContainer
 } from "./domain/collision.ts"
 
-// Modifiers
 export {
   applyModifiers,
   createSnapModifier,
@@ -170,7 +170,6 @@ export {
 } from "./domain/modifiers.ts"
 export type { Modifier, ModifierArgs } from "./domain/modifiers.ts"
 
-// Sensors & keyboard coordinate getters
 export {
   KeyboardSensor,
   MouseSensor,
@@ -199,7 +198,6 @@ export type {
   TouchSensorOptions
 } from "./domain/sensors.ts"
 
-// Sorting strategies & animations
 export {
   defaultAnimateLayoutChanges,
   defaultDropAnimation,
@@ -216,7 +214,6 @@ export type {
   SortingStrategyArgs
 } from "./domain/strategies.ts"
 
-// Auto-scroll & virtualization
 export { computeAutoScroll, computeVirtualWindow, virtualSlotAt } from "./domain/autoscroll.ts"
 export type {
   AutoScrollOptions,
@@ -225,7 +222,6 @@ export type {
   VirtualizeOptions
 } from "./domain/autoscroll.ts"
 
-// Effect Schemas
 export {
   AxisSchema,
   ContainerSchema,

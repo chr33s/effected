@@ -1,49 +1,53 @@
-import { Component, Subscription, UiSchema } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+import { Component, Subscription, UiSchema } from "effect/ui"
+import { Html } from "effect/ui/html"
 import { Effect, Schema, Stream } from "effect"
-import { Gender, LocaleState } from "../domain/schema.ts"
-import { canonicalLocale, localeHierarchy } from "../runtime/locale.ts"
-import { hasCatalog, sourceLocale } from "../runtime/registry.ts"
-import { preloadConfigured } from "../services/Catalogs.ts"
+import {
+  CatalogError,
+  DefaultSourceLocale,
+  Gender,
+  LocaleState,
+  LocaleTag
+} from "../domain/schema.ts"
+import { localeHierarchy } from "../runtime/locale.ts"
+import { isPreloaded } from "../runtime/registry.ts"
+import { preload } from "../services/Catalogs.ts"
+import { I18nConfig } from "../services/I18nConfig.ts"
 
 export const LocaleProviderProps = Schema.Struct({
   /** Seed: read once in `init`. Negotiate it from a cookie, the URL or `Accept-Language`. */
-  initialLocale: Schema.optional(Schema.String),
+  initialLocale: Schema.optional(LocaleTag),
   initialGender: Schema.optional(Gender)
 })
 export type LocaleProviderProps = typeof LocaleProviderProps.Type
 
-export const LocaleProviderModel = LocaleState
+export const LocaleProviderModel = Schema.Struct({
+  ...LocaleState.fields,
+  /** `I18nConfig.sourceLocale`, null until a Subscription reads it. */
+  sourceLocale: Schema.NullOr(LocaleTag)
+})
 export type LocaleProviderModel = typeof LocaleProviderModel.Type
 
 export const LocaleProviderMessage = UiSchema.TaggedEnum({
-  RequestedLocale: { locale: Schema.String },
+  RequestedLocale: { locale: LocaleTag },
   RequestedGender: { gender: Gender },
-  LoadedCatalog: { locale: Schema.String },
-  FailedLoadingCatalog: { locale: Schema.String }
+  ReadSourceLocale: { sourceLocale: LocaleTag },
+  LoadedCatalog: { locale: LocaleTag },
+  FailedLoadingCatalog: { locale: LocaleTag, error: CatalogError }
 })
 export type LocaleProviderMessage = typeof LocaleProviderMessage.Type
 
 export const LocaleProviderEvents = UiSchema.TaggedEnum({
   /** The locale now showing. Persist it (cookie, URL, profile) here. */
-  Switched: { locale: Schema.String },
-  /** A requested locale's catalog failed to load; the old locale stays. */
-  Failed: { locale: Schema.String }
+  Switched: { locale: LocaleTag },
+  /** A requested locale's catalogs failed to load, for `error.reason`; the old locale stays. */
+  Failed: { locale: LocaleTag, error: CatalogError }
 })
 export type LocaleProviderEvents = typeof LocaleProviderEvents.Type
 
 /**
  * The owner identity readers name in `reads`, without importing the
- * provider. Library components (e.g. a kit's dialog close label) read it
- * with `optional: true` and fall back to the source locale.
- *
- * ```ts
- * reads: { locale: LocaleKey }
- * // view
- * const { fbs, fbt }: FbteeRuntime<MyMessage> = runtime(h.reads.locale)
- * // update
- * $.send(LocaleKey, LocaleProviderMessage.RequestedLocale({ locale: "de-DE" }))
- * ```
+ * provider. Library components read it with `optional: true` and fall back
+ * to the source locale.
  */
 export const LocaleKey = Component.sharedKey({
   name: "LocaleProvider",
@@ -52,49 +56,48 @@ export const LocaleKey = Component.sharedKey({
   receives: ["RequestedLocale", "RequestedGender"]
 })
 
-const loadCatalog = (locale: string) =>
-  preloadConfigured(locale).pipe(
+const loadCatalog = (locale: LocaleTag) =>
+  preload(locale).pipe(
     Effect.match({
       onSuccess: () => LocaleProviderMessage.LoadedCatalog({ locale }),
-      onFailure: () => LocaleProviderMessage.FailedLoadingCatalog({ locale })
+      onFailure: (error) => LocaleProviderMessage.FailedLoadingCatalog({ locale, error })
     })
   )
 
-const isSource = (locale: string) => localeHierarchy(sourceLocale()).includes(locale)
+const readSourceLocale = Stream.fromEffect(
+  Effect.gen(function* () {
+    const { sourceLocale } = yield* I18nConfig
+    return LocaleProviderMessage.ReadSourceLocale({ sourceLocale })
+  })
+)
+
+const isSource = (locale: LocaleTag, sourceLocale: LocaleTag | null) =>
+  sourceLocale !== null && localeHierarchy(sourceLocale).includes(locale)
+
+/** A locale readers can show now: the source locale, or one already preloaded. */
+const isReady = (locale: LocaleTag, sourceLocale: LocaleTag | null) =>
+  isSource(locale, sourceLocale) || isPreloaded(locale)
 
 /**
- * What `LocaleProvider` saves for history. The entry may be restored into a
- * fresh document whose registry is empty, so a restored Model shows the
- * source locale and loads its locale again (an instant no-op when the
- * catalogs are still registered). A load in flight resumes the same way.
+ * History may restore into a fresh document with nothing preloaded, so a
+ * restored Model shows the source locale and loads its locale again (a no-op
+ * when still preloaded). A load in flight resumes the same way.
  */
-export const restoreLocaleState = (model: LocaleState): LocaleState => {
-  const target = model.pending ?? (isSource(model.locale) ? null : model.locale)
+export const restoreLocaleState = (model: LocaleProviderModel): LocaleProviderModel => {
+  const target = model.pending ?? (isSource(model.locale, model.sourceLocale) ? null : model.locale)
   return {
-    locale: target === null ? model.locale : sourceLocale(),
+    locale: target === null ? model.locale : (model.sourceLocale ?? DefaultSourceLocale),
     gender: model.gender,
-    pending: target
+    pending: target,
+    sourceLocale: model.sourceLocale
   }
 }
 
 /**
- * Owns the viewer's locale and gender and shares them with everything in its
- * `view` closure. `locale` is what readers render; `pending` is a locale
- * whose catalogs are loading. Loading is a Subscription keyed on `pending`,
- * so it follows the Model: a newer request replaces an older load, and a
- * Model restored from history resumes its load. Readers keep the old locale
- * until the new catalogs are registered, so none renders a half-loaded
- * language. Locales are stored canonically (`de_de` → `de-DE`), and an
- * invalid tag is refused with `Failed`. Catalogs come from
- * `configure({ catalogs })`, so the provider needs no Layer.
- *
- * ```ts
- * LocaleProvider(h, {
- *   props: { initialLocale: "de-DE" },
- *   onEmit: { Switched: ({ locale }) => AppMessage.SwitchedLocale({ locale }) },
- *   view: () => Shell(h, {})
- * })
- * ```
+ * Owns the viewer's locale and gender and shares them with its `view`
+ * closure. Loading is a Subscription keyed on `pending`, so a newer request
+ * replaces an older load; readers keep the old locale until the new catalogs
+ * are preloaded. Requires `Catalogs` on the component that renders it.
  */
 export const LocaleProvider = Html.component({
   name: "LocaleProvider",
@@ -104,47 +107,56 @@ export const LocaleProvider = Html.component({
   events: LocaleProviderEvents,
   shares: {
     key: LocaleKey,
-    value: ({ model }) => model,
+    value: ({ model }) => ({ locale: model.locale, gender: model.gender, pending: model.pending }),
     schema: LocaleState,
     receives: ["RequestedLocale", "RequestedGender"]
   },
   restore: restoreLocaleState
 }).make({
+  // `init` can't read `I18nConfig`, so until a Subscription does, anything
+  // not preloaded shows `DefaultSourceLocale` as a placeholder.
   init: ($) => {
     const gender = $.props.initialGender ?? "unknown"
-    const locale = canonicalLocale($.props.initialLocale ?? "") ?? sourceLocale()
-    return hasCatalog(locale)
-      ? { locale, gender, pending: null }
-      : { locale: sourceLocale(), gender, pending: locale }
+    const seed = $.props.initialLocale
+    return seed !== undefined && isPreloaded(seed)
+      ? { locale: seed, gender, pending: null, sourceLocale: null }
+      : { locale: DefaultSourceLocale, gender, pending: seed ?? null, sourceLocale: null }
   },
   update: ($, message) =>
     LocaleProviderMessage.match(message, {
-      RequestedLocale: ({ locale: requested }) => {
-        const locale = canonicalLocale(requested)
-        if (locale === null) {
-          return $.emit(LocaleProviderEvents.Failed({ locale: requested }))
-        }
+      RequestedLocale: ({ locale }) => {
         if (locale === $.model.locale) {
           return $.evolve({ pending: null })
         }
-        return hasCatalog(locale)
+        return isReady(locale, $.model.sourceLocale)
           ? $.evolve({ locale, pending: null }).emit(LocaleProviderEvents.Switched({ locale }))
           : $.evolve({ pending: locale })
       },
       RequestedGender: ({ gender }) => $.evolve({ gender }),
+      ReadSourceLocale: ({ sourceLocale }) => {
+        const { locale, pending } = $.model
+        if (pending !== null && isSource(pending, sourceLocale)) {
+          return $.evolve({ locale: pending, pending: null, sourceLocale })
+        }
+        // Until now `locale` was the placeholder unless it was preloaded.
+        return $.evolve({ locale: isPreloaded(locale) ? locale : sourceLocale, sourceLocale })
+      },
       LoadedCatalog: ({ locale }) =>
         $.model.pending !== locale
           ? $.model
           : locale === $.model.locale
             ? $.evolve({ pending: null })
             : $.evolve({ locale, pending: null }).emit(LocaleProviderEvents.Switched({ locale })),
-      FailedLoadingCatalog: ({ locale }) =>
+      FailedLoadingCatalog: ({ locale, error }) =>
         $.model.pending === locale
-          ? $.evolve({ pending: null }).emit(LocaleProviderEvents.Failed({ locale }))
+          ? $.evolve({ pending: null }).emit(LocaleProviderEvents.Failed({ locale, error }))
           : $.model
     }),
+  // Loading waits for the source locale, which needs no catalogs.
   subscriptions: ({ model }) => [
-    model.pending !== null &&
+    model.sourceLocale === null && Subscription.make("i18n/ReadSourceLocale", readSourceLocale),
+    model.sourceLocale !== null &&
+      model.pending !== null &&
       Subscription.make("i18n/LoadCatalog", model.pending, (locale) =>
         Stream.fromEffect(loadCatalog(locale))
       )

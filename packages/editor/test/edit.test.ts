@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
+import { Result } from "effect"
 import {
   boldRule,
   bulletRule,
@@ -476,7 +477,7 @@ describe("commands, queries, and extensions", () => {
 
     const moved = dispatch(schema, createState(doc(paragraph(text("hello world")))), "move", {
       direction: "wordLeft",
-      shift: "false"
+      shift: false
     })
     assert.ok(moved)
     assert.equal(moved.selection.head.offset, 6)
@@ -514,9 +515,10 @@ describe("commands, queries, and extensions", () => {
       toHTML(customDoc, customSchema.htmlOptions),
       '<aside class="callout"><p><mark data-color="amber">note</mark></p></aside>'
     )
-    const parsed = fromJSON(toJSON(customDoc), { allowedTypes: customSchema.nodeTypes })
-    assert.ok(parsed)
+    const json = Result.getOrThrow(toJSON(customDoc))
+    const parsed = Result.getOrThrow(fromJSON(json, { allowedTypes: customSchema.nodeTypes }))
     assert.equal(nodesEqual(parsed, customDoc), true)
+    assert.ok(Result.isFailure(fromJSON(json)), "an unregistered extension node is refused")
   })
 
   it("redoes an undone insert and respects historyLimit", () => {
@@ -562,7 +564,7 @@ describe("commands, queries, and extensions", () => {
     assert.equal(rule.doc.content[1]?.type, "paragraph")
 
     const replaced = dispatch(schema, state, "setContent", {
-      json: JSON.stringify(toJSON(doc(paragraph(text("fresh")))))
+      json: JSON.stringify(Result.getOrThrow(toJSON(doc(paragraph(text("fresh"))))))
     })
     assert.ok(replaced)
     assert.equal(paragraphText(replaced.doc), "fresh")
@@ -581,12 +583,13 @@ describe("html, json, and Effect Schema", () => {
       )
     )
     assert.equal(toHTML(doc(horizontalRule())), "<hr>")
-    assert.equal(
-      fromJSON({
-        type: "doc",
-        content: [{ type: "paragraph", content: [{ type: "bulletList" }] }]
-      }),
-      undefined
+    assert.ok(
+      Result.isFailure(
+        fromJSON({
+          type: "doc",
+          content: [{ type: "paragraph", content: [{ type: "bulletList" }] }]
+        })
+      )
     )
     assert.equal(
       html,
@@ -605,18 +608,22 @@ describe("html, json, and Effect Schema", () => {
 
   it("round-trips JSON and Effect Schema codecs", () => {
     const root = doc(heading(2, text("Hi")), paragraph(text("there", [mark("italic")])))
-    const json = toJSON(root)
-    assert.ok("content" in json && json.content !== undefined)
-    const first = json.content[0]
-    const second = json.content[1]
-    assert.ok(first !== undefined && "attrs" in first)
-    assert.ok(second !== undefined && !("attrs" in second))
-    assert.deepEqual(first.attrs, { level: 2 })
-    assert.deepEqual(fromJSON(json), root)
+    const json = Result.getOrThrow(toJSON(root))
+    assert.deepEqual(json, {
+      type: "doc",
+      content: [
+        { type: "heading", attrs: { level: 2 }, content: [{ type: "text", text: "Hi" }] },
+        {
+          type: "paragraph",
+          content: [{ type: "text", text: "there", marks: [{ type: "italic" }] }]
+        }
+      ]
+    })
+    assert.deepEqual(Result.getOrThrow(fromJSON(json)), root)
 
-    const encoded = encodeDoc(root)
-    const decoded = decodeDoc(encoded)
+    const encoded = Result.getOrThrow(encodeDoc(root))
+    const decoded = Result.getOrThrow(decodeDoc(encoded))
     assert.equal(nodesEqual(decoded, root), true)
-    assert.throws(() => decodeDoc(paragraph(text("not a doc"))))
+    assert.ok(Result.isFailure(decodeDoc(paragraph(text("not a doc")))))
   })
 })

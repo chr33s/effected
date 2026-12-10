@@ -5,7 +5,7 @@
  * (`can`, `isActive`, `getAttributes`).
  */
 
-import { Data, Predicate } from "effect"
+import { Data, Result, Schema } from "effect"
 import type { EditContext, InputRule } from "./edit.ts"
 import type {
   FromHTMLOptions,
@@ -35,38 +35,18 @@ import {
   storedMarksEqual,
   textOf
 } from "./node.ts"
-import type {
-  Attrs,
-  BlockType,
-  Edit,
-  ElementNode,
-  Mark as TextMark,
-  Position,
-  Selection
-} from "./node.ts"
+import type { Attrs, BlockType, Edit, ElementNode, Selection } from "./node.ts"
+import { documentSchemas } from "./schema.ts"
+import type { DocumentSchemas, EditorState, Snapshot } from "./schema.ts"
 
-export interface Snapshot {
-  readonly doc: ElementNode
-  readonly selection: Selection
-  readonly storedMarks: ReadonlyArray<TextMark> | null
-}
+export type { EditorState, Snapshot } from "./schema.ts"
 
-export interface EditorState extends Edit {
-  readonly undo: ReadonlyArray<Snapshot>
-  readonly redo: ReadonlyArray<Snapshot>
-}
-
-export type ArgValue =
-  | string
-  | number
-  | boolean
-  | Attrs
-  | Position
-  | ReadonlyArray<number>
-  | ReadonlyArray<string>
-  | ElementNode
-
-export type Args = Readonly<Record<string, ArgValue>>
+/**
+ * A command's arguments: plain JSON data, such as a toolbar's strings, a
+ * position, or a document. A command decodes the ones it reads with a Schema
+ * (see `withArgs`), so a value of the wrong shape makes it not apply.
+ */
+export type Args = Schema.JsonObject
 
 export type Outcome = Data.TaggedEnum<{
   Edit: { readonly edit: Edit; readonly history: "record" | "skip" }
@@ -76,13 +56,40 @@ export type Outcome = Data.TaggedEnum<{
 /** Constructors for command outcomes, e.g. `Outcome.Restore({ state })`. */
 export const Outcome = Data.taggedEnum<Outcome>()
 
+const isRestore = Outcome.$is("Restore")
+
 export interface CommandContext {
   readonly state: EditorState
   readonly schema: EditorSchema
   readonly args: Args
+  /** The options of the extension that registered the command, after `configure`. */
+  readonly options: ExtensionOptions
 }
 
 export type Command = (context: CommandContext) => Outcome | null
+
+/**
+ * Builds a command whose `args` decode with `schema`. When they don't
+ * decode, the command does not apply and returns `null`.
+ */
+export const withArgs = <S extends Schema.ConstraintDecoder<unknown>>(
+  schema: S,
+  run: (context: CommandContext, args: S["Type"]) => Outcome | null
+): Command => {
+  const decode = Schema.decodeUnknownResult(schema)
+  return (context) =>
+    Result.match(decode(context.args), {
+      onFailure: () => null,
+      onSuccess: (args) => run(context, args)
+    })
+}
+
+/** A command in an `EditorSchema`, with the options of the extension that registered it. */
+export interface RegisteredCommand {
+  readonly extension: string
+  readonly options: ExtensionOptions
+  readonly run: Command
+}
 
 export interface Shortcut {
   readonly key: string
@@ -151,12 +158,11 @@ export interface Extension {
   readonly name: string
   readonly kind: "node" | "mark" | "extension"
   readonly priority: number
-  readonly order: number
   readonly group?: "textblock" | "block" | "inline"
   readonly rank?: number
   readonly excludes?: ReadonlyArray<string>
   readonly options: ExtensionOptions
-  readonly storage?: () => ExtensionValue
+  readonly storage?: (options: ExtensionOptions) => ExtensionValue
   readonly commands: Readonly<Record<string, Command>>
   readonly shortcuts: ReadonlyArray<Shortcut>
   readonly inputRules: ReadonlyArray<InputRule>
@@ -170,7 +176,7 @@ export interface Extension {
 }
 
 export interface EditorSchema extends EditContext {
-  readonly commands: ReadonlyMap<string, Command>
+  readonly commands: ReadonlyMap<string, RegisteredCommand>
   readonly shortcuts: ReadonlyArray<Shortcut>
   readonly nodeTypes: ReadonlySet<string>
   readonly markTypes: ReadonlySet<string>
@@ -181,6 +187,8 @@ export interface EditorSchema extends EditContext {
   readonly historyLimit: number
   readonly htmlOptions: ToHTMLOptions
   readonly parseHTMLOptions: FromHTMLOptions
+  /** Document codecs that accept the built-in nodes and the node types of these extensions. */
+  readonly documents: DocumentSchemas
 }
 
 export interface KeyPress {
@@ -201,7 +209,8 @@ export interface BaseExtensionConfig {
   readonly name: string
   readonly priority?: number
   readonly options?: ExtensionOptions
-  readonly storage?: () => ExtensionValue
+  /** Builds the extension's storage from its options, after `configure`. */
+  readonly storage?: (options: ExtensionOptions) => ExtensionValue
   readonly commands?: Readonly<Record<string, Command>>
   readonly shortcuts?: Readonly<Record<string, ShortcutTarget>>
   readonly inputRules?: ReadonlyArray<InputRule>
@@ -225,8 +234,6 @@ export interface MarkConfig extends BaseExtensionConfig {
 
 export type ExtensionConfig = BaseExtensionConfig
 
-let extensionOrder = 0
-
 const parseShortcuts = (
   shortcuts?: Readonly<Record<string, ShortcutTarget>>
 ): ReadonlyArray<Shortcut> =>
@@ -240,12 +247,11 @@ interface MutableExtension {
   name: string
   kind: Extension["kind"]
   priority: number
-  order: number
   group?: "textblock" | "block" | "inline"
   rank?: number
   excludes?: ReadonlyArray<string>
   options: ExtensionOptions
-  storage?: () => ExtensionValue
+  storage?: (options: ExtensionOptions) => ExtensionValue
   commands: Readonly<Record<string, Command>>
   shortcuts: ReadonlyArray<Shortcut>
   inputRules: ReadonlyArray<InputRule>
@@ -264,7 +270,6 @@ const attachMethods = (base: Omit<MutableExtension, "configure" | "extend">): Ex
     configure: (nextOptions) =>
       attachMethods({
         ...ext,
-        order: extensionOrder++,
         options: { ...ext.options, ...nextOptions }
       }),
     extend: (overrides) =>
@@ -272,7 +277,6 @@ const attachMethods = (base: Omit<MutableExtension, "configure" | "extend">): Ex
         ...ext,
         name: overrides.name ?? ext.name,
         priority: overrides.priority ?? ext.priority,
-        order: extensionOrder++,
         options: overrides.options ? { ...ext.options, ...overrides.options } : ext.options,
         commands: overrides.commands ? { ...ext.commands, ...overrides.commands } : ext.commands,
         shortcuts: overrides.shortcuts
@@ -299,7 +303,6 @@ const baseFields = (
     name: config.name,
     kind,
     priority: config.priority ?? 100,
-    order: extensionOrder++,
     options: config.options ?? {},
     commands: config.commands ?? {},
     shortcuts: parseShortcuts(config.shortcuts),
@@ -365,14 +368,23 @@ export interface BuildSchemaOptions {
   readonly historyLimit?: number
 }
 
+/**
+ * Resolves extensions into an `EditorSchema`. Extensions apply by ascending `priority`, then by their index in
+ * `extensions`, so of two that register the same command the later one
+ * wins. Shortcuts match the other way round: the highest priority, then
+ * the latest extension, first.
+ */
 export const buildSchema = (
   extensions: ReadonlyArray<Extension>,
   options?: BuildSchemaOptions
 ): EditorSchema => {
-  const sorted = extensions.toSorted(
-    (left, right) => left.priority - right.priority || left.order - right.order
-  )
-  const commands = new Map<string, Command>()
+  const sorted = extensions
+    .map((extension, order) => ({ extension, order }))
+    .toSorted(
+      (left, right) =>
+        left.extension.priority - right.extension.priority || left.order - right.order
+    )
+  const commands = new Map<string, RegisteredCommand>()
   const shortcuts: Array<Shortcut & { readonly priority: number; readonly order: number }> = []
   const inputRules: Array<InputRule> = []
   const pasteRules: Array<InputRule> = []
@@ -387,7 +399,7 @@ export const buildSchema = (
   const nodeRenderers: Record<string, NodeHTMLRenderer> = {}
   const markRenderers: Record<string, MarkHTMLRenderer> = {}
 
-  for (const extension of sorted) {
+  for (const { extension, order } of sorted) {
     if (extension.kind === "node") {
       nodeTypes.add(extension.name)
     }
@@ -410,13 +422,13 @@ export const buildSchema = (
       markRenderers[extension.name] = extension.renderMarkHTML
     }
     if (extension.storage !== undefined) {
-      storage.set(extension.name, extension.storage())
+      storage.set(extension.name, extension.storage(extension.options))
     }
-    for (const [name, command] of Object.entries(extension.commands)) {
-      commands.set(name, command)
+    for (const [name, run] of Object.entries(extension.commands)) {
+      commands.set(name, { extension: extension.name, options: extension.options, run })
     }
     for (const shortcut of extension.shortcuts) {
-      shortcuts.push({ ...shortcut, priority: extension.priority, order: extension.order })
+      shortcuts.push({ ...shortcut, priority: extension.priority, order })
     }
     inputRules.push(...extension.inputRules)
     pasteRules.push(...extension.pasteRules)
@@ -445,6 +457,7 @@ export const buildSchema = (
     historyLimit,
     htmlOptions: { nodes: nodeRenderers, marks: markRenderers, markRank },
     parseHTMLOptions: { rules: parseHTMLRules },
+    documents: documentSchemas(nodeTypes),
     isTextblock: (type) => textblocks.has(type)
   }
 }
@@ -460,7 +473,7 @@ export const editOutcome = (
   history: "record" | "skip" = "record"
 ): Outcome | null => (result === null ? null : Outcome.Edit({ edit: result, history }))
 
-/** Command combinator: returns the first non-null outcome from a list of commands. */
+/** Returns the first non-null outcome. */
 export const first =
   (commands: ReadonlyArray<Command>): Command =>
   (context) => {
@@ -473,7 +486,7 @@ export const first =
     return null
   }
 
-/** Command combinator: applies a command factory for each item in sequence. */
+/** Applies `fn`'s command for each item in sequence. */
 export const forEach =
   <T>(items: ReadonlyArray<T>, fn: (item: T, index: number) => Command): Command =>
   (context) => {
@@ -488,7 +501,7 @@ export const forEach =
       if (outcome === null) {
         return null
       }
-      if (Predicate.isTagged(outcome, "Restore")) {
+      if (isRestore(outcome)) {
         current = outcome.state
       } else {
         current = { ...current, ...outcome.edit }
@@ -572,22 +585,23 @@ export const applyOutcome = (
   state: EditorState,
   outcome: Outcome,
   historyLimit = 100
-): EditorState => {
-  if (Predicate.isTagged(outcome, "Restore")) {
-    return outcome.state
-  }
-  if (sameEdit(state, outcome.edit)) {
-    return state
-  }
-  if (outcome.history === "skip") {
-    return { ...state, ...outcome.edit }
-  }
-  return {
-    ...outcome.edit,
-    undo: [...state.undo, snapshot(state)].slice(-historyLimit),
-    redo: []
-  }
-}
+): EditorState =>
+  Outcome.$match(outcome, {
+    Restore: ({ state: restored }): EditorState => restored,
+    Edit: ({ edit, history }): EditorState => {
+      if (sameEdit(state, edit)) {
+        return state
+      }
+      if (history === "skip") {
+        return { ...state, ...edit }
+      }
+      return {
+        ...edit,
+        undo: [...state.undo, snapshot(state)].slice(-historyLimit),
+        redo: []
+      }
+    }
+  })
 
 const finalizeTransaction = (
   schema: EditorSchema,
@@ -632,7 +646,6 @@ const finalizeTransaction = (
   return after
 }
 
-/** Collects all decorations contributed by registered plugins for the current state. */
 export const collectDecorations = (
   schema: EditorSchema,
   state: EditorState
@@ -659,14 +672,12 @@ export const dispatch = (
   if (command === undefined) {
     return null
   }
-  const outcome = command({ state, schema, args })
+  const outcome = command.run({ state, schema, args, options: command.options })
   if (outcome === null) {
     return null
   }
   const next =
-    Predicate.isTagged(outcome, "Edit") &&
-    outcome.history === "record" &&
-    joinsTyping(schema, state, outcome.edit)
+    !isRestore(outcome) && outcome.history === "record" && joinsTyping(schema, state, outcome.edit)
       ? { ...outcome.edit, undo: state.undo, redo: [] }
       : applyOutcome(state, outcome, schema.historyLimit)
   return finalizeTransaction(schema, state, next, name, args)
@@ -690,11 +701,16 @@ export const chain = (
     if (command === undefined) {
       return null
     }
-    const outcome = command({ state: current, schema, args: step.args ?? {} })
+    const outcome = command.run({
+      state: current,
+      schema,
+      args: step.args ?? {},
+      options: command.options
+    })
     if (outcome === null) {
       return null
     }
-    if (Predicate.isTagged(outcome, "Restore")) {
+    if (isRestore(outcome)) {
       current = outcome.state
       base = current
       record = false
@@ -802,7 +818,6 @@ export const getAttributes = (schema: EditorSchema, state: EditorState, name: st
   return {}
 }
 
-/** Extracts the currently selected text across one or more blocks. */
 export const selectedText = (schema: EditorSchema, state: EditorState): string => {
   if (isCollapsed(state.selection)) {
     return ""

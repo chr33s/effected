@@ -3,68 +3,42 @@
  * All text offsets count Unicode code points rather than UTF-16 code units.
  */
 
-import { Option } from "effect"
-import { decodeJSONNode } from "./schema.ts"
-import type { RawJSONNode } from "./schema.ts"
+import { Option, Schema } from "effect"
+import { HeadingLevelInputSchema } from "./schema.ts"
+import type {
+  Attrs,
+  BlockType,
+  ElementNode,
+  HeadingLevel,
+  Mark,
+  Node,
+  Position,
+  Selection,
+  Snapshot,
+  TextNode
+} from "./schema.ts"
 
-export const builtInBlockTypes = [
-  "doc",
-  "paragraph",
-  "heading",
-  "blockquote",
-  "bulletList",
-  "orderedList",
-  "listItem",
-  "codeBlock",
-  "horizontalRule"
-] as const
-
-export type BuiltInBlockType = (typeof builtInBlockTypes)[number]
-
-/** Any built-in block type or a custom extension node type. */
-export type BlockType = BuiltInBlockType | (string & {})
-
-export type AttrValue = string | number
-
-export type Attrs = Readonly<Record<string, AttrValue>>
-
-export interface Mark {
-  readonly type: string
-  readonly attrs: Attrs
-}
-
-export interface TextNode {
-  readonly type: "text"
-  readonly text: string
-  readonly marks: ReadonlyArray<Mark>
-}
-
-export interface ElementNode {
-  readonly type: BlockType
-  readonly attrs: Attrs
-  readonly content: ReadonlyArray<Node>
-}
-
-export type Node = TextNode | ElementNode
-
-export interface Position {
-  readonly path: ReadonlyArray<number>
-  readonly offset: number
-}
-
-export interface Selection {
-  readonly anchor: Position
-  readonly head: Position
-  /** When set, selects the whole element node at this path (e.g. a horizontalRule). */
-  readonly nodePath?: ReadonlyArray<number> | undefined
-}
+export { builtInBlockTypes } from "./schema.ts"
+export type {
+  AttrValue,
+  Attrs,
+  BlockType,
+  BuiltInBlockType,
+  ElementNode,
+  HeadingLevel,
+  JSONElementNode,
+  JSONMark,
+  JSONNode,
+  JSONTextNode,
+  Mark,
+  Node,
+  Position,
+  Selection,
+  TextNode
+} from "./schema.ts"
 
 /** A successful document edit, before history is recorded. */
-export interface Edit {
-  readonly doc: ElementNode
-  readonly selection: Selection
-  readonly storedMarks: ReadonlyArray<Mark> | null
-}
+export type Edit = Snapshot
 
 export interface Span {
   readonly text: string
@@ -127,8 +101,17 @@ export const emptyDoc = (): ElementNode => doc(paragraph())
 export const paragraph = (...content: ReadonlyArray<Node>): ElementNode =>
   element("paragraph", content)
 
-export const heading = (level: number, ...content: ReadonlyArray<Node>): ElementNode =>
+export const heading = (level: HeadingLevel, ...content: ReadonlyArray<Node>): ElementNode =>
   element("heading", content, { level })
+
+const decodeHeadingLevel = Schema.decodeUnknownOption(HeadingLevelInputSchema)
+
+/**
+ * The level of a heading, read through its attrs Schema, so a view and the
+ * HTML serializer agree: `2` and `"2"` are both 2, and anything else is 1.
+ */
+export const headingLevel = (node: ElementNode): HeadingLevel =>
+  Option.getOrElse(decodeHeadingLevel(node.attrs.level), (): HeadingLevel => 1)
 
 export const blockquote = (...content: ReadonlyArray<Node>): ElementNode =>
   element("blockquote", content)
@@ -236,7 +219,7 @@ export const attrsMatch = (actual: Attrs, expected: Attrs): boolean =>
 export const hasMark = (marks: ReadonlyArray<Mark>, type: string, attrs?: Attrs): boolean =>
   marks.some((item) => item.type === type && (attrs === undefined || attrsMatch(item.attrs, attrs)))
 
-/** Lower ranks wrap first, so a link ends up outside the other marks. */
+/** Lower ranks wrap first, so a link wraps the other marks. */
 export const defaultMarkRank = (type: string): number => {
   switch (type) {
     case "underline":
@@ -525,111 +508,4 @@ export const fromText = (value: string): ElementNode => {
   }
   const lines = value.split(/\r?\n/)
   return doc(...lines.map((line) => (line === "" ? paragraph() : paragraph(text(line)))))
-}
-
-export interface JSONMark {
-  readonly type: string
-  readonly attrs?: Attrs
-}
-
-export interface JSONTextNode {
-  readonly type: "text"
-  readonly text: string
-  readonly marks?: ReadonlyArray<JSONMark>
-}
-
-export interface JSONElementNode {
-  readonly type: BlockType
-  readonly attrs?: Attrs
-  readonly content?: ReadonlyArray<JSONNode>
-}
-
-export type JSONNode = JSONTextNode | JSONElementNode
-
-/** Serializes a node to Tiptap-compatible JSON, omitting empty attrs, marks, and content. */
-export const toJSON = (node: Node): JSONNode => {
-  if (isText(node)) {
-    const marks =
-      node.marks.length > 0
-        ? node.marks.map((item): JSONMark =>
-            Object.keys(item.attrs).length > 0
-              ? { type: item.type, attrs: item.attrs }
-              : { type: item.type }
-          )
-        : undefined
-    return marks !== undefined
-      ? { type: "text", text: node.text, marks }
-      : { type: "text", text: node.text }
-  }
-  const hasAttrs = Object.keys(node.attrs).length > 0
-  const hasContent = node.content.length > 0
-  if (hasAttrs && hasContent) {
-    return { type: node.type, attrs: node.attrs, content: node.content.map(toJSON) }
-  }
-  if (hasAttrs) {
-    return { type: node.type, attrs: node.attrs }
-  }
-  if (hasContent) {
-    return { type: node.type, content: node.content.map(toJSON) }
-  }
-  return { type: node.type }
-}
-
-const isBuiltInBlockType = (value: string): value is BuiltInBlockType =>
-  builtInBlockTypes.some((type) => type === value)
-
-export interface FromJSONOptions {
-  /** Additional allowed block types beyond the built-in StarterKit types. */
-  readonly allowedTypes?: ReadonlySet<string>
-}
-
-const childAllowed = (parent: BlockType, child: Node): boolean => {
-  if (parent === "horizontalRule") {
-    return false
-  }
-  if (parent === "paragraph" || parent === "heading" || parent === "codeBlock") {
-    return isText(child)
-  }
-  if (parent === "bulletList" || parent === "orderedList") {
-    return isElement(child) && child.type === "listItem"
-  }
-  if (parent === "listItem") {
-    return isElement(child) && child.type !== "listItem" && child.type !== "doc"
-  }
-  if (parent === "doc" || parent === "blockquote") {
-    return isElement(child) && child.type !== "doc" && child.type !== "listItem"
-  }
-  return true
-}
-
-const normalizeRawNode = (
-  raw: RawJSONNode,
-  allowedTypes?: ReadonlySet<string>
-): Node | undefined => {
-  if (raw.type === "text" && "text" in raw) {
-    const marks = (raw.marks ?? []).map((item) => mark(item.type, item.attrs ?? {}))
-    return text(raw.text, marks)
-  }
-  if (!isBuiltInBlockType(raw.type) && !allowedTypes?.has(raw.type)) {
-    return undefined
-  }
-  const content: Array<Node> = []
-  for (const child of "content" in raw && raw.content !== undefined ? raw.content : []) {
-    const normalized = normalizeRawNode(child, allowedTypes)
-    if (normalized === undefined || !childAllowed(raw.type, normalized)) {
-      return undefined
-    }
-    content.push(normalized)
-  }
-  return element(raw.type, content, "attrs" in raw && raw.attrs !== undefined ? raw.attrs : {})
-}
-
-/** Parses and validates Tiptap-compatible JSON into a document `ElementNode` via Effect `Schema`. */
-export const fromJSON = (value: unknown, options?: FromJSONOptions): ElementNode | undefined => {
-  const decoded = decodeJSONNode(value)
-  if (Option.isNone(decoded)) {
-    return undefined
-  }
-  const node = normalizeRawNode(decoded.value, options?.allowedTypes)
-  return node !== undefined && isElement(node) && node.type === "doc" ? node : undefined
 }

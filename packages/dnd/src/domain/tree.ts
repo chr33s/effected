@@ -39,7 +39,6 @@ interface MutableTreeNode {
   children: Array<TreeNode>
 }
 
-/** Flattens a nested `TreeNode` hierarchy into depth-annotated `TreeItem` records. */
 export function flattenTree(
   nodes: ReadonlyArray<TreeNode>,
   parentId: string | null = null,
@@ -73,7 +72,6 @@ export function flattenTree(
   return result
 }
 
-/** Rebuilds a nested `TreeNode` forest from flattened `TreeItem` records. */
 export function buildTree(items: ReadonlyArray<TreeItem>): ReadonlyArray<TreeNode> {
   const childrenMap = new Map<string, Array<TreeNode>>()
   const roots: Array<TreeNode> = []
@@ -243,7 +241,6 @@ export function moveTreeItem(
     return item
   })
 
-  // Move active item + its descendants together to the target slot.
   const blockIds = new Set<string>([activeId, ...descendantSet])
   const block: Array<TreeItem> = []
   const remaining: Array<TreeItem> = []

@@ -1,10 +1,12 @@
-import { Clock, Context, Effect, Random, Schema } from "effect"
-import { InvalidInput, StateError, StateLocked } from "./errors.ts"
+import { Clock, Context, DateTime, Effect, Option, Random, Schema } from "effect"
+import { apiError } from "./client.ts"
+import { InvalidInput, Io, Malformed, StateError, StateLocked } from "./errors.ts"
 import type { StateConflict } from "./errors.ts"
-import { stageKeyProblem } from "./stage.ts"
+import { AccountKind } from "./resource.ts"
+import { ValidStageKey } from "./stage.ts"
 
 export const StateResource = Schema.Struct({
-  kind: Schema.Literals(["d1", "hyperdrive", "kv", "queue", "r2"]),
+  kind: AccountKind,
   logicalName: Schema.String,
   physicalName: Schema.String,
   /** Empty while `pending` is true. */
@@ -66,6 +68,8 @@ export class StateStore extends Context.Service<StateStore, StateStoreApi>()(
   "@chr33s/effected-cf/StateStore"
 ) {}
 
+export const emptySnapshot: StateSnapshot = { resources: [], version: undefined }
+
 export const sortResources = (
   resources: ReadonlyArray<StateResource>
 ): ReadonlyArray<StateResource> =>
@@ -73,28 +77,47 @@ export const sortResources = (
     `${left.kind}:${left.logicalName}`.localeCompare(`${right.kind}:${right.logicalName}`)
   )
 
-export const failWith = (message: string) => (cause: unknown) =>
-  new StateError({
-    message: cause instanceof Error ? `${message}: ${cause.message}` : message,
-    cause
+const formatTime = (millis: number): string =>
+  Option.match(DateTime.make(millis), {
+    onNone: () => `${millis} ms after the epoch`,
+    onSome: DateTime.formatIso
   })
 
 export const lockedError = (key: StageKey, owner: string, expiresAt: number) =>
   new StateLocked({
     owner,
     expiresAt,
-    message: `state for ${key.app}/${key.stage} is locked by ${owner} until ${new Date(expiresAt).toISOString()}`
+    message: `state for ${key.app}/${key.stage} is locked by ${owner} until ${formatTime(expiresAt)}`
   })
 
-export const checkKey = (key: StageKey): Effect.Effect<void, InvalidInput> => {
-  const problem = stageKeyProblem(key)
-  return problem === undefined ? Effect.void : Effect.fail(new InvalidInput({ message: problem }))
-}
+export const ioError = (cause: unknown) => new StateError({ reason: new Io({ cause }) })
+
+export const apiCallError = (cause: unknown) => new StateError({ reason: apiError(cause) })
+
+export const malformed = (subject: string) => (cause: Schema.SchemaError) =>
+  new StateError({ reason: new Malformed({ subject, cause }) })
+
+const decodeKey = Schema.decodeUnknownEffect(ValidStageKey)
+
+export const checkKey = (key: StageKey): Effect.Effect<void, InvalidInput> =>
+  decodeKey(key).pipe(
+    Effect.asVoid,
+    Effect.mapError(
+      (error) => new InvalidInput({ message: `${key.app}/${key.stage}: ${error.message}` })
+    )
+  )
+
+const decodeTtl = Schema.decodeUnknownEffect(
+  Schema.Number.check(
+    Schema.isFinite({ message: "lock ttl must be a finite number of milliseconds" })
+  )
+)
 
 export const checkTtl = (ttlMs: number): Effect.Effect<void, InvalidInput> =>
-  Number.isFinite(ttlMs)
-    ? Effect.void
-    : Effect.fail(new InvalidInput({ message: "lock ttl must be a finite number of milliseconds" }))
+  decodeTtl(ttlMs).pipe(
+    Effect.asVoid,
+    Effect.mapError((error) => new InvalidInput({ message: error.message }))
+  )
 
 /** From `Random`, so a seed makes it repeatable. */
 export const randomId = Effect.forEach(Array.from({ length: 16 }), () =>
@@ -103,4 +126,7 @@ export const randomId = Effect.forEach(Array.from({ length: 16 }), () =>
 
 export const now = Clock.currentTimeMillis
 
-export const decodeResourcesJson = Schema.decodeUnknownEffect(Schema.fromJsonString(StateResources))
+const ResourcesJson = Schema.fromJsonString(StateResources)
+
+export const decodeResourcesJson = Schema.decodeUnknownEffect(ResourcesJson)
+export const encodeResourcesJson = Schema.encodeEffect(ResourcesJson)

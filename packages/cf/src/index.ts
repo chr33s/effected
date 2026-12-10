@@ -1,12 +1,7 @@
 export { Account } from "./account.ts"
-export type {
-  AccountApi,
-  AccountConfigOptions,
-  CloudflareApi,
-  CreateOutcome,
-  RequestOptions
-} from "./account.ts"
-export type { LocationHint } from "./canonical.ts"
+export type { AccountApi, CreateOutcome } from "./account.ts"
+export { CloudflareClient } from "./client.ts"
+export type { CloudflareApi, CloudflareClientConfigOptions, RequestOptions } from "./client.ts"
 export {
   Ai,
   AiGateway,
@@ -56,23 +51,42 @@ export type {
 } from "./cloudflare.ts"
 export {
   AccountOperationFailed,
+  ApiError,
   DuplicateDeclaration,
+  ImmutableProp,
   InvalidInput,
+  Io,
+  LockContention,
+  LockRenewal,
+  Malformed,
   MissingAccount,
+  MissingId,
   MultipleWorkers,
+  NoState,
+  NotApplied,
+  NotListed,
+  QueryFailed,
   ResourceRejected,
   StateConflict,
   StateError,
   StateLocked
 } from "./errors.ts"
+export type { AccountOperation } from "./errors.ts"
 export * as D1StateStore from "./d1-state.ts"
 export * as FileStateStore from "./file-state.ts"
 export { defaultStateDatabase } from "./d1-state.ts"
-export type { D1StateApi, D1StateConfigOptions, D1StateOptions } from "./d1-state.ts"
-export type { ReconcileReport } from "./reconcile.ts"
+export type { D1StateOptions } from "./d1-state.ts"
+export type {
+  AccountResource,
+  DatabaseOrigin,
+  DeclaredResource,
+  LocationHint,
+  WorkerResource
+} from "./props.ts"
+export type { ReconcileOptions, ReconcileReport } from "./reconcile.ts"
 export { checkStack, reconcile } from "./reconcile.ts"
-export { resourceKinds } from "./resource.ts"
-export type { Resource, ResourceKind } from "./resource.ts"
+export { accountKinds, resourceKinds } from "./resource.ts"
+export type { AccountKind, Resource, ResourceKind } from "./resource.ts"
 export { Registry, runStack, writeConfig } from "./stack.ts"
 export type { RunStackOptions, StackResult } from "./stack.ts"
 export { Stage } from "./stage.ts"

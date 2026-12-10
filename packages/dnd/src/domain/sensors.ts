@@ -1,4 +1,4 @@
-import { Match } from "effect"
+import { ListNavigation } from "effect/ui/kit"
 import { distanceBetween, rectCenter } from "./geometry.ts"
 import type { Axis, Point, Rect } from "./schema.ts"
 
@@ -34,6 +34,8 @@ export interface KeyboardCoordinateArgs {
   readonly count?: number | undefined
   readonly containerId?: string
   readonly containerIds?: ReadonlyArray<string>
+  /** Whether the list runs right to left, which swaps `ArrowLeft` and `ArrowRight`. */
+  readonly rtl?: boolean | undefined
 }
 
 export interface KeyboardCoordinateTarget {
@@ -143,12 +145,21 @@ export function TouchSensor(options: TouchSensorOptions = {}): SensorDescriptor 
   }
 }
 
+/**
+ * A keyboard sensor. Without a `coordinateGetter`, each component uses its
+ * own default: `sortableKeyboardCoordinates` for a list,
+ * `gridKeyboardCoordinates` for a grid and `multiContainerKeyboardCoordinates`
+ * across containers.
+ */
 export function KeyboardSensor(options: KeyboardSensorOptions = {}): SensorDescriptor {
-  return {
+  const descriptor: SensorDescriptor = {
     type: "keyboard",
-    coordinateGetter: options.coordinateGetter ?? sortableKeyboardCoordinates,
     matches: (input) => input.pointerType === "keyboard"
   }
+  if (options.coordinateGetter !== undefined) {
+    return { ...descriptor, coordinateGetter: options.coordinateGetter }
+  }
+  return descriptor
 }
 
 export function matchSensor(
@@ -163,46 +174,26 @@ export function matchSensor(
   return undefined
 }
 
-/** `1` for the forward key, `-1` for the backward key, `0` otherwise. */
-const arrowDelta = (key: string, forward: string, backward: string): number =>
-  Match.value(key).pipe(
-    Match.when(forward, () => 1),
-    Match.when(backward, () => -1),
-    Match.orElse(() => 0)
-  )
-
-/** Standard 1D list keyboard navigation (`ArrowUp`/`ArrowDown` or `ArrowLeft`/`ArrowRight`, plus `Home`/`End`). */
+/**
+ * Standard 1D list keyboard navigation, from `ListNavigation` in `effect/ui/kit`:
+ * `ArrowUp`/`ArrowDown` or `ArrowLeft`/`ArrowRight` (swapped right to left)
+ * move one place without wrapping, and `Home`/`End` jump to either end. For
+ * `axis: "both"`, every arrow key moves one place.
+ */
 export const sortableKeyboardCoordinates: KeyboardCoordinateGetter = ({
   key,
   overIndex,
   rects,
   axis,
-  count
+  count,
+  rtl
 }) => {
-  const maxIndex = Math.max(0, (count ?? rects.length) - 1)
-  if (key === "Home") {
-    return { overIndex: 0 }
-  }
-  if (key === "End") {
-    return { overIndex: maxIndex }
-  }
-  let delta: number
-  if (axis === "horizontal") {
-    delta = arrowDelta(key, "ArrowRight", "ArrowLeft")
-  } else if (axis === "vertical") {
-    delta = arrowDelta(key, "ArrowDown", "ArrowUp")
-  } else {
-    delta =
-      key === "ArrowRight" || key === "ArrowDown"
-        ? 1
-        : key === "ArrowLeft" || key === "ArrowUp"
-          ? -1
-          : 0
-  }
-  if (delta === 0) {
-    return undefined
-  }
-  return { overIndex: Math.min(maxIndex, Math.max(0, overIndex + delta)) }
+  const last = Math.max(0, (count ?? rects.length) - 1)
+  const target = (orientation: ListNavigation.Orientation) =>
+    ListNavigation.target(key, { at: overIndex, last, orientation, rtl, loop: "none" })
+  const overIndexNext =
+    axis === "both" ? (target("vertical") ?? target("horizontal")) : target(axis)
+  return overIndexNext === undefined ? undefined : { overIndex: overIndexNext }
 }
 
 /** Spatial 2D grid keyboard navigation selecting the nearest item in the pressed arrow direction. */
@@ -266,35 +257,43 @@ export const gridKeyboardCoordinates: KeyboardCoordinateGetter = ({
   return bestIndex === undefined ? undefined : { overIndex: bestIndex }
 }
 
-/** Multi-container keyboard navigation (`ArrowUp`/`ArrowDown` within container, `ArrowLeft`/`ArrowRight` across containers). */
+/**
+ * Multi-container keyboard navigation: `ArrowUp`/`ArrowDown`, `Home` and `End`
+ * within a container, and `ArrowLeft`/`ArrowRight` (swapped right to left)
+ * across containers, without wrapping.
+ */
 export const multiContainerKeyboardCoordinates: KeyboardCoordinateGetter = ({
   key,
   overIndex,
   rects,
+  count,
   containerId,
-  containerIds
+  containerIds,
+  rtl
 }) => {
-  if (
-    (key === "ArrowLeft" || key === "ArrowRight") &&
-    containerId !== undefined &&
-    containerIds !== undefined &&
-    containerIds.length > 0
-  ) {
-    const currentContainerIndex = containerIds.indexOf(containerId)
-    if (currentContainerIndex !== -1) {
-      const nextIndex = currentContainerIndex + (key === "ArrowRight" ? 1 : -1)
-      const targetContainerId = containerIds[nextIndex]
-      if (targetContainerId !== undefined) {
-        return { overIndex, containerId: targetContainerId }
-      }
+  const columns = ListNavigation.arrowKeys("horizontal", rtl)
+  if (key === columns.next || key === columns.previous) {
+    const at = containerId === undefined ? -1 : (containerIds?.indexOf(containerId) ?? -1)
+    if (at === -1 || containerIds === undefined) {
+      return undefined
     }
-    return undefined
+    const next = ListNavigation.step(
+      at,
+      containerIds.length - 1,
+      key === columns.next ? 1 : -1,
+      "none"
+    )
+    const targetContainerId = containerIds[next]
+    return next === at || targetContainerId === undefined
+      ? undefined
+      : { overIndex, containerId: targetContainerId }
   }
   return sortableKeyboardCoordinates({
     key,
     activeIndex: overIndex,
     overIndex,
     rects,
-    axis: "vertical"
+    axis: "vertical",
+    count
   })
 }

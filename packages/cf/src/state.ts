@@ -1,17 +1,10 @@
 import { Effect } from "effect"
 import type { Layer } from "effect"
-import { StateConflict, StateError } from "./errors.ts"
+import { NoState, StateConflict, StateError } from "./errors.ts"
 import { StateStore, randomId } from "./state-model.ts"
 import type { StageKey } from "./state-model.ts"
 
-export {
-  ClaimedName,
-  StateResource,
-  StateStore,
-  checkKey,
-  failWith,
-  sortResources
-} from "./state-model.ts"
+export { ClaimedName, StateResource, StateStore, checkKey, sortResources } from "./state-model.ts"
 export type { StageKey, StateSnapshot, StateStoreApi } from "./state-model.ts"
 
 /** Removes the apply lock for an app and stage, whoever holds it. */
@@ -30,7 +23,7 @@ export const importState = Effect.fn("effected-cf/importState")(function* <E, R>
   const copy = Effect.gen(function* () {
     const source = yield* StateStore.use((store) => store.read(key)).pipe(Effect.provide(from))
     if (source.version === undefined) {
-      return yield* new StateError({ message: `no state for ${key.app}/${key.stage} to import` })
+      return yield* new StateError({ reason: new NoState({ app: key.app, stage: key.stage }) })
     }
     const target = yield* to.read(key)
     if (target.version !== undefined) {

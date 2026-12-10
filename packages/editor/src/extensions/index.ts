@@ -1,8 +1,6 @@
-/**
- * Built-in extensions mirroring `@tiptap/starter-kit`.
- * Each extension can be used individually or composed via `StarterKit` / `createStarterKit`.
- */
+/** Built-in extensions mirroring `@tiptap/starter-kit`. */
 
+import { Effect, Result, Schema } from "effect"
 import {
   clearContent,
   cutRange,
@@ -61,10 +59,11 @@ import {
   unsetMark,
   unsetWrap
 } from "../domain/edit.ts"
-import type { Direction, InputRule } from "../domain/edit.ts"
+import { DirectionSchema } from "../domain/edit.ts"
+import type { InputRule } from "../domain/edit.ts"
 import { fromHTML } from "../domain/html.ts"
-import { fromJSON, isCollapsed, isSafeHref } from "../domain/node.ts"
-import type { Attrs, ElementNode, Position } from "../domain/node.ts"
+import { isCollapsed, isSafeHref } from "../domain/node.ts"
+import type { ElementNode } from "../domain/node.ts"
 import {
   Extension,
   Mark,
@@ -72,78 +71,17 @@ import {
   Outcome,
   editOutcome,
   isActive,
-  snapshot
+  snapshot,
+  withArgs
 } from "../domain/runtime.ts"
-import type { Args, ArgValue, Command, Extension as ExtensionShape } from "../domain/runtime.ts"
-
-const asString = (value: ArgValue | undefined): string | undefined =>
-  typeof value === "string" ? value : undefined
-
-const asBool = (value: ArgValue | undefined): boolean => value === true || value === "true"
-
-const asLevel = (args: Args): number => {
-  const raw = args.level
-  const parsed = typeof raw === "number" ? raw : Number(typeof raw === "string" ? raw : "1")
-  return parsed >= 1 && parsed <= 6 ? parsed : 1
-}
-
-const asPath = (value: ArgValue | undefined): ReadonlyArray<number> => {
-  if (Array.isArray(value) && value.every((v): v is number => typeof v === "number")) {
-    return value
-  }
-  if (typeof value === "string") {
-    return value
-      .split(".")
-      .filter((part) => part !== "")
-      .map(Number)
-  }
-  return []
-}
-
-const isPosition = (value: ArgValue | undefined): value is Position =>
-  typeof value === "object" &&
-  value !== null &&
-  !Array.isArray(value) &&
-  "path" in value &&
-  "offset" in value
-
-const asPosition = (
-  pos: ArgValue | undefined,
-  pathArg?: ArgValue,
-  offsetArg?: ArgValue
-): Position =>
-  isPosition(pos)
-    ? pos
-    : {
-        path: asPath(pathArg),
-        offset: typeof offsetArg === "number" ? offsetArg : Number(offsetArg ?? "0")
-      }
-
-const isAttrs = (value: ArgValue | undefined): value is Attrs =>
-  typeof value === "object" &&
-  value !== null &&
-  !Array.isArray(value) &&
-  !("path" in value) &&
-  !("content" in value)
-
-const isElementNode = (value: ArgValue | undefined): value is ElementNode =>
-  typeof value === "object" &&
-  value !== null &&
-  !Array.isArray(value) &&
-  "type" in value &&
-  "content" in value
-
-const asStringArray = (value: ArgValue | undefined): ReadonlyArray<string> => {
-  if (Array.isArray(value) && value.every((v): v is string => typeof v === "string")) {
-    return value
-  }
-  return typeof value === "string"
-    ? value
-        .split(",")
-        .map((k) => k.trim())
-        .filter((k) => k !== "")
-    : []
-}
+import type { Command, Extension as ExtensionShape } from "../domain/runtime.ts"
+import {
+  AttrsSchema,
+  HeadingLevelInputSchema,
+  NodeSchema,
+  PathSchema,
+  PositionSchema
+} from "../domain/schema.ts"
 
 const capitalize = (value: string): string => value.slice(0, 1).toUpperCase() + value.slice(1)
 
@@ -159,19 +97,33 @@ const markCommands = (type: string) => {
   }
 }
 
-const isDirection = (value: ArgValue | undefined): value is Direction =>
-  value === "left" ||
-  value === "right" ||
-  value === "up" ||
-  value === "down" ||
-  value === "home" ||
-  value === "end" ||
-  value === "wordLeft" ||
-  value === "wordRight" ||
-  value === "docStart" ||
-  value === "docEnd" ||
-  value === "pageUp" ||
-  value === "pageDown"
+/** An optional key that decodes as `value` when it is missing. */
+const withDefault = <S extends Schema.Top>(schema: S, value: S["Encoded"]) =>
+  schema.pipe(Schema.withDecodingDefaultKey(Effect.succeed(value)))
+
+const LevelArgs = Schema.Struct({
+  level: withDefault(HeadingLevelInputSchema, 1)
+})
+
+/** Text, HTML, a node, or a list of nodes, as `insertContent` takes them. */
+const ContentSchema = Schema.Union([Schema.String, NodeSchema, Schema.Array(NodeSchema)])
+
+const TypedAttrsArgs = Schema.Struct({
+  type: Schema.String,
+  attrs: withDefault(AttrsSchema, {})
+})
+
+const RangeFields = { from: PositionSchema, to: PositionSchema }
+
+/**
+ * `setContent` takes one of a document, HTML or Tiptap JSON. The document is
+ * decoded with the editor's own document Schema, which knows its node types.
+ */
+const SetContentArgs = Schema.Union([
+  Schema.Struct({ doc: Schema.Unknown }),
+  Schema.Struct({ html: Schema.String }),
+  Schema.Struct({ json: Schema.fromJsonString(Schema.Unknown) })
+])
 
 export const starterRules: ReadonlyArray<InputRule> = [
   headingRule(6),
@@ -206,20 +158,15 @@ export const Heading: ExtensionShape = Node.define({
   name: "heading",
   group: "textblock",
   commands: {
-    setHeading: ({ state, schema, args }) =>
-      editOutcome(setTextblockType(state, "heading", { level: asLevel(args) }, schema)),
-    toggleHeading: ({ state, schema, args }) => {
-      const next = asLevel(args)
-      const active = isActive(schema, state, "heading", { level: next })
+    setHeading: withArgs(LevelArgs, ({ state, schema }, { level }) =>
+      editOutcome(setTextblockType(state, "heading", { level }, schema))
+    ),
+    toggleHeading: withArgs(LevelArgs, ({ state, schema }, { level }) => {
+      const active = isActive(schema, state, "heading", { level })
       return editOutcome(
-        setTextblockType(
-          state,
-          active ? "paragraph" : "heading",
-          active ? {} : { level: next },
-          schema
-        )
+        setTextblockType(state, active ? "paragraph" : "heading", active ? {} : { level }, schema)
       )
-    }
+    })
   },
   shortcuts: {
     "Mod-Alt-1": { command: "toggleHeading", args: { level: 1 } },
@@ -246,10 +193,12 @@ export const BulletList: ExtensionShape = Node.define({
   group: "block",
   commands: {
     toggleBulletList: ({ state, schema }) => editOutcome(toggleList(state, "bulletList", schema)),
-    wrapInList: ({ state, schema, args }) =>
-      editOutcome(
-        wrapInList(state, args.type === "orderedList" ? "orderedList" : "bulletList", schema)
-      )
+    wrapInList: withArgs(
+      Schema.Struct({
+        type: withDefault(Schema.Literals(["bulletList", "orderedList"]), "bulletList")
+      }),
+      ({ state, schema }, { type }) => editOutcome(wrapInList(state, type, schema))
+    )
   }
 })
 
@@ -344,16 +293,19 @@ export const Link: ExtensionShape = Mark.define({
   name: "link",
   rank: 5,
   commands: {
-    setLink: ({ state, schema, args }) => {
-      const href = (asString(args.href) ?? "").trim()
-      if (href === "") {
-        return editOutcome(unsetMark(state, "link", schema))
+    setLink: withArgs(
+      Schema.Struct({ href: withDefault(Schema.String, "") }),
+      ({ state, schema }, args) => {
+        const href = args.href.trim()
+        if (href === "") {
+          return editOutcome(unsetMark(state, "link", schema))
+        }
+        if (!isSafeHref(href)) {
+          return null
+        }
+        return editOutcome(setMark(state, "link", { href }, schema))
       }
-      if (!isSafeHref(href)) {
-        return null
-      }
-      return editOutcome(setMark(state, "link", { href }, schema))
-    },
+    ),
     unsetLink: ({ state, schema }) => editOutcome(unsetMark(state, "link", schema))
   }
 })
@@ -394,34 +346,46 @@ export const History: ExtensionShape = Extension.define({
 export const Keymap: ExtensionShape = Extension.define({
   name: "keymap",
   commands: {
-    insertText: ({ state, schema, args }) =>
-      editOutcome(
-        insertText(state, asString(args.text) ?? "", schema, { paste: asBool(args.paste) })
-      ),
-    insertContent: ({ state, schema, args }) => {
-      const content = isElementNode(args.content) ? args.content : (asString(args.content) ?? "")
-      return editOutcome(insertContent(state, content, schema, schema.parseHTMLOptions))
-    },
-    insertContentAt: ({ state, schema, args }) => {
-      const from = asPosition(args.from ?? args.position, args.path, args.offset)
-      const target = isPosition(args.to) ? { from, to: args.to } : from
-      const content = isElementNode(args.content) ? args.content : (asString(args.content) ?? "")
-      return editOutcome(insertContentAt(state, target, content, schema, schema.parseHTMLOptions))
-    },
+    insertText: withArgs(
+      Schema.Struct({ text: Schema.String, paste: withDefault(Schema.Boolean, false) }),
+      ({ state, schema }, { text, paste }) =>
+        editOutcome(insertText(state, text, schema, { paste }))
+    ),
+    insertContent: withArgs(
+      Schema.Struct({ content: ContentSchema }),
+      ({ state, schema }, { content }) =>
+        editOutcome(insertContent(state, content, schema, schema.parseHTMLOptions))
+    ),
+    insertContentAt: withArgs(
+      Schema.Union([
+        Schema.Struct({ position: PositionSchema, content: ContentSchema }),
+        Schema.Struct({
+          from: PositionSchema,
+          to: Schema.optionalKey(PositionSchema),
+          content: ContentSchema
+        })
+      ]),
+      ({ state, schema }, args) => {
+        const target =
+          "position" in args ? args.position : { from: args.from, to: args.to ?? args.from }
+        return editOutcome(
+          insertContentAt(state, target, args.content, schema, schema.parseHTMLOptions)
+        )
+      }
+    ),
     deleteSelection: ({ state, schema }) =>
       isCollapsed(state.selection) ? null : editOutcome(deleteSelection(state, schema)),
-    deleteRange: ({ state, schema, args }) =>
-      isPosition(args.from) && isPosition(args.to)
-        ? editOutcome(deleteRange(state, { from: args.from, to: args.to }, schema))
-        : null,
-    deleteNode: ({ state, schema, args }) => {
-      const type = asString(args.type)
-      return type === undefined ? null : editOutcome(deleteNode(state, type, schema))
-    },
-    cut: ({ state, schema, args }) =>
-      isPosition(args.from) && isPosition(args.to) && isPosition(args.target)
-        ? editOutcome(cutRange(state, { from: args.from, to: args.to }, args.target, schema))
-        : null,
+    deleteRange: withArgs(Schema.Struct(RangeFields), ({ state, schema }, range) =>
+      editOutcome(deleteRange(state, range, schema))
+    ),
+    deleteNode: withArgs(Schema.Struct({ type: Schema.String }), ({ state, schema }, { type }) =>
+      editOutcome(deleteNode(state, type, schema))
+    ),
+    cut: withArgs(
+      Schema.Struct({ ...RangeFields, target: PositionSchema }),
+      ({ state, schema }, { from, to, target }) =>
+        editOutcome(cutRange(state, { from, to }, target, schema))
+    ),
     clearContent: ({ state, schema }) => editOutcome(clearContent(state, schema)),
     deleteBackward: ({ state, schema }) => editOutcome(deleteBackward(state, schema)),
     deleteForward: ({ state, schema }) => editOutcome(deleteForward(state, schema)),
@@ -429,99 +393,74 @@ export const Keymap: ExtensionShape = Extension.define({
     deleteWordForward: ({ state, schema }) => editOutcome(deleteWordForward(state, schema)),
     splitBlock: ({ state, schema }) => editOutcome(splitBlock(state, schema)),
     selectAll: ({ state, schema }) => editOutcome(selectAll(state, schema), "skip"),
-    setTextSelection: ({ state, schema, args }) => {
-      const anchor = asPosition(args.anchor ?? args.position, args.path, args.offset)
-      const head = isPosition(args.head) ? args.head : anchor
-      return editOutcome(setTextSelection(state, { anchor, head }, schema), "skip")
-    },
-    setNodeSelection: ({ state, schema, args }) =>
-      editOutcome(setNodeSelection(state, asPath(args.path), schema), "skip"),
-    updateAttributes: ({ state, schema, args }) => {
-      const type = asString(args.type)
-      if (type === undefined || !isAttrs(args.attrs)) {
-        return null
+    setTextSelection: withArgs(
+      Schema.Union([
+        Schema.Struct({ position: PositionSchema }),
+        Schema.Struct({ anchor: PositionSchema, head: Schema.optionalKey(PositionSchema) })
+      ]),
+      ({ state, schema }, args) => {
+        const anchor = "position" in args ? args.position : args.anchor
+        const head = "head" in args && args.head !== undefined ? args.head : anchor
+        return editOutcome(setTextSelection(state, { anchor, head }, schema), "skip")
       }
-      return editOutcome(updateAttributes(state, type, args.attrs, schema))
-    },
-    resetAttributes: ({ state, schema, args }) => {
-      const type = asString(args.type)
-      const keys = asStringArray(args.keys)
-      return type === undefined || keys.length === 0
-        ? null
-        : editOutcome(resetAttributes(state, type, keys, schema))
-    },
-    extendMarkRange: ({ state, schema, args }) => {
-      const type = asString(args.type)
-      if (type === undefined) {
-        return null
-      }
-      const attrs = isAttrs(args.attrs) ? args.attrs : undefined
-      return editOutcome(extendMarkRange(state, type, attrs, schema), "skip")
-    },
+    ),
+    setNodeSelection: withArgs(Schema.Struct({ path: PathSchema }), ({ state, schema }, { path }) =>
+      editOutcome(setNodeSelection(state, path, schema), "skip")
+    ),
+    updateAttributes: withArgs(
+      Schema.Struct({ type: Schema.String, attrs: AttrsSchema }),
+      ({ state, schema }, { type, attrs }) =>
+        editOutcome(updateAttributes(state, type, attrs, schema))
+    ),
+    resetAttributes: withArgs(
+      Schema.Struct({ type: Schema.String, keys: Schema.NonEmptyArray(Schema.String) }),
+      ({ state, schema }, { type, keys }) => editOutcome(resetAttributes(state, type, keys, schema))
+    ),
+    extendMarkRange: withArgs(
+      Schema.Struct({ type: Schema.String, attrs: Schema.optionalKey(AttrsSchema) }),
+      ({ state, schema }, { type, attrs }) =>
+        editOutcome(extendMarkRange(state, type, attrs, schema), "skip")
+    ),
     joinBackward: ({ state, schema }) => editOutcome(joinBackward(state, schema)),
     joinForward: ({ state, schema }) => editOutcome(joinForward(state, schema)),
     lift: ({ state, schema }) => editOutcome(lift(state, schema)),
-    wrapIn: ({ state, schema, args }) => {
-      const type = asString(args.type)
-      if (type === undefined) {
-        return null
-      }
-      return editOutcome(wrapIn(state, type, isAttrs(args.attrs) ? args.attrs : {}, schema))
-    },
-    toggleNode: ({ state, schema, args }) => {
-      const type = asString(args.type)
-      if (type === undefined) {
-        return null
-      }
-      return editOutcome(
-        toggleNode(
-          state,
-          type,
-          asString(args.fallbackType) ?? "paragraph",
-          isAttrs(args.attrs) ? args.attrs : {},
-          schema
-        )
-      )
-    },
+    wrapIn: withArgs(TypedAttrsArgs, ({ state, schema }, { type, attrs }) =>
+      editOutcome(wrapIn(state, type, attrs, schema))
+    ),
+    toggleNode: withArgs(
+      Schema.Struct({
+        ...TypedAttrsArgs.fields,
+        fallbackType: withDefault(Schema.String, "paragraph")
+      }),
+      ({ state, schema }, { type, fallbackType, attrs }) =>
+        editOutcome(toggleNode(state, type, fallbackType, attrs, schema))
+    ),
     insertHardBreak: ({ state, schema }) => editOutcome(insertHardBreak(state, schema)),
     clearNodes: ({ state, schema }) => editOutcome(clearNodes(state, schema)),
     unsetAllMarks: ({ state, schema }) => editOutcome(unsetAllMarks(state, schema)),
-    setContent: ({ state, schema, args }) => {
-      if (isElementNode(args.doc)) {
-        return editOutcome(setContent(state, args.doc, schema))
-      }
-      const html = asString(args.html)
-      if (html !== undefined) {
-        return editOutcome(setContent(state, fromHTML(html, schema.parseHTMLOptions), schema))
-      }
-      const json = asString(args.json)
-      if (json === undefined) {
-        return null
-      }
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(json)
-      } catch {
-        return null
-      }
-      const nextDoc = fromJSON(parsed, { allowedTypes: schema.nodeTypes })
-      return nextDoc === undefined ? null : editOutcome(setContent(state, nextDoc, schema))
-    },
-    move: ({ state, schema, args }) =>
-      isDirection(args.direction)
-        ? editOutcome(moveSelection(state, args.direction, asBool(args.shift), schema), "skip")
-        : null,
-    placeCaret: ({ state, schema, args }) =>
-      editOutcome(
-        setPoint(
-          state,
-          asPath(args.path),
-          typeof args.offset === "number" ? args.offset : Number(args.offset ?? "0"),
-          asBool(args.shift),
-          schema
-        ),
-        "skip"
-      )
+    setContent: withArgs(SetContentArgs, ({ state, schema }, args) => {
+      const nextDoc: Result.Result<ElementNode, Schema.SchemaError> =
+        "html" in args
+          ? fromHTML(args.html, schema.parseHTMLOptions)
+          : Schema.decodeUnknownResult(schema.documents.doc)("doc" in args ? args.doc : args.json)
+      return Result.match(nextDoc, {
+        onFailure: () => null,
+        onSuccess: (decoded) => editOutcome(setContent(state, decoded, schema))
+      })
+    }),
+    move: withArgs(
+      Schema.Struct({ direction: DirectionSchema, shift: withDefault(Schema.Boolean, false) }),
+      ({ state, schema }, { direction, shift }) =>
+        editOutcome(moveSelection(state, direction, shift, schema), "skip")
+    ),
+    placeCaret: withArgs(
+      Schema.Struct({
+        ...PositionSchema.fields,
+        shift: withDefault(Schema.Boolean, false)
+      }),
+      ({ state, schema }, { path, offset, shift }) =>
+        editOutcome(setPoint(state, path, offset, shift, schema), "skip")
+    )
   },
   shortcuts: {
     "Mod-a": "selectAll"
@@ -546,7 +485,7 @@ export interface StarterKitOptions {
   readonly inputRules?: boolean
 }
 
-/** Builds a configured list of StarterKit extensions, allowing individual features to be disabled. */
+/** Builds the StarterKit extensions, with individual features disableable. */
 export const createStarterKit = (
   options: StarterKitOptions = {}
 ): ReadonlyArray<ExtensionShape> => {

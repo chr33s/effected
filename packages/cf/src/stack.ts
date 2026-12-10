@@ -1,4 +1,5 @@
 import { Context, Effect, Ref } from "effect"
+import type { Duration } from "effect"
 import { canonicalProps, resourceKey } from "./canonical.ts"
 import { writeWorkerConfigs } from "./config.ts"
 import { DuplicateDeclaration } from "./errors.ts"
@@ -38,42 +39,41 @@ export interface RunStackOptions {
   readonly mode?: "plan" | "apply"
   /** Where `cloudflare.config.ts` is written. Defaults to `.`. */
   readonly cwd?: string
-  readonly lockTtlMs?: number
+  /** Apply lock lifetime, such as `"5 minutes"`. 1 second to 24 hours, default 5 minutes. */
+  readonly lockTtl?: Duration.Input
 }
 
-const collect = <A, E, R>(stack: Effect.Effect<A, E, R | Stage | Registry>) =>
-  Effect.gen(function* () {
-    const declared = yield* Ref.make<ReadonlyArray<Resource>>([])
-    const result = yield* stack.pipe(
-      Effect.provideService(Registry, {
-        register: <Kind extends ResourceKind, Props>(resource: Resource<Kind, Props>) =>
-          Ref.modify<ReadonlyArray<Resource>, Resource<Kind, Props> | undefined>(
-            declared,
-            (current) => {
-              const existing = current.find((item) => resourceKey(item) === resourceKey(resource))
-              if (existing !== undefined) {
-                return [
-                  sameDeclaration(existing, resource) ? existing : undefined,
-                  current
-                ] as const
-              }
-              return [resource, [...current, resource]] as const
+const collect = Effect.fnUntraced(function* <A, E, R>(
+  stack: Effect.Effect<A, E, R | Stage | Registry>
+) {
+  const declared = yield* Ref.make<ReadonlyArray<Resource>>([])
+  const result = yield* stack.pipe(
+    Effect.provideService(Registry, {
+      register: <Kind extends ResourceKind, Props>(resource: Resource<Kind, Props>) =>
+        Ref.modify<ReadonlyArray<Resource>, Resource<Kind, Props> | undefined>(
+          declared,
+          (current) => {
+            const existing = current.find((item) => resourceKey(item) === resourceKey(resource))
+            if (existing !== undefined) {
+              return [sameDeclaration(existing, resource) ? existing : undefined, current] as const
             }
-          ).pipe(
-            Effect.filterOrFail(
-              (entry): entry is Resource<Kind, Props> => entry !== undefined,
-              () =>
-                new DuplicateDeclaration({
-                  kind: resource.kind,
-                  logicalName: resource.logicalName
-                })
-            )
+            return [resource, [...current, resource]] as const
+          }
+        ).pipe(
+          Effect.filterOrFail(
+            (entry): entry is Resource<Kind, Props> => entry !== undefined,
+            () =>
+              new DuplicateDeclaration({
+                kind: resource.kind,
+                logicalName: resource.logicalName
+              })
           )
-      })
-    )
-    const resources = yield* Ref.get(declared)
-    return { result, resources }
-  })
+        )
+    })
+  )
+  const resources = yield* Ref.get(declared)
+  return { result, resources }
+})
 
 /** Repeating a kind and logical name returns the first resource. Differing props fail. */
 export const runStack = Effect.fn("effected-cf/runStack")(function* <A, E, R>(
@@ -86,8 +86,8 @@ export const runStack = Effect.fn("effected-cf/runStack")(function* <A, E, R>(
     mode: options?.mode ?? "plan",
     cwd: options?.cwd ?? "."
   }
-  if (options?.lockTtlMs !== undefined) {
-    reconcileOptions.lockTtlMs = options.lockTtlMs
+  if (options?.lockTtl !== undefined) {
+    reconcileOptions.lockTtl = options.lockTtl
   }
   const report = yield* reconcile(
     resources,
@@ -106,12 +106,12 @@ export const writeConfig = Effect.fn("effected-cf/writeConfig")(function* <A, E,
   const key = { app: stage.app, stage: stage.name }
   yield* checkKey(key)
   const { resources } = yield* collect(stack)
-  yield* checkStack(resources)
+  const declared = yield* checkStack(resources)
   const state = yield* StateStore.use((store) => store.read(key))
   const ids = new Map(
     state.resources
       .filter((entry) => entry.pending !== true)
       .map((entry) => [resourceKey(entry), entry.cloudflareId])
   )
-  return yield* writeWorkerConfigs(options?.cwd ?? ".", resources, ids)
+  return yield* writeWorkerConfigs(options?.cwd ?? ".", declared, ids)
 })

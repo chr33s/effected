@@ -1,12 +1,17 @@
 import { NodeServices } from "@effect/platform-node"
 import { Effect, Layer } from "effect"
-import type { CloudflareApi } from "../src/account.ts"
+import { Account } from "../src/account.ts"
+import { CloudflareClient } from "../src/client.ts"
+import type { CloudflareApi } from "../src/client.ts"
 import type { D1StateOptions } from "../src/d1-state.ts"
 import { D1StateStore, FileStateStore } from "../src/index.ts"
 import { StateStore } from "../src/state-model.ts"
 
-export const httpError = (status: number) =>
-  Object.assign(new Error(`status ${status}`), { status })
+export const httpError = (status: number, codes: ReadonlyArray<number> = []) =>
+  Object.assign(new Error(`status ${status}`), {
+    status,
+    errors: codes.map((code) => ({ code, message: `code ${code}` }))
+  })
 
 export const fakeApi = () => {
   const buckets = new Map<string, { readonly name: string }>()
@@ -59,7 +64,7 @@ export const fakeApi = () => {
         create: async (params) => {
           for (const namespace of namespaces.values()) {
             if (namespace.title === params.title) {
-              throw httpError(400)
+              throw httpError(400, [10_014])
             }
           }
           const namespace = { id: `kv-${params.title}`, title: params.title }
@@ -99,6 +104,10 @@ export const fakeApi = () => {
           }
           databases.delete(id)
           deleted.push(`d1:${id}`)
+        },
+        // oxlint-disable-next-line require-yield -- account resources never query D1
+        async *query() {
+          throw new Error("the account fake does not run D1 queries")
         }
       }
     },
@@ -181,5 +190,12 @@ export const files = (cwd: string) =>
 export const fileStore = (cwd: string) =>
   Effect.runPromise(Effect.service(StateStore).pipe(Effect.provide(files(cwd))))
 
-export const d1Store = (options: D1StateOptions) =>
-  Effect.runPromise(Effect.service(StateStore).pipe(Effect.provide(D1StateStore.layer(options))))
+/** `Account` on a fake client, the way an app provides `CloudflareClient.layerConfig`. */
+export const account = (client: CloudflareApi) =>
+  Account.layer.pipe(Layer.provide(CloudflareClient.layer(client, "account")))
+
+export const d1Layer = (client: CloudflareApi, options?: D1StateOptions) =>
+  D1StateStore.layer(options).pipe(Layer.provide(CloudflareClient.layer(client, "account")))
+
+export const d1Store = (client: CloudflareApi, options?: D1StateOptions) =>
+  Effect.runPromise(Effect.service(StateStore).pipe(Effect.provide(d1Layer(client, options))))

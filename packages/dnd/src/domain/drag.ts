@@ -127,7 +127,6 @@ interface DragEventDefinition extends Data.TaggedEnum.WithGenerics<1> {
   readonly taggedEnum: DragEvent<this["A"]>
 }
 
-/** Constructors for {@link DragEvent} variants, e.g. `DragEvent.Nudged({ delta: 1 })`. */
 export const DragEvent = Data.taggedEnum<DragEventDefinition>()
 
 export type DragTransition = Data.TaggedEnum<{
@@ -147,7 +146,6 @@ export type DragTransition = Data.TaggedEnum<{
   Cancelled: { readonly index: number }
 }>
 
-/** Constructors for {@link DragTransition} variants, e.g. `DragTransition.Moved({ from, over })`. */
 export const DragTransition = Data.taggedEnum<DragTransition>()
 
 export interface Outcome<T> {
@@ -199,7 +197,7 @@ export function slotShift(index: number, from: number, over: number): number {
   return 0
 }
 
-/** Returns a new array with the item at `from` moved to `over`. Returns `items` unchanged when a no-op. */
+/** Moves the item at `from` to `over`, returning `items` itself for a no-op or out-of-range index. */
 export function reorder<T>(items: ReadonlyArray<T>, from: number, over: number): ReadonlyArray<T> {
   if (from === over || from < 0 || over < 0 || from >= items.length || over >= items.length) {
     return items
@@ -492,7 +490,8 @@ const withSession = (drag: DragState, session: DragSession): DragState => ({
   ...session
 })
 
-const rest = (drag: DragState): DragState => ({
+/** The drag at rest, keeping the counters that tell stale results apart. */
+export const rest = (drag: DragState): DragState => ({
   ...idleDrag,
   ...resetSession(sessionOf(drag))
 })
@@ -610,10 +609,7 @@ function beginDrop<T>(
   }
 }
 
-/**
- * Pure drag state machine transition.
- * Returns the exact same `items` and `drag` references when an event is a no-op.
- */
+/** Pure drag transition; returns the same `items` and `drag` references for a no-op event. */
 export function step<T>(
   items: ReadonlyArray<T>,
   drag: DragState,

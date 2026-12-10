@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtemp, readFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -7,22 +7,20 @@ import { setTimeout as sleep } from "node:timers/promises"
 import type { SQLInputValue } from "node:sqlite"
 import { describe, it } from "node:test"
 import { NodeServices } from "@effect/platform-node"
-import { Effect, Fiber, Layer, Predicate, Result } from "effect"
+import { Effect, Fiber, FileSystem, Layer, PlatformError, Predicate, Result, Schema } from "effect"
 import { TestClock } from "effect/testing"
-import type Cloudflare from "cloudflare"
-import { Account } from "../src/account.ts"
-import type { CloudflareApi } from "../src/account.ts"
+import type { CloudflareApi } from "../src/client.ts"
 import { Cloudflare as Cf } from "../src/cloudflare.ts"
-import type { D1StateApi } from "../src/d1-state.ts"
-import { StateError } from "../src/errors.ts"
+import { ApiError, Io, QueryFailed, StateError } from "../src/errors.ts"
 import { runStack, writeConfig } from "../src/stack.ts"
 import { Stage } from "../src/stage.ts"
-import { D1StateStore, FileStateStore } from "../src/index.ts"
+import { FileStateStore } from "../src/index.ts"
 import { StateStore, forceUnlock, importState } from "../src/state.ts"
 import type { StageKey, StateStoreApi } from "../src/state.ts"
-import { d1Store, fakeApi, fileStore, files, httpError } from "./fake-api.ts"
+import { account, d1Layer, d1Store, fakeApi, fileStore, files, httpError } from "./fake-api.ts"
 
-const checkClient = (client: Cloudflare): D1StateApi => client
+const unavailable = (message: string) =>
+  new StateError({ reason: new ApiError({ status: 502, codes: [], cause: new Error(message) }) })
 
 const key = { app: "shop", stage: "staging" }
 const stage = Stage.layer({ app: "shop", name: "staging" })
@@ -74,7 +72,7 @@ const slowCreate = (api: ReturnType<typeof fakeApi>) => {
 
 const renewalLayer = (client: CloudflareApi, store: StateStoreApi) =>
   Layer.mergeAll(
-    Account.layer(client, "account"),
+    account(client),
     Layer.succeed(StateStore, store),
     NodeServices.layer,
     TestClock.layer(),
@@ -110,7 +108,8 @@ const fakeD1 = () => {
   const sqlite = new DatabaseSync(":memory:")
   const databases = new Map<string, string>()
   let queries = 0
-  const client: D1StateApi = {
+  const client: CloudflareApi = {
+    ...fakeApi().client,
     d1: {
       database: {
         create: async (params) => {
@@ -125,6 +124,7 @@ const fakeD1 = () => {
             }
           }
         },
+        delete: async () => {},
         async *query(_id, params) {
           queries += 1
           if (params.params === undefined && params.sql.includes(";")) {
@@ -151,10 +151,6 @@ const program = Effect.gen(function* () {
 })
 
 describe("state stores", () => {
-  it("matches the D1 methods the official client exposes", () => {
-    void checkClient
-  })
-
   it("the file store rejects a stale version and a lock held by another owner", async () => {
     const cwd = await tempDir()
     const store = await fileStore(cwd)
@@ -167,6 +163,15 @@ describe("state stores", () => {
     await Effect.runPromise(store.lock(key, "a", 60_000))
     const locked = await Effect.runPromise(store.lock(key, "b", 60_000).pipe(Effect.flip))
     assert.equal(locked._tag, "@chr33s/effected-cf/StateLocked")
+    assert.match(locked.message, /locked by a until \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
+    const lockFile = JSON.parse(
+      await readFile(path.join(cwd, ".effected-cf", "shop", "staging.lock"), "utf8")
+    )
+    assert.deepEqual(Object.keys(lockFile), ["owner", "expiresAt"])
+    const badKey = await Effect.runPromise(
+      store.unlock({ app: "Shop", stage: "staging" }, "a").pipe(Effect.flip)
+    )
+    assert.equal(badKey._tag, "@chr33s/effected-cf/InvalidInput")
     await Effect.runPromise(store.unlock(key, "b"))
     const stillLocked = await Effect.runPromise(store.lock(key, "b", 60_000).pipe(Effect.flip))
     assert.equal(stillLocked._tag, "@chr33s/effected-cf/StateLocked")
@@ -181,9 +186,7 @@ describe("state stores", () => {
     await Effect.runPromise((await fileStore(cwd)).lock(key, "other", 60_000))
     const error = await Effect.runPromise(
       runStack(program, { cwd, mode: "apply" }).pipe(
-        Effect.provide(
-          Layer.mergeAll(files(cwd), Layer.mergeAll(Account.layer(api.client, "account"), stage))
-        ),
+        Effect.provide(Layer.mergeAll(files(cwd), Layer.mergeAll(account(api.client), stage))),
         Effect.flip
       )
     )
@@ -200,7 +203,7 @@ describe("state stores", () => {
     const outcome = await Effect.runPromise(
       Effect.gen(function* () {
         const apply = yield* Effect.forkChild(
-          runStack(Cf.R2.bucket("Uploads"), { mode: "apply", cwd, lockTtlMs: 1000 })
+          runStack(Cf.R2.bucket("Uploads"), { mode: "apply", cwd, lockTtl: "1 second" })
         )
         yield* waitFor(() => gate.started)
         yield* advanceUntil(() => watched.renewals >= 1)
@@ -239,14 +242,14 @@ describe("state stores", () => {
               await renewalGate.opened
               await Effect.runPromise(base.lock(lockKey, lockOwner, ttl))
             },
-            catch: () => new StateError({ message: "renewal failed" })
+            catch: () => unavailable("renewal failed")
           })
         })
     }
     await Effect.runPromise(
       Effect.gen(function* () {
         const apply = yield* Effect.forkChild(
-          runStack(Cf.R2.bucket("Uploads"), { mode: "apply", cwd, lockTtlMs: 1000 })
+          runStack(Cf.R2.bucket("Uploads"), { mode: "apply", cwd, lockTtl: "1 second" })
         )
         yield* waitFor(() => gate.started)
         yield* advanceUntil(() => renewalStarted)
@@ -276,7 +279,7 @@ describe("state stores", () => {
             owner = lockOwner
           } else if (failures === 0) {
             failures += 1
-            return Effect.fail(new StateError({ message: "502 from D1" }))
+            return Effect.fail(unavailable("502 from D1"))
           } else {
             renewals += 1
           }
@@ -286,7 +289,7 @@ describe("state stores", () => {
     const { report } = await Effect.runPromise(
       Effect.gen(function* () {
         const apply = yield* Effect.forkChild(
-          runStack(Cf.R2.bucket("Uploads"), { mode: "apply", cwd, lockTtlMs: 1000 })
+          runStack(Cf.R2.bucket("Uploads"), { mode: "apply", cwd, lockTtl: "1 second" })
         )
         yield* waitFor(() => gate.started)
         yield* advanceUntil(() => failures === 1)
@@ -301,14 +304,22 @@ describe("state stores", () => {
 
   it("rejects a lock ttl that is not a whole number of seconds or more", async () => {
     const cwd = await tempDir()
-    for (const lockTtlMs of [0, -1, 999, 1500.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    for (const lockTtl of [
+      0,
+      -1,
+      999,
+      1500.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      "2 days" as const
+    ]) {
       const error = await Effect.runPromise(
-        runStack(Cf.R2.bucket("Uploads"), { cwd, mode: "plan", lockTtlMs }).pipe(
+        runStack(Cf.R2.bucket("Uploads"), { cwd, mode: "plan", lockTtl }).pipe(
           Effect.provide(Layer.mergeAll(files(cwd), stage)),
           Effect.flip
         )
       )
-      assert.equal(error._tag, "@chr33s/effected-cf/InvalidInput", String(lockTtlMs))
+      assert.equal(error._tag, "@chr33s/effected-cf/InvalidInput", String(lockTtl))
     }
   })
 
@@ -331,7 +342,7 @@ describe("state stores", () => {
     const cwd = await tempDir()
     const api = fakeApi()
     await api.client.r2.buckets.create({ account_id: "account", name: "shop-uploads-staging" })
-    const layer = Layer.mergeAll(Account.layer(api.client, "account"), stage)
+    const layer = Layer.mergeAll(account(api.client), stage)
     const error = await Effect.runPromise(
       runStack(Cf.R2.bucket("Uploads"), { cwd, mode: "apply" }).pipe(
         Effect.provide(Layer.mergeAll(files(cwd), layer)),
@@ -360,9 +371,7 @@ describe("state stores", () => {
     }
     const failed = await Effect.runPromise(
       runStack(Cf.R2.bucket("Uploads"), { cwd, mode: "apply" }).pipe(
-        Effect.provide(
-          Layer.mergeAll(files(cwd), Layer.mergeAll(Account.layer(lostResponse, "account"), stage))
-        ),
+        Effect.provide(Layer.mergeAll(files(cwd), Layer.mergeAll(account(lostResponse), stage))),
         Effect.flip
       )
     )
@@ -372,9 +381,7 @@ describe("state stores", () => {
 
     const { report } = await Effect.runPromise(
       runStack(Cf.R2.bucket("Uploads"), { cwd, mode: "apply" }).pipe(
-        Effect.provide(
-          Layer.mergeAll(files(cwd), Layer.mergeAll(Account.layer(api.client, "account"), stage))
-        )
+        Effect.provide(Layer.mergeAll(files(cwd), Layer.mergeAll(account(api.client), stage)))
       )
     )
     assert.deepEqual(report, { created: 0, updated: 0, deleted: 0 })
@@ -386,19 +393,13 @@ describe("state stores", () => {
   it("rejects a physical name another app in the same store already manages", async () => {
     const cwd = await tempDir()
     const api = fakeApi()
-    const owner = Layer.mergeAll(
-      Account.layer(api.client, "account"),
-      Stage.layer({ app: "a-b", name: "s" })
-    )
+    const owner = Layer.mergeAll(account(api.client), Stage.layer({ app: "a-b", name: "s" }))
     await Effect.runPromise(
       runStack(Cf.R2.bucket("Cc"), { cwd, mode: "apply" }).pipe(
         Effect.provide(Layer.mergeAll(files(cwd), owner))
       )
     )
-    const intruder = Layer.mergeAll(
-      Account.layer(api.client, "account"),
-      Stage.layer({ app: "a", name: "s" })
-    )
+    const intruder = Layer.mergeAll(account(api.client), Stage.layer({ app: "a", name: "s" }))
     const error = await Effect.runPromise(
       runStack(Cf.R2.bucket("B-Cc"), { cwd, mode: "plan" }).pipe(
         Effect.provide(Layer.mergeAll(files(cwd), intruder)),
@@ -432,7 +433,7 @@ describe("state stores", () => {
       queue_name: "shop-jobs-staging",
       settings: { message_retention_period: 600 }
     })
-    const layer = Layer.mergeAll(Account.layer(api.client, "account"), stage)
+    const layer = Layer.mergeAll(account(api.client), stage)
     const pg = await Effect.runPromise(
       runStack(Cf.Hyperdrive.of("Pg", { origin: "postgres://me:mine@mine.internal:5432/app" }), {
         cwd,
@@ -468,16 +469,14 @@ describe("state stores", () => {
     }
     const adopting = await Effect.runPromise(
       runStack(Cf.R2.bucket("Uploads", { adopt: true }), { cwd, mode: "apply" }).pipe(
-        Effect.provide(
-          Layer.mergeAll(files(cwd), Layer.mergeAll(Account.layer(listFails, "account"), stage))
-        ),
+        Effect.provide(Layer.mergeAll(files(cwd), Layer.mergeAll(account(listFails), stage))),
         Effect.flip
       )
     )
     assert.equal(adopting._tag, "@chr33s/effected-cf/AccountOperationFailed")
     assert.deepEqual((await Effect.runPromise((await fileStore(cwd)).read(key))).resources, [])
 
-    const layer = Layer.mergeAll(Account.layer(api.client, "account"), stage)
+    const layer = Layer.mergeAll(account(api.client), stage)
     const refused = await Effect.runPromise(
       runStack(Cf.R2.bucket("Uploads"), { cwd, mode: "apply" }).pipe(
         Effect.provide(Layer.mergeAll(files(cwd), layer)),
@@ -514,9 +513,7 @@ describe("state stores", () => {
     })
     const error = await Effect.runPromise(
       runStack(stack, { cwd, mode: "apply" }).pipe(
-        Effect.provide(
-          Layer.mergeAll(files(cwd), Layer.mergeAll(Account.layer(kvFails, "account"), stage))
-        ),
+        Effect.provide(Layer.mergeAll(files(cwd), Layer.mergeAll(account(kvFails), stage))),
         Effect.flip
       )
     )
@@ -534,7 +531,7 @@ describe("state stores", () => {
   it("drops the state store's own resource from state without deleting it", async () => {
     const cwd = await tempDir()
     const api = fakeApi()
-    const layer = Layer.mergeAll(Account.layer(api.client, "account"), stage)
+    const layer = Layer.mergeAll(account(api.client), stage)
     await Effect.runPromise(
       runStack(Cf.D1.database("State"), { cwd, mode: "apply" }).pipe(
         Effect.provide(Layer.mergeAll(files(cwd), layer))
@@ -571,6 +568,98 @@ describe("state stores", () => {
     assert.equal(error._tag, "@chr33s/effected-cf/ResourceRejected")
   })
 
+  it("fails the cross-stage check when another app's state cannot be listed", async () => {
+    const cwd = await tempDir()
+    const api = fakeApi()
+    await Effect.runPromise(
+      runStack(Cf.R2.bucket("Cc"), { cwd, mode: "apply" }).pipe(
+        Effect.provide(
+          Layer.mergeAll(files(cwd), account(api.client), Stage.layer({ app: "a-b", name: "s" }))
+        )
+      )
+    )
+    const denied = path.join(cwd, ".effected-cf", "a-b")
+    const denying = Layer.effect(
+      FileSystem.FileSystem,
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        return FileSystem.FileSystem.of({
+          ...fs,
+          readDirectory: (directory, options) =>
+            directory === denied
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- systemError is the constructor; it takes the reason tag as an option
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "readDirectory",
+                    pathOrDescriptor: directory
+                  })
+                )
+              : fs.readDirectory(directory, options)
+        })
+      })
+    )
+    const layer = FileStateStore.layer(cwd).pipe(
+      Layer.provide(denying),
+      Layer.provideMerge(NodeServices.layer)
+    )
+    const store = await Effect.runPromise(Effect.service(StateStore).pipe(Effect.provide(layer)))
+    const error = await Effect.runPromise(store.claimed({ app: "a", stage: "s" }).pipe(Effect.flip))
+    assert.equal(Schema.is(Io)(error.reason), true)
+
+    const plan = await Effect.runPromise(
+      runStack(Cf.R2.bucket("B-Cc"), { cwd, mode: "plan" }).pipe(
+        Effect.provide(Layer.mergeAll(layer, Stage.layer({ app: "a", name: "s" }))),
+        Effect.flip
+      )
+    )
+    assert.equal(plan._tag, "@chr33s/effected-cf/StateError")
+  })
+
+  it("skips stray files beside app directories in the state directory", async () => {
+    const cwd = await tempDir()
+    const api = fakeApi()
+    await Effect.runPromise(
+      runStack(Cf.R2.bucket("Cc"), { cwd, mode: "apply" }).pipe(
+        Effect.provide(
+          Layer.mergeAll(files(cwd), account(api.client), Stage.layer({ app: "a-b", name: "s" }))
+        )
+      )
+    )
+    await writeFile(path.join(cwd, ".effected-cf", ".DS_Store"), "")
+    const store = await fileStore(cwd)
+    assert.deepEqual(await Effect.runPromise(store.claimed({ app: "a", stage: "s" })), [
+      { app: "a-b", stage: "s", kind: "r2", physicalName: "a-b-cc-s" }
+    ])
+  })
+
+  it("skips another stage's malformed state file in the cross-stage check", async () => {
+    const cwd = await tempDir()
+    const api = fakeApi()
+    await Effect.runPromise(
+      runStack(Cf.R2.bucket("Cc"), { cwd, mode: "apply" }).pipe(
+        Effect.provide(
+          Layer.mergeAll(files(cwd), account(api.client), Stage.layer({ app: "a-b", name: "s" }))
+        )
+      )
+    )
+    await mkdir(path.join(cwd, ".effected-cf", "other"))
+    await writeFile(path.join(cwd, ".effected-cf", "other", "s.json"), "{ not json")
+    await writeFile(path.join(cwd, ".effected-cf", "a-b", "t.json"), '{"app":"a-b"}')
+    const store = await fileStore(cwd)
+    assert.deepEqual(await Effect.runPromise(store.claimed({ app: "a", stage: "s" })), [
+      { app: "a-b", stage: "s", kind: "r2", physicalName: "a-b-cc-s" }
+    ])
+    const report = await Effect.runPromise(
+      runStack(Cf.R2.bucket("Uploads"), { cwd, mode: "plan" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), Stage.layer({ app: "a", name: "s" }))),
+        Effect.map((result) => result.report)
+      )
+    )
+    assert.equal(report.created, 1)
+  })
+
   it("rejects an invalid app name", async () => {
     const cwd = await tempDir()
     const error = await Effect.runPromise(
@@ -586,7 +675,8 @@ describe("state stores", () => {
 describe("D1 state store", () => {
   it("uses the state database another first apply created at the same time", async () => {
     const d1 = fakeD1()
-    const racing: D1StateApi = {
+    const racing: CloudflareApi = {
+      ...d1.client,
       d1: {
         database: {
           ...d1.client.d1.database,
@@ -597,7 +687,7 @@ describe("D1 state store", () => {
         }
       }
     }
-    const store = await d1Store({ client: racing, accountId: "account" })
+    const store = await d1Store(racing)
     await Effect.runPromise(store.write(key, [], undefined))
     assert.deepEqual([...d1.databases.keys()], ["effected-cf-state"])
   })
@@ -606,12 +696,7 @@ describe("D1 state store", () => {
     const cwd = await tempDir()
     const api = fakeApi()
     const d1 = fakeD1()
-    const layer = Layer.mergeAll(
-      Account.layer(api.client, "account"),
-      D1StateStore.layer({ client: d1.client, accountId: "account" }),
-      NodeServices.layer,
-      stage
-    )
+    const layer = Layer.mergeAll(account(api.client), d1Layer(d1.client), NodeServices.layer, stage)
     const plan = await Effect.runPromise(
       runStack(program, { cwd, mode: "plan" }).pipe(Effect.provide(layer))
     )
@@ -634,13 +719,7 @@ describe("D1 state store", () => {
     const otherCwd = await tempDir()
     const written = await Effect.runPromise(
       writeConfig(program, { cwd: otherCwd }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            D1StateStore.layer({ client: d1.client, accountId: "account" }),
-            NodeServices.layer,
-            stage
-          )
-        )
+        Effect.provide(Layer.mergeAll(d1Layer(d1.client), NodeServices.layer, stage))
       )
     )
     assert.deepEqual(written, ["cloudflare.config.ts"])
@@ -649,7 +728,7 @@ describe("D1 state store", () => {
 
   it("compares versions, locks per app and stage, and lists other apps' names", async () => {
     const d1 = fakeD1()
-    const store = await d1Store({ client: d1.client, accountId: "account" })
+    const store = await d1Store(d1.client)
     const entry = {
       kind: "r2" as const,
       logicalName: "Uploads",
@@ -687,6 +766,27 @@ describe("D1 state store", () => {
     ])
   })
 
+  it("fails with a typed reason when D1 reports an unsuccessful query", async () => {
+    const d1 = fakeD1()
+    const unsuccessful: CloudflareApi = {
+      ...d1.client,
+      d1: {
+        database: {
+          ...d1.client.d1.database,
+          async *query() {
+            yield { results: [], success: false }
+          }
+        }
+      }
+    }
+    const store = await d1Store(unsuccessful)
+    const error = await Effect.runPromise(store.write(key, [], undefined).pipe(Effect.flip))
+    assert.equal(Predicate.isTagged(error, "@chr33s/effected-cf/StateError"), true)
+    if (Predicate.isTagged(error, "@chr33s/effected-cf/StateError")) {
+      assert.deepEqual(error.reason, new QueryFailed({ database: "effected-cf-state" }))
+    }
+  })
+
   it("rejects a declaration that uses the state database's own name", async () => {
     const cwd = await tempDir()
     const d1 = fakeD1()
@@ -695,11 +795,7 @@ describe("D1 state store", () => {
         Effect.provide(
           Layer.mergeAll(
             NodeServices.layer,
-            D1StateStore.layer({
-              client: d1.client,
-              accountId: "account",
-              database: "shop-state-staging"
-            }),
+            d1Layer(d1.client, { database: "shop-state-staging" }),
             stage
           )
         ),
@@ -714,11 +810,11 @@ describe("D1 state store", () => {
     const api = fakeApi()
     await Effect.runPromise(
       runStack(program, { cwd, mode: "apply" }).pipe(
-        Effect.provide(Layer.mergeAll(files(cwd), Account.layer(api.client, "account"), stage))
+        Effect.provide(Layer.mergeAll(files(cwd), account(api.client), stage))
       )
     )
     const d1 = fakeD1()
-    const target = D1StateStore.layer({ client: d1.client, accountId: "account" })
+    const target = d1Layer(d1.client)
     const copied = await Effect.runPromise(
       importState(FileStateStore.layer(cwd), key).pipe(
         Effect.provide(Layer.mergeAll(target, NodeServices.layer))

@@ -21,7 +21,8 @@
       {
         "name": "@effect/language-service",
         "diagnosticSeverity": {
-          "experimentalApiUsage": "off"
+          "experimentalApiUsage": "off",
+          "unstableApiUsage": "off"
         }
       }
     ]

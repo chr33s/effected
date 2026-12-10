@@ -1,7 +1,6 @@
-/**
- * Higher-level Tiptap-compatible document transforms built on the core editing primitives.
- */
+/** Tiptap-compatible document transforms built on the core edit primitives. */
 
+import { Result } from "effect"
 import {
   deleteBackward,
   deleteForward,
@@ -53,6 +52,7 @@ import type {
   Position,
   Selection
 } from "./node.ts"
+import { decodeAttrs } from "./schema.ts"
 
 const asElement = (node: Node | undefined): ElementNode | undefined =>
   node !== undefined && isElement(node) ? node : undefined
@@ -63,13 +63,17 @@ const isNodeArray = (value: InsertableContent): value is ReadonlyArray<Node> => 
 
 const looksLikeHTML = (value: string): boolean => /<[a-zA-Z][\w:-]*[\s/>]/.test(value)
 
+/** The nodes `content` stands for, or `null` for HTML the document Schema refuses. */
 const normalizeInsertable = (
   content: InsertableContent,
   htmlOptions?: FromHTMLOptions
-): ReadonlyArray<Node> => {
+): ReadonlyArray<Node> | null => {
   if (typeof content === "string") {
     return looksLikeHTML(content)
-      ? fromHTML(content, htmlOptions).content
+      ? Result.match(fromHTML(content, htmlOptions), {
+          onFailure: () => null,
+          onSuccess: (parsed) => parsed.content
+        })
       : [
           paragraph(
             ...(content === "" ? [] : [{ type: "text" as const, text: content, marks: [] }])
@@ -109,6 +113,9 @@ export const insertContent = (
     return insertText(state, content, context, { rules: false })
   }
   const nodes = normalizeInsertable(content, htmlOptions)
+  if (nodes === null) {
+    return null
+  }
   if (nodes.length === 0) {
     return state
   }
@@ -194,7 +201,6 @@ export const insertContent = (
   return finishEdit(nextDoc, targetSelection, null, context)
 }
 
-/** Inserts content at a specific position or range. */
 export const insertContentAt = (
   state: Edit,
   position: Position | { readonly from: Position; readonly to: Position },
@@ -209,7 +215,6 @@ export const insertContentAt = (
   return insertContent({ ...state, selection }, content, context, htmlOptions)
 }
 
-/** Deletes an explicit range `{ from, to }`. */
 export const deleteRange = (
   state: Edit,
   range: { readonly from: Position; readonly to: Position },
@@ -318,6 +323,11 @@ export const setNodeSelection = (
   return finishEdit(state.doc, nodeSelection(path, state.selection.head), null, context)
 }
 
+/**
+ * Applies `transform` to the attrs of the active nodes or marks of `type`. A
+ * node's new attrs decode with its attrs Schema, and the edit does not apply
+ * when they don't.
+ */
 const mapAttributes = (
   state: Edit,
   type: string,
@@ -331,21 +341,17 @@ const mapAttributes = (
   let doc = state.doc
   let changed = false
   for (const { block } of ranges) {
-    if (block.node.type === type) {
-      doc = replaceAt(doc, block.path, [
-        element(block.node.type, block.node.content, transform(block.node.attrs))
-      ])
-      changed = true
+    const path = block.node.type === type ? block.path : findAncestor(doc, block.path, type)
+    const node = path === undefined ? undefined : asElement(getNode(doc, path))
+    if (path === undefined || node === undefined) {
       continue
     }
-    const ancestor = findAncestor(doc, block.path, type)
-    if (ancestor !== undefined) {
-      const node = asElement(getNode(doc, ancestor))
-      if (node !== undefined) {
-        doc = replaceAt(doc, ancestor, [element(node.type, node.content, transform(node.attrs))])
-        changed = true
-      }
+    const attrs = decodeAttrs(node.type, transform(node.attrs))
+    if (Result.isFailure(attrs)) {
+      return null
     }
+    doc = replaceAt(doc, path, [element(node.type, node.content, attrs.success)])
+    changed = true
   }
   if (changed) {
     return finishEdit(doc, state.selection, state.storedMarks, context)
@@ -476,7 +482,6 @@ export const exitCode = (state: Edit, context: EditContext): Edit | null => {
   return finishEdit(nextDoc, caret([...containerPath, index + 1], 0), null, context)
 }
 
-/** Joins the current block with the preceding block. */
 export const joinBackward = (state: Edit, context: EditContext): Edit | null => {
   const here = locate(collectTextblocks(state.doc, context.isTextblock), state.selection.head)
   return here === undefined || here.index === 0
@@ -484,7 +489,6 @@ export const joinBackward = (state: Edit, context: EditContext): Edit | null => 
     : deleteBackward({ ...state, selection: caret(here.block.path, 0) }, context)
 }
 
-/** Joins the current block with the following block. */
 export const joinForward = (state: Edit, context: EditContext): Edit | null => {
   const blocks = collectTextblocks(state.doc, context.isTextblock)
   const here = locate(blocks, state.selection.head)
@@ -579,7 +583,6 @@ export const toggleNode = (
   return setTextblockType(state, allMatch ? fallbackType : type, allMatch ? {} : attrs, context)
 }
 
-/** Splits the current list item at the caret. */
 export const splitListItem = (state: Edit, context: EditContext): Edit | null => {
   const here = locate(collectTextblocks(state.doc, context.isTextblock), state.selection.head)
   return here === undefined || findAncestor(state.doc, here.block.path, "listItem") === undefined

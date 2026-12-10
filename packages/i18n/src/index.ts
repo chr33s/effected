@@ -1,9 +1,16 @@
 export {
   Catalog,
-  CatalogNotFound,
+  CatalogError,
+  CatalogsByLocale,
+  DefaultSourceLocale,
   FbtTable,
   Gender,
+  InvalidLocale,
+  LoadFailed,
   LocaleState,
+  LocaleTag,
+  Malformed,
+  NotFound,
   Pattern
 } from "./domain/schema.ts"
 export {
@@ -35,30 +42,13 @@ export {
   availableLocaleChain,
   canonicalLocale,
   type FallbackLocales,
+  type FallbackOptions,
   localeFallbackChain,
   localeHierarchy,
-  localeIdentity,
   negotiateLocale,
   parseAcceptLanguage
 } from "./runtime/locale.ts"
-export {
-  type CatalogSource,
-  configure,
-  configuredCatalogs,
-  fallbackOptions,
-  hasCatalog,
-  isRegistered,
-  registerCatalog,
-  type RegistryOptions,
-  resetRegistry,
-  runtime,
-  sourceLocale
-} from "./runtime/registry.ts"
-export {
-  Catalogs,
-  preload,
-  preloadConfigured,
-  preloadWith,
-  unwrapCatalog
-} from "./services/Catalogs.ts"
+export { isPreloaded, runtime } from "./runtime/registry.ts"
+export { Catalogs, preload } from "./services/Catalogs.ts"
 export { I18n } from "./services/I18n.ts"
+export { I18nConfig, type I18nConfigOptions, type I18nSettings } from "./services/I18nConfig.ts"

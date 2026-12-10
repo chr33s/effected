@@ -1,8 +1,7 @@
-import { Component } from "@effect/ui"
-import { Html, HtmlCommand } from "@effect/ui/html"
-import { Schema } from "effect"
+import { Command, Component, UiStruct } from "effect/ui"
+import { Html, HtmlCommand, HtmlSubscription } from "effect/ui/html"
+import { Effect, Predicate, Schema } from "effect"
 import { ensureDoc, setPoint, wordBounds } from "../domain/edit.ts"
-import { toHTML } from "../domain/html.ts"
 import {
   collectTextblocks,
   emptyDoc,
@@ -11,8 +10,7 @@ import {
   locate,
   nodesEqual,
   selectionsEqual,
-  textOf,
-  toJSON
+  textOf
 } from "../domain/node.ts"
 import type { Edit } from "../domain/node.ts"
 import {
@@ -24,33 +22,32 @@ import {
   getAttributes,
   isActive,
   keyAction,
-  plainText,
   selectedText
 } from "../domain/runtime.ts"
 import type { Args, EditorSchema, EditorState, Extension } from "../domain/runtime.ts"
-import { DocSchema, MarkListSchema, SelectionSchema, SnapshotSchema } from "../domain/schema.ts"
+import { DocSchema, EditorStateSchema, SelectionSchema } from "../domain/schema.ts"
 import { StarterKit } from "../extensions/index.ts"
 import { EditorEvents, EditorMessage } from "./messages.ts"
 import { renderDocument } from "./render.ts"
 import type { MarkViewRenderer, NodeViewRenderer } from "./render.ts"
 
 export const EditorModel = Schema.Struct({
-  doc: DocSchema,
-  selection: SelectionSchema,
-  storedMarks: Schema.NullOr(MarkListSchema),
-  undo: Schema.Array(SnapshotSchema),
-  redo: Schema.Array(SnapshotSchema),
+  ...EditorStateSchema.fields,
   focused: Schema.Boolean,
   dragging: Schema.Boolean,
-  href: Schema.String
+  href: Schema.String,
+  /** The selection a cut removes once its clipboard write succeeds. */
+  pendingCut: Schema.NullOr(SelectionSchema)
 })
 
+export type EditorModel = typeof EditorModel.Type
+
 /**
- * `content` is a seed, read in `init` only. Later prop changes do not reset
- * the document, matching Tiptap's constructor option of the same name.
+ * `initialContent` is a seed, read in `init` only. Later prop changes do not
+ * reset the document.
  */
 export const EditorProps = Schema.Struct({
-  content: Schema.optional(DocSchema),
+  initialContent: Schema.optional(DocSchema),
   editable: Schema.optional(Schema.Boolean),
   placeholder: Schema.optional(Schema.String),
   autofocus: Schema.optional(Schema.Boolean),
@@ -58,12 +55,29 @@ export const EditorProps = Schema.Struct({
   ariaLabel: Schema.optional(Schema.String)
 })
 
-type Model = typeof EditorModel.Type
+export type EditorProps = typeof EditorProps.Type
+
+/**
+ * Writes `text` to the system clipboard. The editor issues it for a key
+ * press, so the write starts while the press still has user activation.
+ */
+export const WriteClipboard = Command.make(
+  "WriteClipboard",
+  { args: { text: Schema.String } },
+  ({ text }) =>
+    Effect.tryPromise(() => navigator.clipboard.writeText(text)).pipe(
+      Effect.match({
+        onSuccess: () => EditorMessage.SucceededWriteClipboard({ text }),
+        onFailure: (error) => EditorMessage.FailedWriteClipboard({ reason: error.message })
+      })
+    )
+)
 
 export interface ToolbarItem {
   readonly label: string
   readonly text: string
   readonly command: string
+  /** String args, which the command decodes with its args Schema (`level: "2"` is level 2). */
   readonly args?: Readonly<Record<string, string>>
   readonly active?: string
   readonly activeAttrs?: Readonly<Record<string, string>>
@@ -129,7 +143,7 @@ export const defaultToolbar: ReadonlyArray<ReadonlyArray<ToolbarItem>> = [
 ]
 
 export interface CreateEditorOptions {
-  /** Component name registered with `@effect/ui`. Defaults to `"Editor"`. */
+  /** Component name registered with `effect/ui`. Defaults to `"Editor"`. */
   readonly name?: string
   /** Extensions contributing nodes, marks, commands, shortcuts, and input rules. Defaults to `StarterKit`. */
   readonly extensions?: ReadonlyArray<Extension>
@@ -141,9 +155,9 @@ export interface CreateEditorOptions {
   readonly linkForm?: boolean
   /** CSS class prefix applied to all editor elements. Defaults to `"effected-editor"`. */
   readonly classPrefix?: string
-  /** Custom `@effect/ui` renderers keyed by node type (NodeViews). */
+  /** Custom `effect/ui` renderers keyed by node type (NodeViews). */
   readonly nodeViews?: Readonly<Record<string, NodeViewRenderer>>
-  /** Custom `@effect/ui` renderers keyed by mark type (MarkViews). */
+  /** Custom `effect/ui` renderers keyed by mark type (MarkViews). */
   readonly markViews?: Readonly<Record<string, MarkViewRenderer>>
 }
 
@@ -155,7 +169,7 @@ const browsing = new Set([
   "placeCaret"
 ])
 
-const editorState = (model: Model): EditorState => ({
+const editorState = (model: EditorModel): EditorState => ({
   doc: model.doc,
   selection: model.selection,
   storedMarks: model.storedMarks,
@@ -165,36 +179,23 @@ const editorState = (model: Model): EditorState => ({
 
 const activeLinkHref = (schema: EditorSchema, state: EditorState): string => {
   const href = getAttributes(schema, state, "link").href
-  return typeof href === "string" ? href : ""
+  return Predicate.isString(href) ? href : ""
 }
 
-const withEditor = (model: Model, next: EditorState, schema: EditorSchema): Model => ({
-  ...model,
-  doc: next.doc,
-  selection: next.selection,
-  storedMarks: next.storedMarks,
-  undo: next.undo,
-  redo: next.redo,
-  href: activeLinkHref(schema, next)
-})
+type ModelFields = UiStruct.EvolveFields<EditorModel>
 
-const changedEvent = (doc: Model["doc"], schema: EditorSchema) =>
-  EditorEvents.Changed({
-    json: JSON.stringify(toJSON(doc)),
-    html: toHTML(doc, schema.htmlOptions),
-    text: plainText(doc, schema)
-  })
+/** An `update`'s `$`, or a step built from it, that can change the Model. */
+interface Evolving<S> {
+  readonly model: EditorModel
+  evolve(fields: ModelFields): S
+}
 
-const selectedEvent = (selection: Model["selection"]) =>
-  EditorEvents.Selected({
-    anchorPath: [...selection.anchor.path],
-    anchorOffset: selection.anchor.offset,
-    headPath: [...selection.head.path],
-    headOffset: selection.head.offset
-  })
+interface Emitting<S> {
+  emit(...events: ReadonlyArray<EditorEvents>): S
+}
 
 const toolButton = (
-  h: Html.H<typeof EditorMessage.Type>,
+  h: Html.H<EditorMessage>,
   schema: EditorSchema,
   state: EditorState,
   editable: boolean,
@@ -205,16 +206,16 @@ const toolButton = (
   const enabled = editable && can(schema, state, tool.command, args)
   const pressed =
     tool.active !== undefined && isActive(schema, state, tool.active, tool.activeAttrs ?? {})
-  const command = () =>
-    enabled ? EditorMessage.RequestedCommand({ name: tool.command, args }) : undefined
+  const press = () =>
+    enabled ? EditorMessage.PressedTool({ command: tool.command, args }) : undefined
   const button = h.button
     .attr("type", "button")
     .attr("aria-label", tool.label)
     .attr("title", tool.label)
     .class(`${classPrefix}-tool`, tool.className)
     .disabled(!enabled)
-    .on("pointerdown", command, { preventDefault: true })
-    .on("keydown", ({ key }) => (key === "Enter" || key === " " ? command() : undefined), {
+    .on("pointerdown", press, { preventDefault: true })
+    .on("keydown", ({ key }) => (key === "Enter" || key === " " ? press() : undefined), {
       preventDefault: true
     })
   return (
@@ -223,11 +224,13 @@ const toolButton = (
 }
 
 /**
- * Creates a configured `@effect/ui` rich text editor component.
+ * Creates a configured `effect/ui` rich text editor component.
  *
  * Extensions contribute nodes, marks, commands, shortcuts, and input rules.
  * The component owns the document state and emits `Changed`, `Selected`,
- * `Copied`, `Focused`, and `Blurred` events.
+ * `Copied`, `Focused`, and `Blurred` events. History restore keeps the
+ * document and selection, and drops focus, a drag, a pending cut, and the
+ * undo and redo stacks.
  */
 export const createEditor = (options: CreateEditorOptions = {}) => {
   const name = options.name ?? "Editor"
@@ -257,7 +260,7 @@ export const createEditor = (options: CreateEditorOptions = {}) => {
   }
 
   const attempt = (
-    model: Model,
+    model: EditorModel,
     editable: boolean,
     command: string,
     args: Args
@@ -273,16 +276,29 @@ export const createEditor = (options: CreateEditorOptions = {}) => {
     props: EditorProps,
     model: EditorModel,
     message: EditorMessage,
-    events: EditorEvents
+    events: EditorEvents,
+    // Saved when the Router leaves a history entry: focus and a drag were
+    // only the DOM's, a pending cut waits on a Command that won't run again,
+    // and the undo and redo stacks would put up to twice `historyLimit`
+    // documents in every entry.
+    restore: (model) =>
+      UiStruct.evolve(model, {
+        focused: false,
+        dragging: false,
+        pendingCut: null,
+        undo: [],
+        redo: []
+      })
   }).make({
     init: ($) => {
-      const seed = ensureDoc($.props.content ?? emptyDoc(), schema)
+      const seed = ensureDoc($.props.initialContent ?? emptyDoc(), schema)
       const initial = createState(seed, { schema })
       const base = $.set({
         ...initial,
         focused: false,
         dragging: false,
-        href: activeLinkHref(schema, initial)
+        href: activeLinkHref(schema, initial),
+        pendingCut: null
       })
       return $.props.autofocus === true
         ? base.run(HtmlCommand.focus(Surface, () => Component.noop))
@@ -303,22 +319,21 @@ export const createEditor = (options: CreateEditorOptions = {}) => {
       PastedText: ($, { text }) => {
         const next = attempt($.model, $.props.editable !== false, "insertText", {
           text,
-          paste: "true"
+          paste: true
         })
         return next === null ? $.model : commitEdit($, next)
       },
       PressedPoint: ($, { path, offset, shift }) =>
-        commitSelection($, setPoint(editorState($.model), path, offset, shift, schema), true),
-      PressedNode: ($, { path }) => {
-        const next = attempt($.model, true, "setNodeSelection", { path })
-        return next === null ? $.model : commitEdit($, next, { dragging: false })
-      },
-      MovedPoint: ($, { path, offset }) =>
+        commitSelection($, setPoint(editorState($.model), path, offset, shift, schema), {
+          dragging: true
+        }),
+      EnteredPoint: ($, { path, offset }) =>
         $.model.dragging
           ? commitSelection($, setPoint(editorState($.model), path, offset, true, schema))
           : $.model,
       ReleasedPointer: ($) => $.evolve({ dragging: false }),
-      PressedWord: ($, { path, offset }) => {
+      CancelledPointer: ($) => $.evolve({ dragging: false }),
+      DoubleClickedChar: ($, { path, offset }) => {
         const here = locate(collectTextblocks($.model.doc, schema.isTextblock), { path, offset })
         if (here === undefined) {
           return $.model
@@ -333,7 +348,7 @@ export const createEditor = (options: CreateEditorOptions = {}) => {
           }
         })
       },
-      PressedBlock: ($, { path }) => {
+      DoubleClickedBlockTail: ($, { path }) => {
         const here = locate(collectTextblocks($.model.doc, schema.isTextblock), { path, offset: 0 })
         if (here === undefined) {
           return $.model
@@ -347,39 +362,68 @@ export const createEditor = (options: CreateEditorOptions = {}) => {
           }
         })
       },
+      PressedNode: ($, { path }) => {
+        const next = attempt($.model, true, "setNodeSelection", { path })
+        return next === null ? $.model : commitEdit($, next, { dragging: false })
+      },
       DroppedContent: ($, { content }) => {
         const next = attempt($.model, $.props.editable !== false, "insertContent", { content })
         return next === null ? $.model : commitEdit($, next)
       },
       FocusedSurface: ($) => $.evolve({ focused: true }).emit(EditorEvents.Focused()),
       BlurredSurface: ($) => $.evolve({ focused: false }).emit(EditorEvents.Blurred()),
-      RequestedCommand: ($, { name: command, args }) => {
+      PressedTool: ($, { command, args }) => {
         const next = attempt($.model, $.props.editable !== false, command, args)
         return next === null
           ? $.model
           : commitEdit($, next).run(HtmlCommand.focus(Surface, () => Component.noop))
       },
+      UpdatedHref: ($, { href }) => $.evolve({ href }),
+      SubmittedLinkForm: ($) => {
+        const next = attempt($.model, $.props.editable !== false, "setLink", {
+          href: $.model.href
+        })
+        return next === null
+          ? $.model
+          : commitEdit($, next).run(HtmlCommand.focus(Surface, () => Component.noop))
+      },
       RequestedCopy: ($) => {
-        const copied = selectedText(schema, editorState($.model))
-        return copied === "" ? $.model : $.emit(EditorEvents.Copied({ text: copied }))
+        const text = selectedText(schema, editorState($.model))
+        return text === "" ? $.model : $.run(WriteClipboard.make({ text }))
       },
       RequestedCut: ($) => {
-        const copied = selectedText(schema, editorState($.model))
-        if (copied === "") {
+        const text = selectedText(schema, editorState($.model))
+        if (text === "") {
           return $.model
         }
-        const next =
-          $.props.editable !== false ? attempt($.model, true, "deleteSelection", {}) : null
-        if (next === null) {
-          return $.emit(EditorEvents.Copied({ text: copied }))
-        }
-        const step = $.set(withEditor($.model, next, schema)).emit(
-          EditorEvents.Copied({ text: copied })
-        )
-        return !nodesEqual($.model.doc, next.doc) ? step.emit(changedEvent(next.doc, schema)) : step
+        // Read-only: a cut copies. Otherwise the selection goes once the
+        // clipboard holds it, so a failed write loses nothing.
+        return $.props.editable === false
+          ? $.run(WriteClipboard.make({ text }))
+          : $.evolve({ pendingCut: $.model.selection }).run(WriteClipboard.make({ text }))
       },
-      UpdatedHref: ($, { href }) => $.evolve({ href })
+      SucceededWriteClipboard: ($, { text }) => {
+        const copied = $.emit(EditorEvents.Copied({ text }))
+        const cut = $.model.pendingCut
+        if (cut === null) {
+          return copied
+        }
+        const cleared = copied.evolve({ pendingCut: null })
+        // A selection that moved since the cut was asked for stays.
+        const next =
+          selectionsEqual(cut, $.model.selection) && $.props.editable !== false
+            ? attempt($.model, true, "deleteSelection", {})
+            : null
+        return next === null ? cleared : commitEdit(cleared, next)
+      },
+      FailedWriteClipboard: ($) => $.evolve({ pendingCut: null })
     },
+    subscriptions: ({ model }) => [
+      // A drag ends wherever the pointer is released, not only over the surface.
+      model.dragging && HtmlSubscription.onDocument("pointerup", EditorMessage.ReleasedPointer()),
+      model.dragging &&
+        HtmlSubscription.onDocument("pointercancel", EditorMessage.CancelledPointer())
+    ],
     view: (h, model) => {
       const state = editorState(model)
       const editable = h.props.editable !== false
@@ -411,13 +455,7 @@ export const createEditor = (options: CreateEditorOptions = {}) => {
                         .class(`${classPrefix}-link-form`)
                         .on(
                           "submit",
-                          () =>
-                            editable
-                              ? EditorMessage.RequestedCommand({
-                                  name: "setLink",
-                                  args: { href: model.href }
-                                })
-                              : undefined,
+                          () => (editable ? EditorMessage.SubmittedLinkForm() : undefined),
                           { preventDefault: true }
                         )
                         .children(
@@ -499,8 +537,6 @@ export const createEditor = (options: CreateEditorOptions = {}) => {
               const dropped = data["text/html"] ?? data["text/plain"] ?? ""
               return dropped === "" ? undefined : EditorMessage.DroppedContent({ content: dropped })
             })
-            .on("pointerup", EditorMessage.ReleasedPointer())
-            .on("pointercancel", EditorMessage.ReleasedPointer())
             .on("focus", EditorMessage.FocusedSurface())
             .on("blur", EditorMessage.BlurredSurface())
             .children(
@@ -520,47 +556,46 @@ export const createEditor = (options: CreateEditorOptions = {}) => {
     }
   })
 
-  type Emittable<S> = { emit: (event: typeof EditorEvents.Type) => S }
-
-  function commitEdit<S extends Emittable<S>>(
-    $: {
-      readonly model: Model
-      set: (model: Model) => S
-    },
+  /** Applies a command's result and reports a document change or a moved selection. */
+  function commitEdit<S extends Emitting<S>>(
+    $: Evolving<S>,
     next: EditorState,
-    opts?: { readonly dragging?: boolean }
+    extra: ModelFields = {}
   ): S {
-    const model =
-      opts?.dragging === undefined
-        ? withEditor($.model, next, schema)
-        : { ...withEditor($.model, next, schema), dragging: opts.dragging }
-    const step = $.set(model)
+    const step = $.evolve({
+      doc: next.doc,
+      selection: next.selection,
+      storedMarks: next.storedMarks,
+      undo: next.undo,
+      redo: next.redo,
+      href: activeLinkHref(schema, next),
+      ...extra
+    })
     if (!nodesEqual($.model.doc, next.doc)) {
-      return step.emit(changedEvent(next.doc, schema))
+      return step.emit(EditorEvents.Changed({ doc: next.doc }))
     }
     if (!selectionsEqual($.model.selection, next.selection)) {
-      return step.emit(selectedEvent(next.selection))
+      return step.emit(EditorEvents.Selected({ selection: next.selection }))
     }
     return step
   }
 
-  function commitSelection<S extends Emittable<S>>(
-    $: {
-      readonly model: Model
-      evolve: (patch: Partial<Model>) => S
-    },
+  /** Moves the selection, outside history, and reports it when it moved. */
+  function commitSelection<S extends Emitting<S>>(
+    $: Evolving<S>,
     next: Edit,
-    dragging?: boolean
+    extra: ModelFields = {}
   ): S {
-    const nextState = { ...editorState($.model), ...next }
-    const href = activeLinkHref(schema, nextState)
-    const step =
-      dragging === undefined
-        ? $.evolve({ selection: next.selection, storedMarks: next.storedMarks, href })
-        : $.evolve({ selection: next.selection, storedMarks: next.storedMarks, href, dragging })
-    return !selectionsEqual($.model.selection, next.selection)
-      ? step.emit(selectedEvent(next.selection))
-      : step
+    const href = activeLinkHref(schema, { ...editorState($.model), ...next })
+    const step = $.evolve({
+      selection: next.selection,
+      storedMarks: next.storedMarks,
+      href,
+      ...extra
+    })
+    return selectionsEqual($.model.selection, next.selection)
+      ? step
+      : step.emit(EditorEvents.Selected({ selection: next.selection }))
   }
 }
 

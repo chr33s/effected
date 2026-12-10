@@ -2,16 +2,7 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "noEmit": true,
-    "types": ["node"],
-    "plugins": [
-      {
-        "name": "@effect/language-service",
-        "diagnosticSeverity": {
-          "experimentalApiUsage": "off",
-          "unstableApiUsage": "off"
-        }
-      }
-    ]
+    "types": ["node"]
   },
   "include": ["src", "test"]
 }

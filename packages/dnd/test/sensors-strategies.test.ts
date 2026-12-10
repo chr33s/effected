@@ -102,6 +102,64 @@ describe("sensors and activation constraints", () => {
       { overIndex: 1, containerId: "doing" }
     )
   })
+
+  it("swaps left and right in a right-to-left list and stops at either end", () => {
+    const horizontal = { activeIndex: 1, overIndex: 1, rects: [], count: 3 } as const
+    assert.deepEqual(
+      sortableKeyboardCoordinates({ ...horizontal, key: "ArrowLeft", axis: "horizontal" }),
+      { overIndex: 0 }
+    )
+    assert.deepEqual(
+      sortableKeyboardCoordinates({
+        ...horizontal,
+        key: "ArrowLeft",
+        axis: "horizontal",
+        rtl: true
+      }),
+      { overIndex: 2 }
+    )
+    assert.deepEqual(
+      sortableKeyboardCoordinates({ ...horizontal, key: "Home", axis: "horizontal" }),
+      { overIndex: 0 }
+    )
+    // No wrap past the end, and keys of the other axis don't move.
+    assert.deepEqual(
+      sortableKeyboardCoordinates({
+        ...horizontal,
+        overIndex: 2,
+        key: "ArrowRight",
+        axis: "horizontal"
+      }),
+      { overIndex: 2 }
+    )
+    assert.equal(
+      sortableKeyboardCoordinates({ ...horizontal, key: "ArrowDown", axis: "horizontal" }),
+      undefined
+    )
+    assert.deepEqual(sortableKeyboardCoordinates({ ...horizontal, key: "ArrowUp", axis: "both" }), {
+      overIndex: 0
+    })
+
+    const columns = {
+      activeIndex: 0,
+      overIndex: 0,
+      rects: [],
+      axis: "vertical",
+      containerId: "doing",
+      containerIds: ["todo", "doing", "done"]
+    } as const
+    assert.deepEqual(
+      multiContainerKeyboardCoordinates({ ...columns, key: "ArrowLeft", rtl: true }),
+      {
+        overIndex: 0,
+        containerId: "done"
+      }
+    )
+    assert.equal(
+      multiContainerKeyboardCoordinates({ ...columns, containerId: "done", key: "ArrowRight" }),
+      undefined
+    )
+  })
 })
 
 describe("sorting strategies", () => {

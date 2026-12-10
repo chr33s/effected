@@ -1,75 +1,84 @@
-import { UiSchema } from "@effect/ui"
+import { UiSchema } from "effect/ui"
 import { Schema } from "effect"
-import { DndItemSchema, SlotSchema } from "../domain/schema.ts"
+import { SlotSchema } from "../domain/schema.ts"
 
 export const SortableMessage = UiSchema.TaggedEnum({
-  Pressed: {
-    index: Schema.Finite,
+  PressedItem: {
+    id: Schema.String,
     x: Schema.Finite,
     y: Schema.Finite,
-    pointerType: Schema.optional(Schema.String),
-    timeStamp: Schema.optional(Schema.Finite),
-    selectedIds: Schema.optional(Schema.Array(Schema.String))
+    pointerType: Schema.String
   },
-  Moved: {
-    x: Schema.Finite,
-    y: Schema.Finite,
-    timeStamp: Schema.optional(Schema.Finite)
-  },
-  Released: {},
-  Cancelled: {},
-  Picked: {
-    index: Schema.Finite,
-    selectedIds: Schema.optional(Schema.Array(Schema.String))
-  },
-  Nudged: { delta: Schema.Finite },
-  Jumped: { over: Schema.Finite },
-  DelayElapsed: { epoch: Schema.Finite },
-  AutoScrollTick: { deltaMs: Schema.Finite },
-  Scrolled: { scrollLeft: Schema.Finite, scrollTop: Schema.Finite },
-  Measured: {
+  MovedPointer: { x: Schema.Finite, y: Schema.Finite },
+  ReleasedPointer: {},
+  CancelledPointer: {},
+  PressedKey: { id: Schema.String, key: Schema.String },
+  PressedEscape: {},
+  ElapsedActivationDelay: { epoch: Schema.Finite },
+  TickedFrame: { deltaMs: Schema.Finite },
+  ScrolledList: { scrollLeft: Schema.Finite, scrollTop: Schema.Finite },
+  CompletedMeasureItem: {
     epoch: Schema.Finite,
     index: Schema.Finite,
     rect: Schema.NullOr(SlotSchema)
   },
-  MeasuredList: {
+  CompletedMeasureList: {
     epoch: Schema.Finite,
     rect: Schema.NullOr(SlotSchema)
   },
-  Settled: { generation: Schema.Finite },
-  ChangedMotion: { reduce: Schema.Boolean },
-  Ignored: {}
+  CompletedWaitForAnimations: { generation: Schema.Finite },
+  ChangedMotionPreference: { reduce: Schema.Boolean },
+  ChangedProps: {}
 })
 
+/**
+ * What a `Sortable` emits.
+ *
+ * - `HeldItem`: a pointer pressed an item, and the drag waits for its
+ *   activation constraint.
+ * - `AbortedDrag`: a held item was let go, moved past its tolerance, or
+ *   refused by `onBeforeDragStart`, before the drag started.
+ * - `StartedDrag`, `MovedOver`, `Dropped`, `CancelledDrag`: the drag's
+ *   lifecycle. `Dropped` reports every drop, even one that leaves the order
+ *   as it was.
+ * - `Reordered`: asks the parent, which owns `items`, to move the rows at
+ *   `indices` so the dragged row at `from` ends up at `to`. `indices` is
+ *   `[from]` for one row and the selected rows, sorted, for several. Apply it
+ *   with `reorderMultiple(items, indices, from, to)`. Emitted only when the
+ *   order changes.
+ */
 export const SortableEvents = UiSchema.TaggedEnum({
-  DragPending: {
+  HeldItem: {
     id: Schema.String,
     index: Schema.Finite,
     sensor: Schema.String
   },
-  DragAborted: {
+  AbortedDrag: {
     id: Schema.String,
     index: Schema.Finite,
     reason: Schema.Literals(["tolerance", "released", "beforeDragStart"])
   },
-  DragStarted: {
+  StartedDrag: {
     id: Schema.String,
     index: Schema.Finite,
     input: Schema.Literals(["pointer", "keyboard"])
   },
-  DragMoved: {
+  MovedOver: {
     id: Schema.String,
     from: Schema.Finite,
     over: Schema.Finite
   },
-  DragEnded: {
-    items: Schema.Array(DndItemSchema),
+  Dropped: {
     id: Schema.String,
     from: Schema.Finite,
-    to: Schema.Finite,
-    moved: Schema.Boolean
+    to: Schema.Finite
   },
-  DragCancelled: {
+  Reordered: {
+    from: Schema.Finite,
+    to: Schema.Finite,
+    indices: Schema.Array(Schema.Finite)
+  },
+  CancelledDrag: {
     id: Schema.String,
     index: Schema.Finite
   }

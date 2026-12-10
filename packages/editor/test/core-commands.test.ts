@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
-import { HtmlLocator, HtmlScene } from "@effect/ui/html/testing"
-import { Effect } from "effect"
+import { HtmlLocator, HtmlScene } from "effect/ui/html/testing"
+import { Effect, Result } from "effect"
 import {
   Bold,
   Decoration,
@@ -40,6 +40,8 @@ import type { EditorPlugin } from "../src/index.ts"
 
 const schema = buildSchema(StarterKit)
 
+const parseHTML = (...args: Parameters<typeof fromHTML>) => Result.getOrThrow(fromHTML(...args))
+
 describe("HTML parsing (fromHTML)", () => {
   it("parses headings, paragraphs, marks, lists, quotes, code blocks, and hr", () => {
     const html = [
@@ -52,7 +54,7 @@ describe("HTML parsing (fromHTML)", () => {
       "<script>alert(1)</script>"
     ].join("")
 
-    const parsed = fromHTML(html)
+    const parsed = parseHTML(html)
     assert.equal(parsed.content.length, 6)
     assert.equal(
       toHTML(parsed),
@@ -65,11 +67,11 @@ describe("HTML parsing (fromHTML)", () => {
         "<hr>"
       ].join("\n")
     )
-    assert.equal(plainText(fromHTML("<p>Hi</p>")), "Hi")
+    assert.equal(plainText(parseHTML("<p>Hi</p>")), "Hi")
   })
 
   it("drops unsafe hrefs and supports custom parseHTML rules", () => {
-    const safe = fromHTML('<p><a href="javascript:alert(1)">bad</a></p>')
+    const safe = parseHTML('<p><a href="javascript:alert(1)">bad</a></p>')
     assert.equal(toHTML(safe), "<p>bad</p>")
 
     const Highlight = Mark.define({
@@ -78,12 +80,12 @@ describe("HTML parsing (fromHTML)", () => {
       renderHTML: (_m, inner) => `<mark>${inner}</mark>`
     })
     const custom = buildSchema([...StarterKit, Highlight])
-    const parsed = fromHTML("<p><mark>glow</mark></p>", custom.parseHTMLOptions)
+    const parsed = parseHTML("<p><mark>glow</mark></p>", custom.parseHTMLOptions)
     assert.equal(toHTML(parsed, custom.htmlOptions), "<p><mark>glow</mark></p>")
   })
 
   it("handles malformed numeric entities safely without double-decoding", () => {
-    const parsed = fromHTML("<p>&#99999999; &#x110000; &amp;#60; &#65;</p>")
+    const parsed = parseHTML("<p>&#99999999; &#x110000; &amp;#60; &#65;</p>")
     assert.equal(plainText(parsed), "&#99999999; &#x110000; &#60; A")
   })
 })
@@ -389,7 +391,7 @@ describe("Editor component: decorations, nodeViews, drop, and node selection", (
 
     Effect.gen(function* () {
       const s = yield* HtmlScene.make(CustomEditor, {
-        content: doc(paragraph(text("Hi")))
+        initialContent: doc(paragraph(text("Hi")))
       })
       const textbox = HtmlLocator.role("textbox", { name: "Editor" })
       s.expect(textbox).toHaveText("!Hi")
@@ -399,22 +401,13 @@ describe("Editor component: decorations, nodeViews, drop, and node selection", (
   it("handles dropping external text onto the editor surface", () => {
     Effect.gen(function* () {
       const s = yield* HtmlScene.make(Editor, {
-        content: doc(paragraph(text("Hello ")))
+        initialContent: doc(paragraph(text("Hello ")))
       })
       const textbox = HtmlLocator.role("textbox", { name: "Editor" })
       s.drop(textbox, { data: { "text/plain": "world" } })
         .expect(textbox)
         .toHaveText("Hello world")
-        .emitted(
-          EditorEvents.Changed({
-            json: JSON.stringify({
-              type: "doc",
-              content: [{ type: "paragraph", content: [{ type: "text", text: "Hello world" }] }]
-            }),
-            html: "<p>Hello world</p>",
-            text: "Hello world"
-          })
-        )
+        .emitted(EditorEvents.Changed({ doc: doc(paragraph(text("Hello world"))) }))
     }).pipe(Effect.scoped, Effect.runSync)
   })
 })
