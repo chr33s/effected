@@ -2,7 +2,8 @@ import { describe, it } from "node:test"
 import { UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { HtmlPlay } from "effect/ui/html/testing"
-import { Effect, Schema } from "effect"
+import { Schema } from "effect"
+import type { Effect } from "effect"
 import { I18n, LocaleKey, LocaleProviderMessage, runtime } from "../src/index.ts"
 import type { Catalogs, FbteeRuntime } from "../src/index.ts"
 import { App } from "./fixtures/App.ts"
@@ -58,7 +59,5 @@ describe("types", () => {
 // I18n has no default, so it shows up in the requirements.
 // @ts-expect-error I18n is required
 // @effect-diagnostics-next-line missingEffectContext:off
-const _needsI18n: Effect.Effect<FbteeRuntime> = Effect.gen(function* () {
-  return yield* I18n
-})
+const _needsI18n: Effect.Effect<FbteeRuntime> = I18n
 void _needsI18n
