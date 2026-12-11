@@ -215,7 +215,13 @@ describe("state stores", () => {
         return { report, contended: contended._tag }
       }).pipe(Effect.provide(renewalLayer(gate.client, watched.store)))
     )
-    assert.deepEqual(outcome.report, { created: 1, updated: 0, deleted: 0 })
+    assert.deepEqual(outcome.report, {
+      created: 1,
+      updated: 0,
+      deleted: 0,
+      drifted: [],
+      deployed: 0
+    })
     assert.equal(outcome.contended, "@chr33s/effected-cf/StateLocked")
   })
 
@@ -298,7 +304,7 @@ describe("state stores", () => {
         return yield* Fiber.join(apply)
       }).pipe(Effect.provide(renewalLayer(gate.client, store)))
     )
-    assert.deepEqual(report, { created: 1, updated: 0, deleted: 0 })
+    assert.deepEqual(report, { created: 1, updated: 0, deleted: 0, drifted: [], deployed: 0 })
     assert.equal(failures, 1)
   })
 
@@ -384,7 +390,7 @@ describe("state stores", () => {
         Effect.provide(Layer.mergeAll(files(cwd), Layer.mergeAll(account(api.client), stage)))
       )
     )
-    assert.deepEqual(report, { created: 0, updated: 0, deleted: 0 })
+    assert.deepEqual(report, { created: 0, updated: 0, deleted: 0, drifted: [], deployed: 0 })
     const recovered = await Effect.runPromise((await fileStore(cwd)).read(key))
     assert.equal(recovered.resources[0]?.pending, undefined)
     assert.equal(recovered.resources[0]?.cloudflareId, "shop-uploads-staging")
@@ -548,7 +554,7 @@ describe("state stores", () => {
         )
       )
     )
-    assert.deepEqual(report, { created: 0, updated: 0, deleted: 0 })
+    assert.deepEqual(report, { created: 0, updated: 0, deleted: 0, drifted: [], deployed: 0 })
     assert.equal(api.databases.has("d1-shop-state-staging"), true)
     assert.deepEqual((await Effect.runPromise((await fileStore(cwd)).read(key))).resources, [])
   })
@@ -700,20 +706,26 @@ describe("D1 state store", () => {
     const plan = await Effect.runPromise(
       runStack(program, { cwd, mode: "plan" }).pipe(Effect.provide(layer))
     )
-    assert.deepEqual(plan.report, { created: 2, updated: 0, deleted: 0 })
+    assert.deepEqual(plan.report, { created: 2, updated: 0, deleted: 0, drifted: [], deployed: 0 })
     assert.equal(d1.databases.size, 0)
 
     const applied = await Effect.runPromise(
       runStack(program, { cwd, mode: "apply" }).pipe(Effect.provide(layer))
     )
-    assert.deepEqual(applied.report, { created: 2, updated: 0, deleted: 0 })
+    assert.deepEqual(applied.report, {
+      created: 2,
+      updated: 0,
+      deleted: 0,
+      drifted: [],
+      deployed: 0
+    })
     assert.deepEqual([...d1.databases.keys()], ["effected-cf-state"])
     await assert.rejects(() => readFile(path.join(cwd, ".effected-cf", "shop", "staging.json")))
 
     const again = await Effect.runPromise(
       runStack(program, { cwd, mode: "apply" }).pipe(Effect.provide(layer))
     )
-    assert.deepEqual(again.report, { created: 0, updated: 0, deleted: 0 })
+    assert.deepEqual(again.report, { created: 0, updated: 0, deleted: 0, drifted: [], deployed: 0 })
 
     const config = await readFile(path.join(cwd, "cloudflare.config.ts"), "utf8")
     const otherCwd = await tempDir()
@@ -820,7 +832,8 @@ describe("D1 state store", () => {
         Effect.provide(Layer.mergeAll(target, NodeServices.layer))
       )
     )
-    assert.equal(copied, 2)
+    // Two account resources and the Worker.
+    assert.equal(copied, 3)
     const again = await Effect.runPromise(
       importState(FileStateStore.layer(cwd), key).pipe(
         Effect.provide(Layer.mergeAll(target, NodeServices.layer)),
@@ -834,6 +847,6 @@ describe("D1 state store", () => {
         Effect.provide(Layer.mergeAll(target, NodeServices.layer, stage))
       )
     )
-    assert.deepEqual(plan.report, { created: 0, updated: 0, deleted: 0 })
+    assert.deepEqual(plan.report, { created: 0, updated: 0, deleted: 0, drifted: [], deployed: 0 })
   })
 })

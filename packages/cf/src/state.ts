@@ -4,7 +4,14 @@ import { NoState, StateConflict, StateError } from "./errors.ts"
 import { StateStore, randomId } from "./state-model.ts"
 import type { StageKey } from "./state-model.ts"
 
-export { ClaimedName, StateResource, StateStore, checkKey, sortResources } from "./state-model.ts"
+export {
+  ClaimedName,
+  RecordedDeployment,
+  StateResource,
+  StateStore,
+  checkKey,
+  sortResources
+} from "./state-model.ts"
 export type { StageKey, StateSnapshot, StateStoreApi } from "./state-model.ts"
 
 /** Removes the apply lock for an app and stage, whoever holds it. */

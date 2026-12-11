@@ -1,15 +1,17 @@
 import { Context, Effect, Ref } from "effect"
-import type { Duration } from "effect"
 import { canonicalProps, resourceKey } from "./canonical.ts"
-import { writeWorkerConfigs } from "./config.ts"
+import {
+  checkConfigTargets,
+  lockDirectories,
+  workerDirectory,
+  writeWorkerConfigs
+} from "./config.ts"
 import { DuplicateDeclaration } from "./errors.ts"
-import { checkStack, reconcile } from "./reconcile.ts"
+import { checkDeclarations, checkWrittenClasses, reconcile } from "./reconcile.ts"
 import type { ReconcileOptions, ReconcileReport } from "./reconcile.ts"
 import type { Resource, ResourceKind } from "./resource.ts"
 import { Stage } from "./stage.ts"
-import { StateStore, checkKey } from "./state-model.ts"
-
-type Mutable<T> = { -readonly [K in keyof T]: T[K] }
+import { StateStore, accountIds, checkKey, randomId } from "./state-model.ts"
 
 const sameDeclaration = <Kind extends ResourceKind, Props>(
   stored: Resource,
@@ -34,14 +36,8 @@ export interface StackResult<A> {
   readonly report: ReconcileReport
 }
 
-export interface RunStackOptions {
-  /** Defaults to `plan`, which writes nothing. */
-  readonly mode?: "plan" | "apply"
-  /** Where `cloudflare.config.ts` is written. Defaults to `.`. */
-  readonly cwd?: string
-  /** Apply lock lifetime, such as `"5 minutes"`. 1 second to 24 hours, default 5 minutes. */
-  readonly lockTtl?: Duration.Input
-}
+/** `reconcile`'s options, with `mode` defaulting to `plan` and `cwd` to `.`. */
+export type RunStackOptions = Partial<ReconcileOptions>
 
 const collect = Effect.fnUntraced(function* <A, E, R>(
   stack: Effect.Effect<A, E, R | Stage | Registry>
@@ -82,13 +78,8 @@ export const runStack = Effect.fn("effected-cf/runStack")(function* <A, E, R>(
 ) {
   const stage = yield* Stage
   const { result, resources } = yield* collect(stack)
-  const reconcileOptions: Mutable<ReconcileOptions> = {
-    mode: options?.mode ?? "plan",
-    cwd: options?.cwd ?? "."
-  }
-  if (options?.lockTtl !== undefined) {
-    reconcileOptions.lockTtl = options.lockTtl
-  }
+  const { mode = "plan", cwd = ".", ...rest } = options ?? {}
+  const reconcileOptions: ReconcileOptions = { ...rest, mode, cwd }
   const report = yield* reconcile(
     resources,
     { app: stage.app, stage: stage.name },
@@ -97,21 +88,36 @@ export const runStack = Effect.fn("effected-cf/runStack")(function* <A, E, R>(
   return { result, resources, report }
 })
 
-/** Writes `cloudflare.config.ts` from state without calling Cloudflare. */
+/**
+ * Writes each Worker's `cloudflare.config.ts` from state without changing it or calling
+ * Cloudflare. Holds each Worker directory's lock while it writes, and fails with `StateLocked`
+ * while an apply, of any stage, holds one. Returns the files, relative to `cwd`.
+ */
 export const writeConfig = Effect.fn("effected-cf/writeConfig")(function* <A, E, R>(
   stack: Effect.Effect<A, E, R | Stage | Registry>,
-  options?: { readonly cwd?: string }
+  options?: {
+    readonly cwd?: string
+    /** As for apply: lets a config stop exporting a Durable Object class state recorded. */
+    readonly deleteDurableObjects?: ReconcileOptions["deleteDurableObjects"]
+  }
 ) {
   const stage = yield* Stage
   const key = { app: stage.app, stage: stage.name }
+  const cwd = options?.cwd ?? "."
   yield* checkKey(key)
   const { resources } = yield* collect(stack)
-  const declared = yield* checkStack(resources)
+  const { declared, layout } = yield* checkDeclarations(resources)
+  yield* checkConfigTargets(cwd, layout)
+  // No state lock, so a lock this stage holds is a running apply's: never reclaim it.
+  yield* lockDirectories(cwd, layout.workers.map(workerDirectory), {
+    app: key.app,
+    stage: key.stage,
+    owner: yield* randomId,
+    kind: "write",
+    ttlMillis: 10 * 60 * 1000
+  })
   const state = yield* StateStore.use((store) => store.read(key))
-  const ids = new Map(
-    state.resources
-      .filter((entry) => entry.pending !== true)
-      .map((entry) => [resourceKey(entry), entry.cloudflareId])
-  )
-  return yield* writeWorkerConfigs(options?.cwd ?? ".", declared, ids)
-})
+  yield* checkWrittenClasses(layout, state, options?.deleteDurableObjects)
+  const configs = yield* writeWorkerConfigs(cwd, declared, accountIds(state.resources), layout)
+  return configs.all.map((config) => config.file)
+}, Effect.scoped)

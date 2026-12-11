@@ -88,6 +88,22 @@ export class AccountOperationFailed extends Schema.TaggedError<
   }
 }
 
+export const workerOperations = ["read", "update", "delete", "build", "deploy"] as const
+export type WorkerOperation = (typeof workerOperations)[number]
+
+/** A response could not be decoded. */
+export class UnexpectedResponse extends Schema.TaggedError<
+  UnexpectedResponse,
+  { readonly brand: unique symbol }
+>("@chr33s/effected-cf/UnexpectedResponse")("UnexpectedResponse", {
+  subject: Schema.String,
+  cause: Schema.Defect()
+}) {
+  override get message(): string {
+    return `${this.subject} could not be read: ${describe(this.cause)}`
+  }
+}
+
 /** A file system call failed. */
 export class Io extends Schema.TaggedError<Io, { readonly brand: unique symbol }>(
   "@chr33s/effected-cf/Io"
@@ -98,6 +114,47 @@ export class Io extends Schema.TaggedError<Io, { readonly brand: unique symbol }
     return describe(this.cause)
   }
 }
+
+/** A `cf` command did not succeed. `output` is the end of what it printed. */
+export class CommandFailed extends Schema.TaggedError<
+  CommandFailed,
+  { readonly brand: unique symbol }
+>("@chr33s/effected-cf/CommandFailed")("CommandFailed", {
+  command: Schema.String,
+  /** `false` when the command could not be started. */
+  started: Schema.Boolean,
+  /** Absent when the command did not exit normally, or never started. */
+  exitCode: Schema.optional(Schema.Finite),
+  output: Schema.String
+}) {
+  override get message(): string {
+    const status = !this.started
+      ? "could not run"
+      : this.exitCode === undefined
+        ? "failed while running"
+        : `exited with code ${this.exitCode}`
+    return `${this.command} ${status}${this.output === "" ? "" : `: ${this.output}`}`
+  }
+}
+
+export class WorkerOperationFailed extends Schema.TaggedError<
+  WorkerOperationFailed,
+  { readonly brand: unique symbol }
+>()("@chr33s/effected-cf/WorkerOperationFailed", {
+  logicalName: Schema.String,
+  operation: Schema.Literals(workerOperations),
+  reason: Schema.Union([ApiError, UnexpectedResponse, ImmutableProp, CommandFailed, Io])
+}) {
+  override get message(): string {
+    return `${this.operation} worker ${this.logicalName}: ${this.reason.message}`
+  }
+}
+
+export const workerFailed = (
+  worker: { readonly logicalName: string },
+  operation: WorkerOperation,
+  reason: WorkerOperationFailed["reason"]
+) => new WorkerOperationFailed({ logicalName: worker.logicalName, operation, reason })
 
 /** Stored state could not be decoded, or state could not be encoded. */
 export class Malformed extends Schema.TaggedError<Malformed, { readonly brand: unique symbol }>(
@@ -191,6 +248,23 @@ export class ResourceRejected extends Schema.TaggedError<
   message: Schema.String
 }) {}
 
+/** A Worker is declared with `deploy: "apply"`, but no `Deployer` layer is provided. */
+export class MissingDeployer extends Schema.TaggedError<
+  MissingDeployer,
+  { readonly brand: unique symbol }
+>()("@chr33s/effected-cf/MissingDeployer", {
+  message: Schema.String
+}) {}
+
+/** The stack declares or records Workers, but no `WorkerScripts` layer is provided. */
+export class MissingWorkerScripts extends Schema.TaggedError<
+  MissingWorkerScripts,
+  { readonly brand: unique symbol }
+>()("@chr33s/effected-cf/MissingWorkerScripts", {
+  message: Schema.String
+}) {}
+
+/** Two Workers would write `cloudflare.config.ts` to the same directory. */
 export class MultipleWorkers extends Schema.TaggedError<
   MultipleWorkers,
   { readonly brand: unique symbol }

@@ -114,6 +114,35 @@ export interface CloudflareApi {
       ) => Settled
     }
   }
+  readonly durableObjects: {
+    readonly namespaces: {
+      readonly list: (
+        params: AccountParams,
+        options?: RequestOptions
+      ) => AsyncIterable<{ readonly class?: string; readonly script?: string }>
+    }
+  }
+  readonly workers: {
+    readonly scripts: {
+      /**
+       * Without `force`, Cloudflare refuses while other Workers reference the script, or while
+       * it implements Durable Objects. With it, those namespaces are deleted too.
+       */
+      readonly delete: (
+        scriptName: string,
+        params: AccountParams & { readonly force?: boolean },
+        options?: RequestOptions
+      ) => Settled
+      readonly deployments: {
+        /** Awaited, this is the first page. Its `result` holds `deployments`, newest first. */
+        readonly list: (
+          scriptName: string,
+          params: AccountParams,
+          options?: RequestOptions
+        ) => PromiseLike<{ readonly result?: unknown }>
+      }
+    }
+  }
 }
 // oxlint-enable quality/no-unknown-returns
 
@@ -124,14 +153,27 @@ export interface CloudflareClientConfigOptions {
   readonly accountIdKey?: string
 }
 
-/** The API client and account that `Account` and `D1StateStore` call. */
+/** The API client and account that `Account`, `WorkerScripts`, `D1StateStore`, and `Deployer` use. */
 export class CloudflareClient extends Context.Service<
   CloudflareClient,
-  { readonly api: CloudflareApi; readonly accountId: string }
+  {
+    readonly api: CloudflareApi
+    readonly accountId: string
+    /**
+     * Passed to `cf` by `Deployer.layerCli`. Without it, `cf` uses `CLOUDFLARE_API_TOKEN` from
+     * the environment if set, or else its own login.
+     */
+    readonly apiToken?: Redacted.Redacted<string>
+  }
 >()("@chr33s/effected-cf/CloudflareClient") {
   /** Uses `api` as given, such as `new Cloudflare({ apiToken })` or a fake in tests. */
-  static layer(api: CloudflareApi, accountId: string) {
-    return Layer.succeed(CloudflareClient, CloudflareClient.of({ api, accountId }))
+  static layer(api: CloudflareApi, accountId: string, apiToken?: Redacted.Redacted<string>) {
+    return Layer.succeed(
+      CloudflareClient,
+      CloudflareClient.of(
+        apiToken === undefined ? { api, accountId } : { api, accountId, apiToken }
+      )
+    )
   }
 
   /** Reads `CLOUDFLARE_API_TOKEN` (redacted) and `CLOUDFLARE_ACCOUNT_ID` from config. */
@@ -146,7 +188,11 @@ export class CloudflareClient extends Context.Service<
         const accountId = yield* Config.NonEmptyString(
           options?.accountIdKey ?? "CLOUDFLARE_ACCOUNT_ID"
         )
-        return CloudflareClient.of({ api: makeClient(Redacted.value(apiToken)), accountId })
+        return CloudflareClient.of({
+          api: makeClient(Redacted.value(apiToken)),
+          accountId,
+          apiToken
+        })
       })
     )
   }
@@ -174,4 +220,21 @@ export const apiError = (cause: unknown): ApiError =>
     status: Option.getOrUndefined(Option.map(decodeStatus(cause), (failure) => failure.status)),
     codes: decodeCodes(cause),
     cause
+  })
+
+/** Codes for a request Cloudflare could not route, such as one with a wrong account id. */
+const unroutable = new Set([7000, 7003])
+
+/** A 404 means the resource is missing, unless Cloudflare could not route the request at all. */
+export const notFound = (reason: ApiError) =>
+  reason.status === 404 && !reason.codes.some((code) => unroutable.has(code))
+
+/** Runs one API call with an abort signal. A rejection becomes `ApiError`, then `onError`'s error. */
+export const request = <A, E>(
+  run: (options: RequestOptions) => PromiseLike<A>,
+  onError: (reason: ApiError) => E
+) =>
+  Effect.tryPromise({
+    try: (signal) => Promise.resolve(run({ signal })),
+    catch: (cause) => onError(apiError(cause))
   })

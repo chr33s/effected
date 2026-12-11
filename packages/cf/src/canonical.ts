@@ -67,8 +67,14 @@ const canonicalize = (value: unknown): PropValue => {
 export const canonicalProps = (resource: Resource): string =>
   JSON.stringify(canonicalize(resource.props))
 
-const sha256 = (text: string) =>
-  Digest.Digest.use((digest) => digest.digestHex(Digest.sha256, new TextEncoder().encode(text)))
+/** Hex SHA-256 of text or bytes. Needs `Digest`. */
+export const sha256 = (input: string | Uint8Array) =>
+  Digest.Digest.use((digest) =>
+    digest.digestHex(
+      Digest.sha256,
+      typeof input === "string" ? new TextEncoder().encode(input) : input
+    )
+  )
 
 /** The origin string as declared. 0.1.0 hashed it before decoding, so saved hashes depend on it. */
 const declaredOrigin = (declaration: Resource | undefined): string | undefined => {

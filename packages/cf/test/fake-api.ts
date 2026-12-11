@@ -37,7 +37,25 @@ export const fakeApi = () => {
       }
     }
   >()
+  const scripts = new Map<string, { deployments: Array<{ id: string; created_on: string }> }>()
+  let deploymentCounter = 0
+  /** What `cf deploy` does to the account: a new deployment, newest first. */
+  const deploy = (name: string) => {
+    deploymentCounter += 1
+    const deployment = {
+      id: `deployment-${deploymentCounter}`,
+      created_on: new Date(deploymentCounter * 1000).toISOString()
+    }
+    const script = scripts.get(name) ?? { deployments: [] }
+    script.deployments.unshift(deployment)
+    scripts.set(name, script)
+    return deployment.id
+  }
+  /** Durable Object classes each script exports, as `cf deploy` would create them. */
+  const classes: Array<{ readonly class: string; readonly script: string }> = []
   const deleted: Array<string> = []
+  /** Scripts deleted with `force`. */
+  const forced: Array<string> = []
   const client: CloudflareApi = {
     r2: {
       buckets: {
@@ -179,9 +197,59 @@ export const fakeApi = () => {
           deleted.push(`hyperdrive:${id}`)
         }
       }
+    },
+    durableObjects: {
+      namespaces: {
+        async *list() {
+          yield* classes
+        }
+      }
+    },
+    workers: {
+      scripts: {
+        delete: async (name, params) => {
+          if (!scripts.has(name)) {
+            throw httpError(404, [10_007])
+          }
+          // Cloudflare refuses to delete a script that implements Durable Objects without force.
+          const implemented = classes.filter((namespace) => namespace.script === name)
+          if (implemented.length > 0 && params.force !== true) {
+            throw httpError(400, [10_064])
+          }
+          for (const namespace of implemented) {
+            classes.splice(classes.indexOf(namespace), 1)
+          }
+          scripts.delete(name)
+          deleted.push(`worker:${name}`)
+          if (params.force === true) {
+            forced.push(name)
+          }
+        },
+        deployments: {
+          list: async (name) => {
+            const script = scripts.get(name)
+            if (script === undefined) {
+              throw httpError(404, [10_007])
+            }
+            return { result: { deployments: [...script.deployments] } }
+          }
+        }
+      }
     }
   }
-  return { client, buckets, namespaces, databases, queues, configs, deleted }
+  return {
+    client,
+    buckets,
+    namespaces,
+    databases,
+    queues,
+    configs,
+    scripts,
+    classes,
+    deploy,
+    deleted,
+    forced
+  }
 }
 
 export const files = (cwd: string) =>

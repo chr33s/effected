@@ -43,7 +43,7 @@ describe("runStack", () => {
     assert.equal(result.api.props.entrypoint, "./src/index.ts")
     assert.equal(result.api.props.bindings["Uploads"], result.uploads)
     assert.equal(result.api.props.bindings["DB"], result.db)
-    assert.deepEqual(report, { created: 3, updated: 0, deleted: 0 })
+    assert.deepEqual(report, { created: 3, updated: 0, deleted: 0, drifted: [], deployed: 0 })
   })
 
   it("returns the same resource when a declaration is repeated", async () => {

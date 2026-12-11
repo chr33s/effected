@@ -126,7 +126,9 @@ export type HyperdriveProps = typeof HyperdriveProps.Encoded
 
 export const DurableObjectProps = Schema.Struct({
   className: Schema.String,
-  sqlite: Schema.optionalKey(Schema.Boolean)
+  sqlite: Schema.optionalKey(Schema.Boolean),
+  /** Logical name of the Worker that exports the class. Required when more than one Worker binds it. */
+  worker: Schema.optionalKey(Schema.String)
 })
 export type DurableObjectProps = typeof DurableObjectProps.Encoded
 
@@ -176,6 +178,19 @@ export const EmailProps = Schema.Struct({ destinationAddress: Schema.optionalKey
 export type EmailProps = typeof EmailProps.Encoded
 
 const NoProps = Schema.Struct({})
+
+const directoryMessage =
+  "directory must be a relative path inside cwd: not absolute, and without .. segments"
+
+/** Where a Worker's `cloudflare.config.ts` is written, relative to `cwd`. */
+export const WorkerDirectory = Schema.String.check(
+  Schema.isPattern(/^(?![\\/])(?![A-Za-z]:)(?!(?:.*[\\/])?\.\.(?:[\\/]|$)).+$/, {
+    message: directoryMessage
+  })
+)
+
+/** A path that stays inside `cwd`: not absolute, and without `..` segments. */
+export const isInsideCwd = Schema.is(WorkerDirectory)
 
 const declared = <
   const Kind extends ResourceKind,
@@ -241,7 +256,10 @@ export const WorkerResource = declared(
   "worker",
   DnsName,
   Schema.Struct({
+    ...AdoptProps.fields,
     entrypoint: Schema.String,
+    directory: Schema.optionalKey(WorkerDirectory),
+    deploy: Schema.optionalKey(Schema.Literals(["external", "apply"])),
     bindings: Schema.Record(Schema.String, Binding),
     assets: Schema.optionalKey(declared("assets", Schema.String, AssetsProps)),
     crons: Schema.optionalKey(Schema.Array(declared("cron", Schema.String, CronProps))),

@@ -1,7 +1,7 @@
 {
   "name": "@chr33s/effected-cf",
-  "version": "0.2.0",
-  "description": "Effect declarations for Cloudflare resources. Applies R2, KV, D1, queues, and Hyperdrive, then writes cloudflare.config.ts.",
+  "version": "0.3.0",
+  "description": "Effect declarations for Cloudflare resources. Applies R2, KV, D1, queues, and Hyperdrive, writes cloudflare.config.ts per Worker, and tracks or deploys Workers.",
   "license": "MIT",
   "files": [
     "dist",

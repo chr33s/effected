@@ -1,5 +1,5 @@
 import { Context, Effect, Layer } from "effect"
-import { CloudflareClient, apiError } from "./client.ts"
+import { CloudflareClient, apiError, notFound, request } from "./client.ts"
 import type { RequestOptions, Settled } from "./client.ts"
 import { AccountOperationFailed, MissingId, NotListed } from "./errors.ts"
 import type { AccountOperation, ApiError } from "./errors.ts"
@@ -12,6 +12,7 @@ import type {
   R2Resource
 } from "./props.ts"
 import type { AccountKind } from "./resource.ts"
+import { WorkerScripts } from "./workers.ts"
 
 /** `exists`: the name was taken and nothing was changed. */
 export type CreateOutcome =
@@ -57,11 +58,7 @@ const call = <A>(
   target: Target,
   operation: AccountOperation,
   run: (options: RequestOptions) => PromiseLike<A>
-) =>
-  Effect.tryPromise({
-    try: (signal) => Promise.resolve(run({ signal })),
-    catch: (cause) => failed(target, operation, apiError(cause))
-  })
+) => request(run, (reason) => failed(target, operation, reason))
 
 /** 409 is the usual already-exists status. KV uses 400 (code 10014) when the title is taken. */
 const isConflict = (kind: AccountKind, reason: ApiError): boolean =>
@@ -319,7 +316,7 @@ const makeAccount = Effect.gen(function* () {
     }
   }
 
-  /** A 404 means it is already gone. */
+  /** A 404 Cloudflare could route means it is already gone. */
   const remove = Effect.fn("Account.remove")(function* (
     kind: AccountKind,
     id: string,
@@ -331,7 +328,7 @@ const makeAccount = Effect.gen(function* () {
       Effect.catchReason(
         "@chr33s/effected-cf/AccountOperationFailed",
         "ApiError",
-        (reason, error) => (reason.status === 404 ? Effect.void : Effect.fail(error))
+        (reason, error) => (notFound(reason) ? Effect.void : Effect.fail(error))
       )
     )
   })
@@ -342,8 +339,7 @@ const makeAccount = Effect.gen(function* () {
 
 /** Creates, adopts, updates, and deletes account resources. Needs `CloudflareClient`. */
 export class Account extends Context.Service<Account, AccountApi>()("@chr33s/effected-cf/Account") {
-  static readonly layer: Layer.Layer<Account, never, CloudflareClient> = Layer.effect(
-    Account,
-    makeAccount
-  )
+  /** Also provides `WorkerScripts`, so apply can read and delete Workers. */
+  static readonly layer: Layer.Layer<Account | WorkerScripts, never, CloudflareClient> =
+    Layer.merge(Layer.effect(Account, makeAccount), WorkerScripts.layer)
 }

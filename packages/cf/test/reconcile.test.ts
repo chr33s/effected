@@ -91,7 +91,7 @@ describe("reconcile", () => {
         Effect.provide(Layer.mergeAll(files(cwd), layer))
       )
     )
-    assert.deepEqual(report, { created: 5, updated: 0, deleted: 0 })
+    assert.deepEqual(report, { created: 5, updated: 0, deleted: 0, drifted: [], deployed: 0 })
     assert.equal(api.buckets.size, 0)
     await assert.rejects(() => readFile(path.join(cwd, "cloudflare.config.ts"), "utf8"))
     await assert.rejects(() =>
@@ -108,7 +108,7 @@ describe("reconcile", () => {
         Effect.provide(Layer.mergeAll(files(cwd), layer))
       )
     )
-    assert.deepEqual(first.report, { created: 5, updated: 0, deleted: 0 })
+    assert.deepEqual(first.report, { created: 5, updated: 0, deleted: 0, drifted: [], deployed: 0 })
     assert.equal(api.buckets.has("shop-uploads-staging"), true)
     assert.equal(api.queues.get("queue-1")?.retention, 3600)
 
@@ -154,7 +154,13 @@ describe("reconcile", () => {
         Effect.provide(Layer.mergeAll(files(cwd), layer))
       )
     )
-    assert.deepEqual(second.report, { created: 0, updated: 0, deleted: 0 })
+    assert.deepEqual(second.report, {
+      created: 0,
+      updated: 0,
+      deleted: 0,
+      drifted: [],
+      deployed: 0
+    })
 
     const retained = Effect.gen(function* () {
       const uploads = yield* Cloudflare.R2.bucket("Uploads")
@@ -167,12 +173,13 @@ describe("reconcile", () => {
         bindings: { Uploads: uploads, Cache: cache, DB: db, Jobs: jobs }
       })
     })
+    // Api is not deployed by apply, so dropping Counter from its config only warns.
     const third = await Effect.runPromise(
       runStack(retained, { cwd, mode: "apply" }).pipe(
         Effect.provide(Layer.mergeAll(files(cwd), layer))
       )
     )
-    assert.deepEqual(third.report, { created: 0, updated: 1, deleted: 0 })
+    assert.deepEqual(third.report, { created: 0, updated: 1, deleted: 0, drifted: [], deployed: 0 })
     assert.equal(api.queues.get("queue-1")?.retention, 7200)
 
     const moved = Cloudflare.R2.bucket("Uploads", { locationHint: "enam" })
@@ -200,7 +207,14 @@ describe("reconcile", () => {
         Effect.provide(Layer.mergeAll(files(cwd), layer))
       )
     )
-    assert.deepEqual(fourth.report, { created: 0, updated: 0, deleted: 1 })
+    // The queue. The Api Worker leaves state too, but was never deployed, so nothing is deleted.
+    assert.deepEqual(fourth.report, {
+      created: 0,
+      updated: 0,
+      deleted: 1,
+      drifted: [],
+      deployed: 0
+    })
     assert.equal(api.queues.size, 0)
     const after = await readFile(path.join(cwd, ".effected-cf", "shop", "staging.json"), "utf8")
     assert.equal(after.includes("shop-jobs-staging"), false)
@@ -217,7 +231,7 @@ describe("reconcile", () => {
         Effect.provide(Layer.mergeAll(files(cwd), layer))
       )
     )
-    assert.deepEqual(report, { created: 0, updated: 0, deleted: 0 })
+    assert.deepEqual(report, { created: 0, updated: 0, deleted: 0, drifted: [], deployed: 0 })
     const state = await readFile(path.join(cwd, ".effected-cf", "shop", "staging.json"), "utf8")
     assert.match(state, /shop-uploads-staging/)
   })
@@ -312,7 +326,7 @@ describe("reconcile", () => {
         Effect.provide(Layer.mergeAll(files(cwd), layer))
       )
     )
-    assert.deepEqual(first.report, { created: 1, updated: 0, deleted: 0 })
+    assert.deepEqual(first.report, { created: 1, updated: 0, deleted: 0, drifted: [], deployed: 0 })
     const stored = api.configs.get("hyperdrive-shop-pg-staging")
     assert.equal(stored?.origin.user, "app user")
     assert.equal(stored?.origin.password, "p@ss#word")
@@ -324,7 +338,13 @@ describe("reconcile", () => {
         Effect.provide(Layer.mergeAll(files(cwd), layer))
       )
     )
-    assert.deepEqual(second.report, { created: 0, updated: 1, deleted: 0 })
+    assert.deepEqual(second.report, {
+      created: 0,
+      updated: 1,
+      deleted: 0,
+      drifted: [],
+      deployed: 0
+    })
     assert.equal(api.configs.get("hyperdrive-shop-pg-staging")?.origin.password, "new/pass")
   })
 
@@ -458,6 +478,43 @@ describe("reconcile", () => {
     assert.equal(collisionError._tag, "@chr33s/effected-cf/InvalidInput")
   })
 
+  it("keeps an account resource in state when its delete gets a 404 Cloudflare could not route", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    const layer = Layer.mergeAll(account(api.client), Stage.layer({ app: "shop", name: "staging" }))
+    await Effect.runPromise(
+      runStack(Cloudflare.KV.namespace("Cache"), { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), layer))
+      )
+    )
+    const unroutable: CloudflareApi = {
+      ...api.client,
+      kv: {
+        namespaces: {
+          ...api.client.kv.namespaces,
+          delete: async () => {
+            throw httpError(404, [7003])
+          }
+        }
+      }
+    }
+    const error = await Effect.runPromise(
+      runStack(Effect.void, { cwd, mode: "apply" }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            files(cwd),
+            account(unroutable),
+            Stage.layer({ app: "shop", name: "staging" })
+          )
+        ),
+        Effect.flip
+      )
+    )
+    assert.equal(error._tag, "@chr33s/effected-cf/AccountOperationFailed")
+    const state = await readFile(path.join(cwd, ".effected-cf", "shop", "staging.json"), "utf8")
+    assert.match(state, /shop-cache-staging/)
+  })
+
   it("rejects invalid stage names", async () => {
     const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
     const error = await Effect.runPromise(
@@ -518,7 +575,7 @@ describe("reconcile", () => {
         Effect.provide(Layer.mergeAll(files(cwd), layer))
       )
     )
-    assert.deepEqual(report, { created: 0, updated: 0, deleted: 0 })
+    assert.deepEqual(report, { created: 0, updated: 0, deleted: 0, drifted: [], deployed: 0 })
     assert.equal(api.queues.get("queue-1")?.retention, 7200)
     assert.equal(api.configs.get("hyperdrive-shop-pg-staging")?.origin.host, "db.internal")
   })

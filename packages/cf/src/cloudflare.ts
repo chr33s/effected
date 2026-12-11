@@ -17,7 +17,7 @@ import type {
   VectorizeProps,
   WorkflowProps
 } from "./props.ts"
-import type { Resource, ResourceKind } from "./resource.ts"
+import type { Mutable, Resource, ResourceKind } from "./resource.ts"
 import { Registry } from "./stack.ts"
 import { Stage } from "./stage.ts"
 
@@ -43,8 +43,13 @@ export interface IcebergProps {
   readonly warehouse: Resource<"r2">
 }
 
-export interface WorkerProps {
+export interface WorkerProps extends AdoptProps {
+  /** Relative to `directory`, the way `cloudflare.config.ts` imports it. */
   readonly entrypoint: string
+  /** Where `cloudflare.config.ts` is written, relative to `cwd`. Defaults to `.`. One Worker per directory. */
+  readonly directory?: string
+  /** `apply` builds and deploys the Worker with `cf`. `external`, the default, leaves deploys to you. */
+  readonly deploy?: "external" | "apply"
   readonly bindings: { readonly [name: string]: Resource }
   readonly assets?: Resource<"assets", AssetsProps>
   readonly crons?: ReadonlyArray<Resource<"cron", CronProps>>
@@ -54,8 +59,6 @@ export interface WorkerProps {
   readonly tail?: Resource<"worker">
   readonly compatibilityDate?: string
 }
-
-type Mutable<T> = { -readonly [K in keyof T]: T[K] }
 
 const withAdopt = <Props extends AdoptProps>(declared: Props, props: AdoptProps | undefined) =>
   props?.adopt === true ? { ...declared, adopt: true } : declared
@@ -125,6 +128,9 @@ export const DurableObject = {
     const declared: Mutable<DurableObjectProps> = { className: props.className }
     if (props.sqlite !== undefined) {
       declared.sqlite = props.sqlite
+    }
+    if (props.worker !== undefined) {
+      declared.worker = props.worker
     }
     return declareResource("durableObject", logicalName, declared)
   }
@@ -223,11 +229,15 @@ export const Secret = {
 }
 
 export const Worker = {
-  /** Does not upload a script. */
+  /** Apply records its deployment, deploys it when `deploy` is `apply`, and deletes it once it is removed. */
   of: (
     logicalName: string,
     config: {
       readonly entrypoint: string
+      readonly directory?: string
+      readonly deploy?: "external" | "apply"
+      /** Track a Worker that is already deployed under this name. */
+      readonly adopt?: boolean
       readonly bindings?: WorkerProps["bindings"]
       readonly assets?: WorkerProps["assets"]
       readonly crons?: WorkerProps["crons"]
@@ -241,6 +251,12 @@ export const Worker = {
     const declared: Mutable<WorkerProps> = {
       entrypoint: config.entrypoint,
       bindings: config.bindings ?? {}
+    }
+    if (config.directory !== undefined) {
+      declared.directory = config.directory
+    }
+    if (config.deploy !== undefined) {
+      declared.deploy = config.deploy
     }
     if (config.assets !== undefined) {
       declared.assets = config.assets
@@ -263,7 +279,7 @@ export const Worker = {
     if (config.compatibilityDate !== undefined) {
       declared.compatibilityDate = config.compatibilityDate
     }
-    return declareResource("worker", logicalName, declared)
+    return declareResource("worker", logicalName, withAdopt(declared, config))
   }
 }
 

@@ -1,6 +1,6 @@
 import { Effect, FileSystem, Layer, Option, Path, Schema } from "effect"
-import type { PlatformError } from "effect/PlatformError"
-import { LockContention, StateConflict, StateError } from "./errors.ts"
+import { StateConflict } from "./errors.ts"
+import { fileLocks, readFileOptional, removeFileOptional, writeFileAtomic } from "./fs.ts"
 import {
   StateResources,
   StateStore,
@@ -23,19 +23,11 @@ const StateFile = Schema.Struct({
   resources: StateResources
 })
 
-const LockFile = Schema.Struct({
-  owner: Schema.String,
-  expiresAt: Schema.Finite
-})
-type LockFile = typeof LockFile.Type
 type StateFile = typeof StateFile.Type
 
 const StateFileJson = Schema.fromJsonString(StateFile)
-const LockFileJson = Schema.fromJsonString(LockFile)
 const decodeStateFile = Schema.decodeUnknownEffect(StateFileJson)
 const encodeStateFile = Schema.encodeEffect(StateFileJson)
-const decodeLockFile = Schema.decodeUnknownOption(LockFileJson)
-const encodeLockFile = Schema.encodeEffect(LockFileJson)
 
 const makeFileStateStore = Effect.fnUntraced(function* (cwd: string) {
   const fs = yield* FileSystem.FileSystem
@@ -44,26 +36,10 @@ const makeFileStateStore = Effect.fnUntraced(function* (cwd: string) {
   const stateFile = (key: StageKey) => path.join(root, key.app, `${key.stage}.json`)
   const lockFile = (key: StageKey) => path.join(root, key.app, `${key.stage}.lock`)
 
-  const readOptional = (file: string): Effect.Effect<Option.Option<string>, PlatformError> =>
-    fs.readFileString(file).pipe(
-      Effect.asSome,
-      Effect.catchReason("PlatformError", "NotFound", () => Effect.succeedNone)
-    )
-
-  const removeOptional = (file: string) =>
-    fs.remove(file).pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.void))
-
-  const writeAtomic = Effect.fnUntraced(function* (file: string, body: string) {
-    yield* fs.makeDirectory(path.dirname(file), { recursive: true })
-    const temp = `${file}.${yield* randomId}.tmp`
-    yield* fs.writeFileString(temp, body).pipe(
-      Effect.andThen(fs.rename(temp, file)),
-      Effect.onError(() => removeOptional(temp).pipe(Effect.ignore))
-    )
-  })
+  const writeAtomic = (file: string, body: string) => writeFileAtomic(fs, path, file, body)
 
   const readSnapshot = Effect.fnUntraced(function* (key: StageKey) {
-    const text = yield* readOptional(stateFile(key)).pipe(Effect.mapError(ioError))
+    const text = yield* readFileOptional(fs, stateFile(key)).pipe(Effect.mapError(ioError))
     if (Option.isNone(text)) {
       return Option.none<StateFile>()
     }
@@ -105,74 +81,7 @@ const makeFileStateStore = Effect.fnUntraced(function* (cwd: string) {
     return version
   })
 
-  const readLock = (file: string) =>
-    readOptional(file).pipe(
-      Effect.map(Option.map((text) => ({ text, lock: decodeLockFile(text) })))
-    )
-
-  /** Moves the lock aside if unchanged since read, so one caller wins. Otherwise restores it and returns the holder. */
-  const claimLock = Effect.fnUntraced(function* (file: string, expected: string) {
-    const aside = `${file}.${yield* randomId}.old`
-    const moved = yield* fs.rename(file, aside).pipe(
-      Effect.as(true),
-      Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(false))
-    )
-    if (!moved) {
-      return Option.none<LockFile>()
-    }
-    const text = yield* fs.readFileString(aside)
-    if (text === expected) {
-      yield* removeOptional(aside)
-      return Option.none<LockFile>()
-    }
-    yield* fs
-      .link(aside, file)
-      .pipe(Effect.catchReason("PlatformError", "AlreadyExists", () => Effect.void))
-    yield* removeOptional(aside)
-    const time = yield* now
-    return Option.some(
-      Option.getOrElse(decodeLockFile(text), () => ({ owner: "another apply", expiresAt: time }))
-    )
-  })
-
-  /** `link` makes a new lock appear whole. A stale one is claimed through {@link claimLock}. */
-  const takeLock = Effect.fnUntraced(function* (file: string, owner: string, expiresAt: number) {
-    const body = yield* encodeLockFile({ owner, expiresAt }).pipe(
-      Effect.mapError(malformed("lock file"))
-    )
-    yield* fs.makeDirectory(path.dirname(file), { recursive: true }).pipe(Effect.mapError(ioError))
-    const temp = `${file}.${yield* randomId}.tmp`
-    yield* fs.writeFileString(temp, body).pipe(Effect.mapError(ioError))
-    const attempt: (tries: number) => Effect.Effect<Option.Option<LockFile>, StateError> =
-      Effect.fnUntraced(function* (tries: number) {
-        if (tries === 0) {
-          return yield* new StateError({ reason: new LockContention({}) })
-        }
-        const linked = yield* fs.link(temp, file).pipe(
-          Effect.as(true),
-          Effect.catchReason("PlatformError", "AlreadyExists", () => Effect.succeed(false)),
-          Effect.mapError(ioError)
-        )
-        if (linked) {
-          return Option.none<LockFile>()
-        }
-        const current = yield* readLock(file).pipe(Effect.mapError(ioError))
-        if (Option.isNone(current)) {
-          return yield* attempt(tries - 1)
-        }
-        const time = yield* now
-        const held = Option.filter(
-          current.value.lock,
-          (lock) => lock.owner !== owner && lock.expiresAt >= time
-        )
-        if (Option.isSome(held)) {
-          return held
-        }
-        const replaced = yield* claimLock(file, current.value.text).pipe(Effect.mapError(ioError))
-        return Option.isSome(replaced) ? replaced : yield* attempt(tries - 1)
-      })
-    return yield* attempt(8).pipe(Effect.ensuring(removeOptional(temp).pipe(Effect.ignore)))
-  })
+  const locks = fileLocks(fs, path)
 
   const lock = Effect.fn("FileStateStore.lock")(function* (
     key: StageKey,
@@ -182,7 +91,7 @@ const makeFileStateStore = Effect.fnUntraced(function* (cwd: string) {
     yield* checkKey(key)
     yield* checkTtl(ttlMs)
     const expiresAt = (yield* now) + ttlMs
-    const held = yield* takeLock(lockFile(key), owner, expiresAt)
+    const held = yield* locks.take(lockFile(key), owner, expiresAt)
     if (Option.isSome(held)) {
       return yield* lockedError(key, held.value.owner, held.value.expiresAt)
     }
@@ -190,19 +99,12 @@ const makeFileStateStore = Effect.fnUntraced(function* (cwd: string) {
 
   const unlock = Effect.fn("FileStateStore.unlock")(function* (key: StageKey, owner: string) {
     yield* checkKey(key)
-    const file = lockFile(key)
-    const current = yield* readLock(file).pipe(Effect.mapError(ioError))
-    if (
-      Option.isSome(current) &&
-      Option.exists(current.value.lock, (held) => held.owner === owner)
-    ) {
-      yield* claimLock(file, current.value.text).pipe(Effect.mapError(ioError))
-    }
+    yield* locks.release(lockFile(key), owner)
   })
 
   const forceUnlock = Effect.fn("FileStateStore.forceUnlock")(function* (key: StageKey) {
     yield* checkKey(key)
-    yield* removeOptional(lockFile(key)).pipe(Effect.mapError(ioError))
+    yield* removeFileOptional(fs, lockFile(key)).pipe(Effect.mapError(ioError))
   })
 
   /** A missing root has no apps. Any other failure means names cannot be checked, so it fails. */

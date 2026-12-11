@@ -38,6 +38,14 @@ export type AccountKind = typeof AccountKind.Type
 
 export const isAccountKind = Schema.is(AccountKind)
 
+/** Kinds that state records: account resources and Workers. */
+export const managedKinds = [...accountKinds, "worker"] as const
+
+export const ManagedKind = Schema.Literals(managedKinds)
+export type ManagedKind = typeof ManagedKind.Type
+
+export type Mutable<T> = { -readonly [K in keyof T]: T[K] }
+
 export interface Resource<Kind extends ResourceKind = ResourceKind, Props = unknown> {
   readonly logicalName: string
   readonly kind: Kind

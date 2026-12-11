@@ -53,7 +53,10 @@ describe("primitives", () => {
       })
       const hourly = yield* Cloudflare.Cron.of("Hourly", { schedule: "0 * * * *" })
       const token = yield* Cloudflare.Secret.of("ApiToken")
-      const tail = yield* Cloudflare.Worker.of("Tail", { entrypoint: "./src/tail.ts" })
+      const tail = yield* Cloudflare.Worker.of("Tail", {
+        entrypoint: "./src/index.ts",
+        directory: "workers/tail"
+      })
       const api = yield* Cloudflare.Worker.of("Api", {
         entrypoint: "./src/index.ts",
         bindings: {
