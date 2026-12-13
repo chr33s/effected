@@ -1,0 +1,113 @@
+import { sqlTokens } from "./sql-tokens.ts"
+import type { SqlDialect } from "./sql-tokens.ts"
+
+const STATEMENT_START = /^(?:select|insert|update|delete|replace|with|end)\b/iu
+
+/** `END IF` closes a compound statement. It does not close the routine that contains it. */
+const COMPOUND_END = new Set(["IF", "LOOP", "WHILE", "REPEAT", "FOREACH", "CASE"])
+
+/**
+ * Split on semicolons outside quotes, comments, routine/trigger bodies, and `CASE` expressions.
+ * A SQLite trigger `BEGIN` opens a body only when a statement follows it. MySQL triggers,
+ * procedures, and functions count nested `BEGIN`/`END` (including `DECLARE`/`SET` bodies);
+ * `END` closes a block only as its own statement, so `END IF` and a column named `end` don't.
+ * Transaction `BEGIN`/`COMMIT`/`ROLLBACK` stay separate statements.
+ */
+export function splitSql(sql: string, dialect: SqlDialect = "sqlite"): Array<string> {
+  const statements: Array<string> = []
+  const tokens = [...sqlTokens(sql, dialect)]
+  let start = 0
+  let hasSql = false
+  let caseDepth = 0
+  let mode: "sql" | "create" | "trigger" | "routine" = "sql"
+  let body = 0
+  let routineDepth = 0
+  let statementStart = true
+
+  for (const [index, token] of tokens.entries()) {
+    if (token.kind === "symbol" && token.text === ";") {
+      if (body === 0 && routineDepth === 0 && caseDepth === 0) {
+        if (hasSql) {
+          statements.push(sql.slice(start, token.start).trim())
+        }
+        start = token.end
+        hasSql = false
+        mode = "sql"
+      }
+
+      statementStart = true
+      continue
+    }
+
+    hasSql = true
+    const initial = statementStart
+    statementStart = false
+
+    if (token.kind !== "word") {
+      continue
+    }
+    const upper = token.text.toUpperCase()
+    const next = tokens[index + 1]
+    const nextWord = next?.kind === "word" ? next.text.toUpperCase() : ""
+
+    if (mode === "routine") {
+      // Branches and loops can open a block without a preceding semicolon.
+      // CASE expressions also contain THEN/ELSE, but their values are not statements.
+      if (
+        upper === "CASE" &&
+        (!initial || caseDepth > 0) &&
+        tokens[index - 1]?.text.toUpperCase() !== "END"
+      ) {
+        caseDepth++
+      } else if (upper === "END" && caseDepth > 0) {
+        caseDepth--
+        continue
+      }
+
+      if (caseDepth === 0 && ["THEN", "ELSE", "DO", "LOOP", "REPEAT"].includes(upper)) {
+        statementStart = true
+      }
+
+      // The opening BEGIN follows the parameter list; a later one nests only at statement start.
+      if (upper === "BEGIN" && (routineDepth === 0 || initial)) {
+        routineDepth++
+        statementStart = true
+      } else if (upper === "END" && routineDepth > 0 && initial && !COMPOUND_END.has(nextWord)) {
+        routineDepth--
+      }
+    } else if (upper === "CASE") {
+      caseDepth++
+    } else if (upper === "END") {
+      if (caseDepth > 0) {
+        caseDepth--
+      } else if (body > 0 && initial) {
+        body = 0
+      }
+    } else if (upper === "BEGIN" && mode === "trigger" && STATEMENT_START.test(nextWord)) {
+      body = 1
+      statementStart = true
+    } else if (initial && upper === "CREATE") {
+      mode = "create"
+    } else if (mode === "create") {
+      // TEMP, OR, and REPLACE may sit between CREATE and TRIGGER, PROCEDURE, or FUNCTION.
+      if (upper === "TRIGGER") {
+        mode = dialect === "mysql" ? "routine" : "trigger"
+      } else if (upper === "PROCEDURE" || upper === "FUNCTION") {
+        mode = "routine"
+      } else if (
+        upper !== "TEMP" &&
+        upper !== "TEMPORARY" &&
+        upper !== "OR" &&
+        upper !== "REPLACE"
+      ) {
+        mode = "sql"
+      }
+    }
+  }
+
+  if (hasSql) {
+    statements.push(sql.slice(start).trim())
+  }
+
+  return statements
+}

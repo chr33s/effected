@@ -4,4 +4,8 @@ dist/
 .DS_Store
 coverage/
 .effected-cf/
+.build/
+.reylo/
+.wrangler/
+packages/reylo/tests/tmp/
 .env

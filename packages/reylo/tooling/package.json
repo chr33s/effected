@@ -1,0 +1,90 @@
+{
+  "name": "@chr33s/effected-reylo-tooling",
+  "version": "0.10.0",
+  "description": "The SQL compiler host behind @chr33s/effected-reylo: the Node loader, Vite and esbuild plugins, and the TypeScript content mapper.",
+  "license": "MIT",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "type": "module",
+  "sideEffects": [
+    "./dist/register.js",
+    "./dist/mapper.js"
+  ],
+  "exports": {
+    "./register": {
+      "types": "./dist/register.d.ts",
+      "default": "./dist/register.js"
+    },
+    "./esbuild": {
+      "types": "./dist/esbuild.d.ts",
+      "default": "./dist/esbuild.js"
+    },
+    "./rolldown": {
+      "types": "./dist/rolldown.d.ts",
+      "default": "./dist/rolldown.js"
+    },
+    "./rollup": {
+      "types": "./dist/rollup.d.ts",
+      "default": "./dist/rollup.js"
+    },
+    "./vite": {
+      "types": "./dist/vite.d.ts",
+      "default": "./dist/vite.js"
+    },
+    "./mapper": {
+      "types": "./dist/mapper.d.ts",
+      "default": "./dist/mapper.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@effect/platform-node": "^4.2.1",
+    "@electric-sql/pglite": "0.6.1",
+    "yaml": "2.9.1"
+  },
+  "peerDependencies": {
+    "@chr33s/effected-reylo": "0.10.0",
+    "effect": "^4.2.1",
+    "vite": ">=8.0.0 <9.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@chr33s/effected-reylo": {
+      "optional": true
+    },
+    "vite": {
+      "optional": true
+    }
+  },
+  "optionalDependencies": {
+    "@reylosql/engine-darwin-arm64": "0.10.0",
+    "@reylosql/engine-darwin-x64": "0.10.0",
+    "@reylosql/engine-linux-arm64": "0.10.0",
+    "@reylosql/engine-linux-arm64-musl": "0.10.0",
+    "@reylosql/engine-linux-x64": "0.10.0",
+    "@reylosql/engine-linux-x64-musl": "0.10.0",
+    "@reylosql/engine-win32-arm64": "0.10.0",
+    "@reylosql/engine-win32-x64": "0.10.0"
+  },
+  "typescript": {
+    "contentMapper": {
+      "compilerOptions": [],
+      "dynamicConfig": true,
+      "exec": [
+        "node",
+        "dist/mapper.js"
+      ],
+      "extensions": [
+        ".sql",
+        ".reylo.yaml",
+        ".reylo.yml"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

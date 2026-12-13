@@ -17,6 +17,24 @@ export default defineConfig({
         // node:test's describe() and it() return Promise<void> by design
         "typescript/no-floating-promises": "off"
       }
+    },
+    {
+      files: ["packages/reylo/**"],
+      rules: {
+        // reylo has no React (false positive on EngineLock.use) and uses namespace imports,
+        // instanceof runtime checks, and dynamic .sql module imports extensively.
+        "react-hooks/rules-of-hooks": "off",
+        "@nkzw/no-instanceof": "off",
+        "import/no-namespace": "off",
+        "eslint/no-promise-executor-return": "off",
+        "unicorn/consistent-function-scoping": "off",
+        "typescript/no-non-null-assertion": "off",
+        "typescript/no-unsafe-type-assertion": "off",
+        "typescript/no-unsafe-call": "off",
+        "typescript/no-unsafe-return": "off",
+        "typescript/no-unsafe-assignment": "off",
+        "typescript/no-unsafe-argument": "off"
+      }
     }
   ]
 })
