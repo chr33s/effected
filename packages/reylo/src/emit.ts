@@ -37,9 +37,9 @@ export type EmittedModule = {
   readonly code: string
   readonly diagnostics: ReadonlyArray<SqlDiagnostic>
   /** `.reylo/` entry to watch, when analysis wrote one. */
-  readonly entry?: string
+  readonly entry?: string | undefined
   readonly watch: ReadonlyArray<string>
-  readonly watchDirs?: ReadonlyArray<string>
+  readonly watchDirs?: ReadonlyArray<string> | undefined
 }
 
 export const emitModule = (path: string, sql: string, session?: Session) =>
@@ -122,6 +122,7 @@ export function unsupportedModule(message: string): string {
     ``,
     `export const Input = Schema.Never;`,
     `export const Row = Schema.Never;`,
+    `export const DeclaredRow = Schema.Never;`,
     ``,
     `export default function unsupported(_input: never): Effect.Effect<never> {`,
     `  return Effect.die(new Error(${JSON.stringify(message)}));`,

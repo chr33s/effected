@@ -84,6 +84,8 @@ export class NativeSession {
   #busy = 0
   #timer: ReturnType<typeof setTimeout> | undefined
   #schema: (SchemaStatus & { readonly at: number }) | undefined
+  #schemaInFlight: Promise<SchemaStatus> | undefined
+  #schemaGeneration = 0
 
   constructor(engine: Engine | MissingEngine, project: NativeProject, idle: number) {
     this.#engine = engine
@@ -156,9 +158,28 @@ export class NativeSession {
     try {
       const outcome = await this.#analyze(sql)
 
-      return outcome.ok && this.project.dialect === "sqlite"
-        ? await this.#onDrivers(sql, outcome)
-        : outcome
+      if (outcome.ok && this.project.dialect === "sqlite") {
+        const checked = await this.#onDrivers(sql, outcome)
+
+        if (
+          checked.ok &&
+          checked.analysis !== outcome.analysis &&
+          this.#schema?.value !== undefined &&
+          this.#schema.value !== null
+        ) {
+          writeEntry(this.project.root, outcome.entry, {
+            version: ENTRY_VERSION,
+            dialect: this.project.dialect,
+            schema: this.#schema.value,
+            analysis: checked.analysis,
+            at: Date.now()
+          })
+        }
+
+        return checked
+      }
+
+      return outcome
     } finally {
       if (--this.#busy === 0 && this.#io && Number.isFinite(this.#idle)) {
         this.#timer = setTimeout(() => void this.#release(), this.#idle).unref()
@@ -274,8 +295,14 @@ export class NativeSession {
       analysis = fresh === undefined ? { ...analyzed, origins } : { ...analyzed, origins, fresh }
     } catch (error_) {
       if (error_ instanceof Error && isUnreachable(error_)) {
-        this.#io = undefined
+        await this.#release()
         this.#schema = { value: null, at: Date.now(), error: reason(error_) }
+
+        const hit = this.#offlineEntry(sql)
+
+        if (hit) {
+          return { ok: true, analysis: hit.entry.analysis, source: "cache", entry: hit.file }
+        }
 
         return { ok: false, message: this.cannotConnect(reason(error_)), code: 5 }
       }
@@ -283,7 +310,7 @@ export class NativeSession {
       if (error_ instanceof Error && isNotMysql(error_)) {
         const error = this.notMysql(error_)
 
-        this.#io = undefined
+        await this.#release()
         this.#schema = { value: null, at: Date.now(), error, fatal: true }
 
         return { ok: false, message: error, code: 5 }
@@ -319,51 +346,90 @@ export class NativeSession {
       return this.#schema
     }
 
-    let io: Connection
-
-    try {
-      io = await this.#connection()
-    } catch (error) {
-      this.#io = undefined
-
-      this.#schema =
-        error instanceof Error && isUnreachable(error)
-          ? { value: null, at: now, error: reason(error) }
-          : {
-              value: null,
-              at: now,
-              error:
-                error instanceof Error && isNotMysql(error) ? this.notMysql(error) : reason(error),
-              fatal: true
-            }
-
-      return this.#schema
+    if (this.#schemaInFlight !== undefined) {
+      return this.#schemaInFlight
     }
 
-    try {
-      const rows = await io.query(FINGERPRINT[this.project.dialect], [])
-      const value = sha256(JSON.stringify(rows)).slice(0, 16)
+    const generation = this.#schemaGeneration
 
-      if (this.#schema?.value && this.#schema.value !== value) {
-        await io.forget()
+    const run = (async (): Promise<SchemaStatus> => {
+      let io: Connection
+
+      try {
+        io = await this.#connection()
+      } catch (error) {
+        await this.#release()
+
+        const next: SchemaStatus & { readonly at: number } =
+          error instanceof Error && isUnreachable(error)
+            ? { value: null, at: now, error: reason(error) }
+            : {
+                value: null,
+                at: now,
+                error:
+                  error instanceof Error && isNotMysql(error)
+                    ? this.notMysql(error)
+                    : reason(error),
+                fatal: true
+              }
+
+        if (this.#schemaGeneration === generation) {
+          this.#schema = next
+        }
+
+        return next
       }
 
-      this.#schema = { value, at: now }
-    } catch (error) {
-      if (error instanceof Error && isUnreachable(error)) {
-        this.#io = undefined
-        this.#schema = { value: null, at: now, error: reason(error) }
-      } else {
-        this.#schema = { value: `unverified ${process.pid} ${now}`, at: now }
+      try {
+        const rows = await io.query(FINGERPRINT[this.project.dialect], [])
+        const value = sha256(JSON.stringify(rows)).slice(0, 16)
+
+        if (this.#schema?.value && this.#schema.value !== value) {
+          await io.forget()
+        }
+
+        const next: SchemaStatus & { readonly at: number } = { value, at: now }
+
+        if (this.#schemaGeneration === generation) {
+          this.#schema = next
+        }
+
+        return next
+      } catch (error) {
+        let next: SchemaStatus & { readonly at: number }
+
+        if (error instanceof Error && isUnreachable(error)) {
+          await this.#release()
+          next = { value: null, at: now, error: reason(error) }
+        } else {
+          next = { value: `unverified ${process.pid} ${now}`, at: now }
+        }
+
+        if (this.#schemaGeneration === generation) {
+          this.#schema = next
+        }
+
+        return next
+      }
+    })()
+
+    this.#schemaInFlight = run
+
+    try {
+      return await run
+    } finally {
+      if (this.#schemaInFlight === run) {
+        this.#schemaInFlight = undefined
       }
     }
-
-    return this.#schema
   }
 
   /** Reads the fingerprint again now, however recent the last read; whether it changed. */
   async recheck(): Promise<boolean> {
     const before = this.#schema?.value
+
+    this.#schemaGeneration++
+    this.#schemaInFlight = undefined
 
     if (this.#schema) {
       this.#schema = { ...this.#schema, at: -Infinity }
@@ -403,10 +469,11 @@ export class NativeSession {
 
     try {
       const parsed = new URL(url)
+      const host = parsed.host || parsed.searchParams.get("host") || ""
 
-      return `${parsed.protocol}//${parsed.username}@${parsed.host}${parsed.pathname}`
+      return `${parsed.protocol}//${parsed.username}@${host}${parsed.pathname}`
     } catch {
-      return url
+      return url.replace(/\/\/[^/\s]*@/u, "//")
     }
   }
 
@@ -501,20 +568,26 @@ async function openConnection(
     const conn = await engine.open(path)
     let drivers: Promise<Array<SqliteDriver>> | undefined
 
+    let closed = false
+
     let originDb:
-      | {
+      | Promise<{
           origins(sql: string): Array<{ readonly table: string; readonly column: string } | null>
           close(): void
-        }
+        }>
       | undefined
 
-    const openOrigins = async () => {
-      if (originDb === undefined) {
-        const { DatabaseSync } = await import("node:sqlite")
+    const openOrigins = () =>
+      (originDb ??= import("node:sqlite").then(({ DatabaseSync }) => {
         const db = new DatabaseSync(path, { readOnly: path !== ":memory:" })
 
-        originDb = {
-          origins: (sql) =>
+        if (closed) {
+          db.close()
+          throw new Error("Connection closed")
+        }
+
+        return {
+          origins: (sql: string) =>
             db
               .prepare(sql)
               .columns()
@@ -523,10 +596,7 @@ async function openConnection(
               ),
           close: () => db.close()
         }
-      }
-
-      return originDb
-    }
+      }))
 
     return {
       analyze: (sql) => conn.analyze(sql),
@@ -535,10 +605,11 @@ async function openConnection(
       columnOrigins: async (sql) => (await openOrigins()).origins(sql),
       forget: () => conn.forget(),
       async close() {
-        const opened = (await drivers) ?? []
+        closed = true
+        const opened = (await drivers?.catch(() => [])) ?? []
 
         await Promise.all(opened.map((driver) => driver.close().catch(() => undefined)))
-        originDb?.close()
+        await originDb?.then((db) => db.close()).catch(() => undefined)
         await conn.close()
       },
       drivers: () => (drivers ??= openProjectDrivers(root, path))
@@ -681,7 +752,11 @@ function writeEntry(root: string, file: string, entry: Entry): void {
     writeFileSync(temporary, `${JSON.stringify(entry)}\n`)
     renameSync(temporary, file)
   } catch {
-    rmSync(temporary, { force: true })
+    try {
+      rmSync(temporary, { force: true })
+    } catch {
+      // Ignore cleanup failures in read-only or locked directories.
+    }
   }
 }
 
@@ -692,7 +767,7 @@ const FINGERPRINT: Readonly<Record<Dialect, string>> = {
   postgres: `select md5(coalesce(string_agg(x, E'\\n' order by x), '')) from (
     select 'v ' || current_setting('server_version_num') || ' ' || current_setting('search_path') as x
     union all select 'r ' || c.oid || ' ' || n.nspname || '.' || c.relname || ' ' || c.relkind::text from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname ${NS}
-    union all select 'a ' || a.attrelid || ' ' || a.attnum || ' ' || a.attname || ' ' || a.atttypid || ' ' || a.attnotnull || ' ' || a.attcollation from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where a.attnum > 0 and not a.attisdropped and n.nspname ${NS}
+    union all select 'a ' || a.attrelid || ' ' || a.attnum || ' ' || a.attname || ' ' || a.atttypid || ' ' || a.atttypmod || ' ' || a.attnotnull || ' ' || a.atthasdef || ' ' || coalesce(pg_get_expr(ad.adbin, ad.adrelid), '') || ' ' || a.attcollation from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace left join pg_attrdef ad on ad.adrelid = a.attrelid and ad.adnum = a.attnum where a.attnum > 0 and not a.attisdropped and n.nspname ${NS}
     union all select 'h ' || h.inhrelid || ' ' || h.inhparent || ' ' || h.inhseqno from pg_inherits h join pg_class c on c.oid = h.inhrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname ${NS}
     union all select 'c ' || o.conrelid || ' ' || o.contypid || ' ' || o.conname || ' ' || pg_get_constraintdef(o.oid) from pg_constraint o join pg_namespace n on n.oid = o.connamespace where n.nspname ${NS}
     union all select 'i ' || i.indexrelid || ' ' || i.indisvalid || ' ' || pg_get_indexdef(i.indexrelid) from pg_index i join pg_class c on c.oid = i.indrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname ${NS}

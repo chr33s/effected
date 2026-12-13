@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto"
 import { glob as nodeGlob } from "node:fs/promises"
+import { createRequire } from "node:module"
 import { DatabaseSync } from "node:sqlite"
-import { Effect, FileSystem, Path, Semaphore } from "effect"
+import { Effect, FileSystem, Path, Predicate, Semaphore } from "effect"
 import type { Scope } from "effect"
 import { badArgument } from "effect/PlatformError"
 import type { PlatformError } from "effect/PlatformError"
@@ -15,7 +16,21 @@ export { describeCause, SchemaLoadError } from "./schema-postgres.ts"
 
 export type SchemaFiles = { readonly files: ReadonlyArray<string>; readonly error?: string }
 
-const GLOB = /[*?[\]{}()\\]|^!/u
+const GLOB = /[*?[\]{}()]/u
+
+const PGLITE_VERSION = (() => {
+  try {
+    const pkg: unknown = createRequire(import.meta.url)("@electric-sql/pglite/package.json")
+
+    if (Predicate.hasProperty(pkg, "version") && Predicate.isString(pkg.version)) {
+      return `pglite/${pkg.version}`
+    }
+  } catch {
+    // Fall back when pglite is not installed.
+  }
+
+  return "pglite/unknown"
+})()
 
 /** Node's glob, which unlike `FileSystem.glob` supports extglobs and agrees with `matchesGlob`. */
 const glob = (pattern: string, root: string): Effect.Effect<Array<string>, PlatformError> =>
@@ -88,7 +103,7 @@ function natural(left: string, right: string): number {
     const x = a[index]
     const y = b[index]
 
-    if (x === y) {
+    if (x === y || x === undefined || y === undefined) {
       continue
     }
 
@@ -115,12 +130,12 @@ export const schemaFingerprint = Effect.fn("SchemaFiles.fingerprint")(function* 
   const path = yield* Path.Path
 
   const hash = createHash("sha256").update(
-    JSON.stringify(["schema-text/2", dialect, process.versions.sqlite, "pglite/0.6.1"])
+    JSON.stringify(["schema-text/2", dialect, process.versions.sqlite, PGLITE_VERSION])
   )
 
   for (const file of files) {
     hash
-      .update(path.relative(root, file))
+      .update(path.relative(root, file).replaceAll("\\", "/"))
       .update("\0")
       .update(yield* fs.readFile(file))
       .update("\0")

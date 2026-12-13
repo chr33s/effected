@@ -191,12 +191,21 @@ declare(
   };
   readonly sqlite?: string;
 };
+export type InvalidateQueries = (paths: readonly string[]) => void;
 export class SqlReadError extends Error {
   readonly _tag: "SqlReadError";
   readonly path: string;
+  readonly cause: unknown;
+}
+export class AnalysisClosed extends Error {
+  readonly _tag: "AnalysisClosed";
+}
+export class UnsettledAnalysis extends Error {
+  readonly _tag: "UnsettledAnalysis";
+  readonly path: string;
 }
 export class AnalysisOwner {
-  invalidate: ((paths: readonly string[]) => void) | undefined;
+  invalidate: InvalidateQueries | undefined;
   constructor(watchFiles: boolean);
   compile(path: string): Promise<Compilation>;
   note(path: string): void;
@@ -262,6 +271,14 @@ export type ReyloEffectViteOptions = {
   /** @deprecated Use \`serverEnvironments\`. */
   readonly nodeEnvironments?: readonly string[];
 };
-export default function reyloEffect(options?: ReyloEffectViteOptions): Plugin;
+export type VitestPluginHook = {
+  configureVitest?(context: {
+    defineCacheKeyGenerator?(generate: (mod: { readonly id: string }) => false | undefined): void;
+    experimental_defineCacheKeyGenerator?(
+      generate: (mod: { readonly id: string }) => false | undefined
+    ): void;
+  }): void;
+};
+export default function reyloEffect(options?: ReyloEffectViteOptions): Plugin & VitestPluginHook;
 `
 )

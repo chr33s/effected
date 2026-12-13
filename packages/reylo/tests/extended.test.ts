@@ -94,6 +94,9 @@ function fakeClient(
   return client as SqlClient.SqlClient
 }
 
+const busyError = () =>
+  Effect.fail(new SqlError({ reason: new LockTimeoutError({ cause: new Error("busy") }) }))
+
 describe("extended contract", () => {
   it("decodes JSON values and encodes structured parameters", async () => {
     const project = tempProject({
@@ -341,8 +344,7 @@ describe("extended contract", () => {
   })
 
   it("does not retry a write or a read inside a transaction", async () => {
-    const busy = () =>
-      Effect.fail(new SqlError({ reason: new LockTimeoutError({ cause: new Error("busy") }) }))
+    const busy = busyError
 
     const write = makeQuery({
       name: "write",

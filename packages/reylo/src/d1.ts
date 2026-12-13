@@ -64,7 +64,7 @@ export function batch<const Queries extends ReadonlyArray<BatchQuery<unknown, un
       return yield* new D1BatchError({ message: "D1 returned an unexpected batch result count." })
     }
 
-    return yield* Effect.forEach(prepared, (query, index) => query.decode(results[index]))
+    return yield* Effect.forEach(prepared, (query, index) => query.decode(results[index] ?? []))
   }).pipe(Effect.withSpan("@chr33s/effected-reylo.d1.batch"))
 
   // SAFETY: preparation and decoding preserve each query's position, output, and codec services.

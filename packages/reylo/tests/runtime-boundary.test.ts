@@ -4,6 +4,8 @@ import { join, relative } from "node:path"
 import { it } from "node:test"
 import { Predicate, Schema } from "effect"
 import * as esbuild from "esbuild"
+import { ENGINE_VERSION } from "../src/reylo.ts"
+import { TOOLING_VERSION } from "../src/tooling.ts"
 import {
   ADAPTERS,
   FORWARDING,
@@ -84,6 +86,9 @@ it("imports only effect and other neutral files from neutral sources", () => {
     const text = readFileSync(join(root, "src", name), "utf8")
 
     for (const [, specifier] of text.matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g)) {
+      if (specifier === undefined) {
+        continue
+      }
       const allowed =
         isEffect(specifier) ||
         (name === "d1.ts" && specifier === "@effect/sql-d1") ||
@@ -119,21 +124,31 @@ const rejects = async (contents: string, importer = "query.ts") => {
 
 it("fails the neutral build on imports outside the boundary", async () => {
   await rejects(`import "node:fs"`)
-  await rejects(`import { Buffer } from "buffer"; console.log(Buffer)`)
+  await rejects(`import { ENGINE_VERSION } from "../src/reylo.ts"
+import { TOOLING_VERSION } from "../src/tooling.ts"
+import { Buffer } from "buffer"; console.log(Buffer)`)
   await rejects(`import * as Pg from "@effect/sql-pg"; console.log(Pg)`)
   await rejects(`import * as Engine from "@reylosql/sqlite"; console.log(Engine)`)
-  await rejects(`import { parse } from "yaml"; console.log(parse)`)
+  await rejects(`import { ENGINE_VERSION } from "../src/reylo.ts"
+import { TOOLING_VERSION } from "../src/tooling.ts"
+import { parse } from "yaml"; console.log(parse)`)
   await rejects(`import * as Node from "@effect/platform-node/NodeServices"; console.log(Node)`)
-  await rejects(`import { host } from "./host.ts"; console.log(host)`)
-  await rejects(`import { Session } from "./analysis.ts"; console.log(Session)`)
-  await rejects(`import { D1Client } from "@effect/sql-d1"; console.log(D1Client)`)
+  await rejects(`import { ENGINE_VERSION } from "../src/reylo.ts"
+import { TOOLING_VERSION } from "../src/tooling.ts"
+import { host } from "./host.ts"; console.log(host)`)
+  await rejects(`import { ENGINE_VERSION } from "../src/reylo.ts"
+import { TOOLING_VERSION } from "../src/tooling.ts"
+import { Session } from "./analysis.ts"; console.log(Session)`)
+  await rejects(`import { ENGINE_VERSION } from "../src/reylo.ts"
+import { TOOLING_VERSION } from "../src/tooling.ts"
+import { D1Client } from "@effect/sql-d1"; console.log(D1Client)`)
 })
 
 it("built dist/runtime.js imports only effect", () => {
   const text = readFileSync(join(root, "dist/runtime.js"), "utf8")
 
-  const specifiers = [...text.matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g)].map(
-    (match) => match[1]
+  const specifiers = [...text.matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g)].flatMap(
+    (match) => (match[1] !== undefined ? [match[1]] : [])
   )
 
   assert.deepEqual(
@@ -165,21 +180,21 @@ const importsOf = (file: string) =>
     ...readFileSync(join(root, file), "utf8").matchAll(
       /(?:^|[\s;])(?:import|export)\s*(?:[^"'();]*?\sfrom\s*)?\(?\s*["']([^"']+)["']/gm
     )
-  ].map((match) => match[1])
+  ].flatMap((match) => (match[1] !== undefined ? [match[1]] : []))
+
+const allowedEntryImport = (path: string) =>
+  isEffect(path) ||
+  path === "@effect/sql-d1" ||
+  path === "./runtime.js" ||
+  path === "./migrate.js" ||
+  path.startsWith("@chr33s/effected-reylo-tooling/")
 
 it("keeps every @chr33s/effected-reylo entry free of the compiler host", () => {
-  const allowed = (path: string) =>
-    isEffect(path) ||
-    path === "@effect/sql-d1" ||
-    path === "./runtime.js" ||
-    path === "./migrate.js" ||
-    path.startsWith("@chr33s/effected-reylo-tooling/")
-
   for (const entry of ["index", "runtime", "d1", "register", "mapper", "vite", "esbuild"]) {
     const imports = importsOf(`dist/${entry}.js`)
 
     assert.deepEqual(
-      imports.filter((path) => !allowed(path)),
+      imports.filter((path) => !allowedEntryImport(path)),
       [],
       `dist/${entry}.js imports beyond effect and @chr33s/effected-reylo-tooling`
     )
@@ -196,6 +211,7 @@ it("keeps every @chr33s/effected-reylo entry free of the compiler host", () => {
 const Packages = Schema.Record(Schema.String, Schema.String)
 
 const Manifest = Schema.Struct({
+  version: Schema.String,
   dependencies: Packages,
   optionalDependencies: Schema.optionalKey(Packages),
   peerDependencies: Schema.optionalKey(Packages),
@@ -206,9 +222,12 @@ const manifest = (path: string) =>
   Schema.decodeUnknownSync(Manifest)(JSON.parse(readFileSync(join(root, path), "utf8")))
 
 it("installs effect alone with @chr33s/effected-reylo, and native engines as optional dependencies of tooling", () => {
+  const main = manifest("package.json")
   const tooling = manifest("tooling/package.json")
 
-  assert.deepEqual(Object.keys(manifest("package.json").dependencies), ["effect"])
+  assert.equal(main.version, TOOLING_VERSION)
+  assert.equal(tooling.version, TOOLING_VERSION)
+  assert.deepEqual(Object.keys(main.dependencies), ["effect"])
 
   for (const engine of [
     "@reylosql/engine-darwin-arm64",
@@ -223,7 +242,7 @@ it("installs effect alone with @chr33s/effected-reylo, and native engines as opt
     assert.equal(tooling.dependencies[engine], undefined, `${engine} is a dependency`)
     assert.equal(
       tooling.optionalDependencies?.[engine],
-      "0.10.0",
+      ENGINE_VERSION,
       `${engine} is not an optional dependency`
     )
   }

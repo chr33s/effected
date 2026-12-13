@@ -13,6 +13,9 @@ import { until } from "./vite-helpers.ts"
 
 const dirs: Array<string> = []
 
+const countWatchers = () =>
+  process.getActiveResourcesInfo().filter((name) => name === "FSEventWrap").length
+
 after(() => {
   for (const dir of dirs) {
     rmSync(dir, { recursive: true, force: true })
@@ -318,10 +321,7 @@ describe("analysis owner", () => {
     const first = new AnalysisOwner(true)
     const second = new AnalysisOwner(false)
 
-    const watchers = () =>
-      process.getActiveResourcesInfo().filter((name) => name === "FSEventWrap").length
-
-    const before = watchers()
+    const before = countWatchers()
 
     await first.compile(firstProject.query)
     await second.compile(secondProject.query)
@@ -333,15 +333,23 @@ describe("analysis owner", () => {
       closed = true
     })
 
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50)
+    })
     assert.equal(closed, false)
     const finished = unlock()
 
     await pending
     await closing
     await finished
-    await new Promise((resolve) => setImmediate(resolve))
-    assert.equal(watchers(), before, "close must release watchers after pending analysis settles")
+    await new Promise((resolve) => {
+      setImmediate(resolve)
+    })
+    assert.equal(
+      countWatchers(),
+      before,
+      "close must release watchers after pending analysis settles"
+    )
     await first.close()
     const still = await second.compile(secondProject.query)
 
@@ -407,7 +415,9 @@ describe("analysis owner", () => {
       const deadline = Date.now() + 8000
 
       while (!invalidated.includes(queries.query) && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 20))
+        await new Promise((resolve) => {
+          setTimeout(resolve, 20)
+        })
       }
 
       assert.ok(invalidated.includes(queries.query), "external config must invalidate the query")

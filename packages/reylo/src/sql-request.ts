@@ -26,7 +26,7 @@ export function sqlLocation(text: string, bytes: number): SqlLocation {
 
 /** Replace `scheme://user:password@` so diagnostics and emitted failures can be shown. */
 export function redactSecrets(text: string): string {
-  return text.replaceAll(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@]*)@/giu, "$1redacted@")
+  return text.replaceAll(/([a-z][a-z0-9+.-]*:\/\/)([^/\s]+)@/giu, "$1redacted@")
 }
 
 /**

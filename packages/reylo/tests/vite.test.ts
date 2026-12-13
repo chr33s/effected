@@ -53,8 +53,17 @@ afterEach(async () => {
   }
 
   // Let the kernel finish tearing the watchers down before the next test installs its own.
-  await new Promise((resolve) => setTimeout(resolve, 250))
+  await new Promise((resolve) => {
+    setTimeout(resolve, 250)
+  })
 })
+
+function packedPaths(stdout: string) {
+  // SAFETY: `npm pack --json` writes one array of pack manifests whose files are `{ path }`.
+  const listing = JSON.parse(stdout) as Array<{ files: Array<{ path: string }> }>
+
+  return new Set((listing[0]?.files ?? []).map((file) => file.path))
+}
 
 after(async () => {
   for (const watcher of watchers) {
@@ -184,13 +193,6 @@ describe("vite integration", { concurrency: 1 }, () => {
         join(workspace, "tooling")
       )
 
-      const packedPaths = (stdout: string) => {
-        // SAFETY: `npm pack --json` writes one array of pack manifests whose files are `{ path }`.
-        const listing = JSON.parse(stdout) as Array<{ files: Array<{ path: string }> }>
-
-        return new Set((listing[0]?.files ?? []).map((file) => file.path))
-      }
-
       const paths = packedPaths(packed.stdout)
       const toolingPaths = packedPaths(toolingPacked.stdout)
 
@@ -312,12 +314,8 @@ describe("vite integration", { concurrency: 1 }, () => {
       const api = server.environments.api
       const edge = server.environments.edge
 
-      assert.equal(vite.isRunnableDevEnvironment(api), true)
-      assert.equal(vite.isRunnableDevEnvironment(edge), true)
-
-      if (!vite.isRunnableDevEnvironment(api) || !vite.isRunnableDevEnvironment(edge)) {
-        throw new Error("expected runnable server environments")
-      }
+      assert.ok(api && vite.isRunnableDevEnvironment(api))
+      assert.ok(edge && vite.isRunnableDevEnvironment(edge))
 
       const loaded = await api.runner.import("/app.ts")
 
@@ -563,7 +561,7 @@ import.meta.hot.accept("./raw.sql?url", (mod) => updates.push(mod.default))
 
       const api = server.environments.api
 
-      if (!vite.isRunnableDevEnvironment(api)) {
+      if (!api || !vite.isRunnableDevEnvironment(api)) {
         throw new Error("api environment is not runnable")
       }
 
@@ -598,7 +596,7 @@ import.meta.hot.accept("./raw.sql?url", (mod) => updates.push(mod.default))
 
       const api = server.environments.api
 
-      if (!vite.isRunnableDevEnvironment(api)) {
+      if (!api || !vite.isRunnableDevEnvironment(api)) {
         throw new Error("api environment is not runnable")
       }
 
@@ -678,7 +676,7 @@ import.meta.hot.accept("./raw.sql?url", (mod) => updates.push(mod.default))
       await server.ssrLoadModule("/app.ts")
       const api = server.environments.api
 
-      if (!vite.isRunnableDevEnvironment(api)) {
+      if (!api || !vite.isRunnableDevEnvironment(api)) {
         throw new Error("api environment is not runnable")
       }
 
@@ -870,7 +868,9 @@ import.meta.hot.accept("./raw.sql?url", (mod) => updates.push(mod.default))
 
       await queryRow(server, db)
       // macOS can deliver fixture creation events after the first SSR load.
-      await new Promise((resolve) => setTimeout(resolve, 400))
+      await new Promise((resolve) => {
+        setTimeout(resolve, 400)
+      })
       await queryRow(server, db)
       const afterLoad = loads(dir)
 
@@ -883,10 +883,14 @@ import.meta.hot.accept("./raw.sql?url", (mod) => updates.push(mod.default))
 
       database.close()
       writeFileSync(join(dir, ".reylo/watch-noise.json"), "{}\n")
-      await new Promise((resolve) => setTimeout(resolve, 400))
+      await new Promise((resolve) => {
+        setTimeout(resolve, 400)
+      })
       await queryRow(server, db)
       assert.equal(loads(dir), afterLoad)
-      await new Promise((resolve) => setTimeout(resolve, 400))
+      await new Promise((resolve) => {
+        setTimeout(resolve, 400)
+      })
       assert.equal(loads(dir), afterLoad)
       rmSync(dir, { recursive: true, force: true })
     })
@@ -1461,7 +1465,9 @@ void row
       const noiseCount = walWatch.outputs.length
       const noiseFailures = walWatch.failures.length
 
-      await new Promise((resolve) => setTimeout(resolve, 500))
+      await new Promise((resolve) => {
+        setTimeout(resolve, 500)
+      })
       assert.equal(walWatch.outputs.length, noiseCount)
       assert.equal(walWatch.failures.length, noiseFailures)
       database.close()

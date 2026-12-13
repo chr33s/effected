@@ -57,14 +57,24 @@ export interface BatchQuery<A, R = never> {
   }
 }
 
-/** Cache identity is the serialized key; the statement rides along for the lookup. */
+/** Cache identity is the serialized key; the statement rides along only until the miss executes. */
 class CacheKey implements Equal.Equal {
   readonly id: string
-  readonly execute: Effect.Effect<DriverRows, SqlError, SqlClient.SqlClient>
+  #execute: Effect.Effect<DriverRows, SqlError, SqlClient.SqlClient> | undefined
 
   constructor(id: string, execute: Effect.Effect<DriverRows, SqlError, SqlClient.SqlClient>) {
     this.id = id
-    this.execute = execute
+    this.#execute = execute
+  }
+
+  run(): Effect.Effect<DriverRows, SqlError, SqlClient.SqlClient> {
+    const effect = this.#execute
+
+    this.#execute = undefined
+
+    return (
+      effect ?? Effect.die(new Error(`QueryCache lookup for ${this.id} had no execution handle`))
+    )
   }
 
   [Equal.symbol](that: Equal.Equal): boolean {
@@ -93,7 +103,7 @@ export class QueryCacheStore {
     const timeToLive = options?.timeToLive ?? Duration.infinity
 
     return Effect.map(
-      Cache.makeWith((key: CacheKey) => key.execute, {
+      Cache.makeWith((key: CacheKey) => key.run(), {
         capacity: options?.capacity ?? 1024,
         timeToLive: (exit) => (Exit.isSuccess(exit) ? timeToLive : Duration.zero),
         requireServicesAt: "lookup"
@@ -273,21 +283,16 @@ export function makeQuery<
 > {
   const encode = Schema.encodeEffect(descriptor.input)
 
-  if (
-    descriptor.program !== undefined &&
-    descriptor.dialect !== "postgres" &&
-    descriptor.dialect !== "sqlite"
-  ) {
+  const dialect = descriptor.dialect ?? "sqlite"
+
+  if (descriptor.program !== undefined && dialect !== "postgres" && dialect !== "sqlite") {
     throw new Error("Repeated expressions require the Postgres or SQLite dialect")
   }
 
   const compile =
     descriptor.program === undefined
       ? undefined
-      : statementCompiler(
-          descriptor.program,
-          descriptor.dialect === "sqlite" ? "sqlite" : "postgres"
-        )
+      : statementCompiler(descriptor.program, dialect === "sqlite" ? "sqlite" : "postgres")
 
   const inputContract = descriptor.inputContract ?? descriptor.input
 
@@ -369,11 +374,10 @@ export function makeQuery<
   const once = Effect.fnUntraced(function* (
     sql: SqlClient.SqlClient,
     text: string,
-    parameters: ReadonlyArray<DriverValue>
+    parameters: ReadonlyArray<DriverValue>,
+    retry = read && retryReads
   ) {
-    const rows = yield* attempt(sql, read && retryReads, safe, () =>
-      driverRows(sql, text, parameters)
-    )
+    const rows = yield* attempt(sql, retry, safe, () => driverRows(sql, text, parameters))
 
     return Stream.fromIterable(
       yield* decodeStreamRows(cardinality, rows, decodeRow, descriptor.identity)
@@ -387,7 +391,7 @@ export function makeQuery<
         const sql = yield* SqlClient.SqlClient
 
         if (cardinality !== "many") {
-          return yield* once(sql, text, parameters)
+          return yield* once(sql, text, parameters, false)
         }
 
         return driverRows(sql, text, parameters).stream.pipe(
@@ -634,11 +638,13 @@ const decodeOne = Effect.fnUntraced(function* <R, Services>(
   decodeRow: RowDecoder<R, Services>,
   identity: string
 ) {
-  if (rows.length !== 1) {
+  const first = rows[0]
+
+  if (rows.length !== 1 || first === undefined) {
     return yield* cardinalityFailure("one", rows.length, identity)
   }
 
-  return yield* decodeRow(rows[0])
+  return yield* decodeRow(first)
 })
 
 const decodeMaybe = Effect.fnUntraced(function* <R, Services>(
@@ -650,11 +656,13 @@ const decodeMaybe = Effect.fnUntraced(function* <R, Services>(
     return yield* cardinalityFailure("maybeOne", rows.length, identity)
   }
 
-  if (rows.length === 0) {
+  const first = rows[0]
+
+  if (first === undefined) {
     return Option.none<R>()
   }
 
-  return Option.some(yield* decodeRow(rows[0]))
+  return Option.some(yield* decodeRow(first))
 })
 
 function pageSize(requested: number | undefined, option: "chunkSize" | "pageSize") {
@@ -692,17 +700,37 @@ function isSingleRead(
   sql: string,
   dialect: QueryDescriptor<Schema.Top, Schema.Top, Cardinality>["dialect"]
 ): boolean {
-  const words = [...sqlTokens(sql, dialect)].flatMap((token) =>
-    token.kind === "word" ? [token.text.toLowerCase()] : []
-  )
+  const tokens = [...sqlTokens(sql, dialect)]
+  const firstWord = tokens.find((token) => token.kind === "word")?.text.toLowerCase() ?? ""
 
-  return (
-    ["select", "with", "values"].includes(words[0] ?? "") &&
-    !words.some((word) =>
-      ["insert", "update", "delete", "merge", "replace", "into"].includes(word)
-    ) &&
-    splitSql(sql, dialect).length === 1
-  )
+  if (!["select", "with", "values"].includes(firstWord)) {
+    return false
+  }
+
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]
+
+    if (token?.kind !== "word") {
+      continue
+    }
+
+    const word = token.text.toLowerCase()
+
+    if (["insert", "update", "delete", "merge", "into"].includes(word)) {
+      return false
+    }
+
+    // `REPLACE(...)` is a scalar string function; `REPLACE INTO` / `OR REPLACE` is a write.
+    if (word === "replace") {
+      const next = tokens[i + 1]
+
+      if (!(next?.kind === "symbol" && next.text === "(")) {
+        return false
+      }
+    }
+  }
+
+  return splitSql(sql, dialect).length === 1
 }
 
 function cardinalityFailure(expected: Cardinality, received: number, identity: string) {
@@ -735,12 +763,26 @@ function sameCatalog(
   return true
 }
 
+function isPlainRecord(value: unknown): value is object {
+  if (!Predicate.isReadonlyObject(value) || Array.isArray(value)) {
+    return false
+  }
+
+  const proto: unknown = Object.getPrototypeOf(value)
+
+  return proto === Object.prototype || proto === null
+}
+
 function isParameterRecord(value: unknown): value is DriverRecord {
-  return Predicate.isReadonlyObject(value) && Object.values(value).every(isDriverValue)
+  return isPlainRecord(value) && Object.values(value).every((entry) => isDriverValue(entry))
 }
 
 function isDriverValue(value: unknown): value is DriverValue {
-  return (
+  return isDriverValueSeen(value, new WeakSet())
+}
+
+function isDriverValueSeen(value: unknown, seen: WeakSet<object>): value is DriverValue {
+  if (
     Predicate.isNullish(value) ||
     Predicate.isString(value) ||
     Predicate.isNumber(value) ||
@@ -748,10 +790,34 @@ function isDriverValue(value: unknown): value is DriverValue {
     Predicate.isBoolean(value) ||
     Predicate.isDate(value) ||
     Predicate.isUint8Array(value) ||
-    value instanceof ArrayBuffer ||
-    (Array.isArray(value) && value.every(isDriverValue)) ||
-    (Predicate.isReadonlyObject(value) && Object.values(value).every(isDriverValue))
-  )
+    value instanceof ArrayBuffer
+  ) {
+    return true
+  }
+
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      return false
+    }
+    seen.add(value)
+    const ok = value.every((entry) => isDriverValueSeen(entry, seen))
+    seen.delete(value)
+
+    return ok
+  }
+
+  if (isPlainRecord(value)) {
+    if (seen.has(value)) {
+      return false
+    }
+    seen.add(value)
+    const ok = Object.values(value).every((entry) => isDriverValueSeen(entry, seen))
+    seen.delete(value)
+
+    return ok
+  }
+
+  return false
 }
 
 function isDriverRow(row: ReadonlyArray<unknown>): row is ReadonlyArray<DriverValue> {

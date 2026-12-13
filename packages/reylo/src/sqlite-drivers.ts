@@ -49,7 +49,18 @@ type Sqlite3Module = {
 type Opener = (require: NodeJS.Require, path: string) => Promise<SqliteDriver>
 
 function sync(name: string, database: SyncDatabase): SqliteDriver {
-  const version = database.prepare("select sqlite_version() as v").get().v
+  let version: string
+
+  try {
+    version = database.prepare("select sqlite_version() as v").get().v
+  } catch (error) {
+    try {
+      database.close()
+    } catch {
+      // Ignore close error on failed init.
+    }
+    throw error
+  }
 
   return {
     name,
@@ -125,11 +136,20 @@ async function openSqlite3(require: NodeJS.Require, path: string): Promise<Sqlit
     )
   })
 
-  const version = await new Promise<string>((done, fail) =>
-    database.get("select sqlite_version() as v", (error, row) =>
-      error ? fail(error) : done(row.v)
-    )
-  )
+  let version: string
+
+  try {
+    version = await new Promise<string>((done, fail) => {
+      database.get("select sqlite_version() as v", (error, row) =>
+        error ? fail(error) : done(row.v)
+      )
+    })
+  } catch (error) {
+    await new Promise<void>((done) => {
+      database.close(() => done())
+    })
+    throw error
+  }
 
   return {
     name: "sqlite3",
@@ -144,7 +164,10 @@ async function openSqlite3(require: NodeJS.Require, path: string): Promise<Sqlit
           done(error ? error.message.replace(/^SQLITE_\w+: /u, "") : undefined)
         })
       }),
-    close: () => new Promise((done) => database.close(() => done()))
+    close: () =>
+      new Promise((done) => {
+        database.close(() => done())
+      })
   }
 }
 
@@ -177,7 +200,7 @@ function wranglerConfig(dir: string): string {
 async function openD1(require: NodeJS.Require, path: string): Promise<SqliteDriver> {
   const entry = require.resolve("wrangler")
   const dir = dirname(require.resolve("./package.json"))
-  const key = `${entry}\0${dir}`
+  const key = `${entry}\0${dir}\0${path}`
   const config = wranglerConfig(dir)
   let held = d1s.get(key)
 
@@ -269,9 +292,9 @@ async function startD1(entry: string, dir: string, ended: () => void): Promise<D
   let next = 0
   let sent: string | undefined
 
-  const gone = new Promise<never>((_, fail) =>
+  const gone = new Promise<never>((_, fail) => {
     child.once("exit", () => fail(new Error("D1's process ended")))
-  )
+  })
 
   gone.catch(() => undefined)
 
@@ -313,19 +336,19 @@ async function startD1(entry: string, dir: string, ended: () => void): Promise<D
   }
 
   try {
-    const timeout = new Promise<never>((_, fail) =>
+    const timeout = new Promise<never>((_, fail) => {
       setTimeout(() => fail(new Error("workerd did not start")), D1_START).unref()
-    )
+    })
 
     const ready = await Promise.race([
       gone,
       timeout,
       // SAFETY: the D1 proxy's first message is `ready`.
-      new Promise<ProxyMessage>((done) =>
+      new Promise<ProxyMessage>((done) => {
         child.once("message", (raw) =>
           done(Option.getOrElse(decodeProxyMessage(raw), () => NO_MESSAGE))
         )
-      )
+      })
     ])
 
     if (!ready.d1) {
@@ -345,7 +368,9 @@ async function startD1(entry: string, dir: string, ended: () => void): Promise<D
     explain: (sql, params, ddl) =>
       new Promise((done) => {
         if (!child.connected) {
-          return done(undefined)
+          done(undefined)
+
+          return
         }
 
         const id = next++
@@ -385,7 +410,13 @@ function wranglerVersion(entry: string): string {
       continue
     }
 
-    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"))
+    let parsed: unknown
+
+    try {
+      parsed = JSON.parse(readFileSync(file, "utf8"))
+    } catch {
+      continue
+    }
 
     if (Predicate.hasProperty(parsed, "name") && parsed.name === "wrangler") {
       return Predicate.hasProperty(parsed, "version") && Predicate.isString(parsed.version)
@@ -450,10 +481,10 @@ export async function openProjectDrivers(root: string, path: string): Promise<Ar
 
 const utf8 = new TextEncoder()
 
+const escapeRegex = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/gu, String.raw`\$&`)
+
 /** Where in the statement a driver's refusal points: the function or token SQLite names. */
 export function placeRefusal(sql: string, message: string) {
-  const escape = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/gu, String.raw`\$&`)
-
   const fn =
     /(?:no such function|not authorized to use function): ([\w$]+)/iu.exec(message)?.[1] ??
     /arguments to function ([\w$]+)\(\)/iu.exec(message)?.[1]
@@ -461,9 +492,9 @@ export function placeRefusal(sql: string, message: string) {
   const near = /near "([^"]+)"/u.exec(message)?.[1]
 
   const found = fn
-    ? new RegExp(`\\b${escape(fn)}\\s*\\(`, "iu").exec(sql)
+    ? new RegExp(`\\b${escapeRegex(fn)}\\s*\\(`, "iu").exec(sql)
     : near
-      ? new RegExp(escape(near), "iu").exec(sql)
+      ? new RegExp(escapeRegex(near), "iu").exec(sql)
       : null
 
   const at = found

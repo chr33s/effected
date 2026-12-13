@@ -21,10 +21,24 @@ import { failure, emitModule, loadModule, tempProject } from "./helpers.ts"
 import type { SqlQuery } from "@chr33s/effected-reylo/runtime"
 
 const mf = new Miniflare({
-  modules: true,
-  script: "export default { fetch() { return new Response('ok') } }",
-  compatibilityDate: "2026-01-01",
-  d1Databases: ["DB"]
+  workers: [
+    {
+      config: {
+        name: "worker",
+        compatibilityDate: "2026-01-01",
+        env: { DB: { type: "d1", id: "DB" } },
+        manifest: {
+          mainModule: "index.js",
+          modules: {
+            "index.js": {
+              type: "esm",
+              contents: "export default { fetch() { return new Response('ok') } }"
+            }
+          }
+        }
+      }
+    }
+  ]
 })
 
 after(() => mf.dispose())
@@ -161,9 +175,10 @@ it("validates every input and contract before submitting any writes", async () =
     )
   }
 
+  const { integers: _integers, ...bigintDescriptor } = descriptor
+
   const bigint = makeQuery({
-    ...descriptor,
-    integers: undefined,
+    ...bigintDescriptor,
     sql: "select 1 as id",
     order: [],
     cardinality: "one",

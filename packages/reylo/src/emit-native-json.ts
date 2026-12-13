@@ -47,35 +47,44 @@ export const hasNativeJson = (source: string, dialect: SqlDialect = "postgres") 
   )
 
 const parse = (source: string) => {
+  const byteSpan = (start: number, end: number): readonly [number, number] => [
+    Buffer.byteLength(source.slice(0, start), "utf8"),
+    Math.max(1, Buffer.byteLength(source.slice(start, end), "utf8"))
+  ]
+
   const comments = [...sqlTokens(source, "postgres", true)].filter((t) => t.kind === "comment")
   const line = comments.find((t) => t.text.startsWith("--") && DIRECTIVE.test(t.text))
 
   if (line) {
     throw new NativeError(
       "Native directives must be block comments, such as /* @pg-native-json name */",
-      line.start,
-      line.end - line.start
+      ...byteSpan(line.start, line.end)
     )
   }
 
   const declarations = comments.filter((t) => /^\/\*\s*@pg-native-json\b/u.test(t.text))
 
   if (declarations.length !== 1) {
+    const extra = declarations[1]
+
     throw new NativeError(
       "Exactly one @pg-native-json declaration is required",
-      declarations[1]?.start,
-      declarations[1] && declarations[1].end - declarations[1].start
+      ...(extra ? byteSpan(extra.start, extra.end) : ([0, 1] as const))
     )
   }
   const declaration = declarations[0]
-  const at = [declaration.start, declaration.end - declaration.start] as const
+
+  if (declaration === undefined) {
+    throw new NativeError("Exactly one @pg-native-json declaration is required")
+  }
+  const at = byteSpan(declaration.start, declaration.end)
 
   const match =
     /^\/\*\s*@pg-native-json\s+([A-Za-z_]\w*(?:\[\])?(?:\s+[A-Za-z_]\w*(?:\[\])?)*)\s*\*\/$/u.exec(
       declaration.text
     )
 
-  if (!match) {
+  if (!match || match[1] === undefined) {
     throw new NativeError("Invalid @pg-native-json declaration", ...at)
   }
   const names = match[1].trim().split(/\s+/u)
@@ -86,10 +95,11 @@ const parse = (source: string) => {
   const lists = comments.filter((t) => /^\/\*\s*@pg-in\b/u.test(t.text))
 
   if (lists.length > 1) {
+    const extra = lists[1]
+
     throw new NativeError(
       "Only one independent @pg-in predicate is supported",
-      lists[1].start,
-      lists[1].end - lists[1].start
+      ...(extra ? byteSpan(extra.start, extra.end) : ([0, 1] as const))
     )
   }
   const marker = lists[0]
@@ -98,11 +108,13 @@ const parse = (source: string) => {
     marker && /^\/\*\s*@pg-in\s+([A-Za-z_]\w*)\s+:([A-Za-z_]\w*)\s*\*\/$/u.exec(marker.text)
 
   if (marker && !listMatch) {
-    throw new NativeError("Invalid @pg-in predicate", marker.start, marker.end - marker.start)
+    throw new NativeError("Invalid @pg-in predicate", ...byteSpan(marker.start, marker.end))
   }
 
   const list =
-    marker && listMatch ? { ...marker, column: listMatch[1], name: listMatch[2] } : undefined
+    marker && listMatch && listMatch[1] !== undefined && listMatch[2] !== undefined
+      ? { ...marker, column: listMatch[1], name: listMatch[2] }
+      : undefined
 
   const scalar = names.filter((name) => !name.endsWith("[]"))
   const listNames = names.filter((name) => name.endsWith("[]"))
@@ -132,11 +144,11 @@ const parse = (source: string) => {
       ]
     : []
 
-  const alias = (index: number) => `__pg_native_${list!.name}_${index}`
+  const alias = (index: number) => `__pg_native_${list?.name ?? ""}_${index}`
 
   const replacement = (count: number) =>
-    count
-      ? ` ${list!.column} IN (${Array.from({ length: count }, (_, i) => `:${alias(i)}`).join(",")}) `
+    count && list
+      ? ` ${list.column} IN (${Array.from({ length: count }, (_, i) => `:${alias(i)}`).join(",")}) `
       : " 1=0 "
 
   const sample = (count: number) =>
@@ -149,16 +161,18 @@ const parse = (source: string) => {
     if (!list) {
       return { ...diagnostic, message }
     }
-    const replaced = replacement(count).length
-    const shift = replaced - (list.end - list.start)
+    const listStart = Buffer.byteLength(source.slice(0, list.start), "utf8")
+    const listEnd = Buffer.byteLength(source.slice(0, list.end), "utf8")
+    const replaced = Buffer.byteLength(replacement(count), "utf8")
+    const shift = replaced - (listEnd - listStart)
 
     const origin = (offset: number, last: boolean) =>
-      offset < list.start
+      offset < listStart
         ? offset
-        : offset < list.start + replaced
+        : offset < listStart + replaced
           ? last
-            ? list.end - 1
-            : list.start
+            ? listEnd - 1
+            : listStart
           : offset - shift
 
     const start = origin(diagnostic.start, false)
@@ -170,6 +184,57 @@ const parse = (source: string) => {
   return { source, scalar, list, alias, sample, locate, program }
 }
 
+const identifier = (text: string | undefined) => /^[A-Za-z_]\w*$/u.test(text ?? "")
+
+const parameters = (parts: ReadonlyArray<string>) =>
+  parts.flatMap((t, i) => {
+    const next = parts[i + 1]
+
+    return t === ":" && parts[i - 1] !== ":" && next !== undefined && next !== ":" ? [next] : []
+  })
+
+const split = (parts: ReadonlyArray<string>) => {
+  const out: Array<Array<string>> = [[]]
+  let depth = 0
+
+  for (const token of parts) {
+    if (token === "(") {
+      depth++
+    }
+
+    if (token === ")") {
+      depth--
+    }
+
+    if (token === "," && depth === 0) {
+      out.push([])
+    } else {
+      out.at(-1)?.push(token)
+    }
+  }
+
+  return out
+}
+
+const isScalarTerm = (term: ReadonlyArray<string>) => {
+  const first = term[0]
+
+  if (
+    term.length === 1 &&
+    first !== undefined &&
+    (/^(?:NULL|TRUE|FALSE|DEFAULT)$/iu.test(first) || first.startsWith("'"))
+  ) {
+    return true
+  }
+
+  // Numbers tokenize as one-character symbols: digits, a sign and a decimal point.
+  if (term.every((t) => t.length === 1) && /^-?(?:\d+(?:\.\d*)?|\.\d+)$/u.test(term.join(""))) {
+    return true
+  }
+
+  return /^: [A-Za-z_]\w*(?: : : (?:text|bigint|double precision))*$/iu.test(term.join(" "))
+}
+
 /** A deliberately small token AST proves native parameters never share a typed expression. */
 const independent = (source: string, names: ReadonlyArray<string>) => {
   const tokens = [...sqlTokens(source, "postgres")].map((t) => t.text)
@@ -179,33 +244,6 @@ const independent = (source: string, names: ReadonlyArray<string>) => {
     tokens.pop()
   }
   const upper = tokens.map((t) => t.toUpperCase())
-  const identifier = (text: string | undefined) => /^[A-Za-z_]\w*$/u.test(text ?? "")
-
-  const parameters = (parts: ReadonlyArray<string>) =>
-    parts.flatMap((t, i) => (t === ":" && parts[i + 1] ? [parts[i + 1]] : []))
-
-  const split = (parts: ReadonlyArray<string>) => {
-    const out: Array<Array<string>> = [[]]
-    let depth = 0
-
-    for (const token of parts) {
-      if (token === "(") {
-        depth++
-      }
-
-      if (token === ")") {
-        depth--
-      }
-
-      if (token === "," && depth === 0) {
-        out.push([])
-      } else {
-        out.at(-1)!.push(token)
-      }
-    }
-
-    return out
-  }
 
   const close = (start: number) => {
     let depth = 1
@@ -236,21 +274,7 @@ const independent = (source: string, names: ReadonlyArray<string>) => {
     uses.set(name, context)
   }
 
-  const scalar = (term: ReadonlyArray<string>) => {
-    if (
-      term.length === 1 &&
-      (/^(?:NULL|TRUE|FALSE|DEFAULT)$/iu.test(term[0]) || term[0].startsWith("'"))
-    ) {
-      return true
-    }
-
-    // Numbers tokenize as one-character symbols: digits, a sign and a decimal point.
-    if (term.every((t) => t.length === 1) && /^-?(?:\d+(?:\.\d*)?|\.\d+)$/u.test(term.join(""))) {
-      return true
-    }
-
-    return /^: [A-Za-z_]\w*(?: : : (?:text|bigint|double precision))*$/iu.test(term.join(" "))
-  }
+  const scalar = isScalarTerm
 
   const setters = (parts: ReadonlyArray<string>, native: boolean) => {
     for (const term of split(parts)) {
@@ -291,7 +315,7 @@ const independent = (source: string, names: ReadonlyArray<string>) => {
       }
       const term = terms[i]
 
-      if (!scalar(term)) {
+      if (term === undefined || !scalar(term)) {
         throw new Error("Native INSERT requires scalar terms")
       }
 
@@ -364,7 +388,7 @@ const independent = (source: string, names: ReadonlyArray<string>) => {
     }
     const body = tokens.slice(where + 1)
     const members = names.flatMap((name, i) => (i ? [",", ":", name] : [":", name]))
-    const expected = [body[0], "IN", "(", ...members, ")"]
+    const expected: Array<string> = [body[0] ?? "", "IN", "(", ...members, ")"]
     const suffix = body.slice(expected.length)
 
     if (
@@ -608,7 +632,11 @@ const checkNative = Effect.fn("Emit.nativeJsonContract")(function* (
     }
   }
 
-  const base = contracts.at(-1)!
+  const base = contracts.at(-1)
+
+  if (!base) {
+    return reject("Native analysis produced no contract")
+  }
   // The fixed empty-list predicate is 1=0, so its nullable annotations cannot describe a returned row.
   const returning = query.list ? contracts.slice(1) : contracts
 

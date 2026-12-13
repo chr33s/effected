@@ -19,7 +19,7 @@ export { analysisWithBases, bareName, isMysqlSet, jsonSchemaOf, withBases } from
 export type Dialect = "postgres" | "sqlite" | "mysql"
 
 /** The native engine release; @chr33s/effected-reylo-tooling pins every `@reylosql/engine-*` package to it. */
-export const ENGINE_VERSION = "0.10.0"
+export const ENGINE_VERSION = "0.11.1"
 
 /** The platform packages, by `<platform>-<arch>`, with `-musl` on musl Linux. */
 export const PLATFORM_PACKAGES = {
@@ -347,9 +347,17 @@ export class MissingEngine extends Error {
   }
 }
 
+let muslCached: boolean | undefined
+
 /** Whether this is a musl Linux (Alpine). */
 export function isMusl(): boolean {
+  if (muslCached !== undefined) {
+    return muslCached
+  }
+
   if (process.platform !== "linux") {
+    muslCached = false
+
     return false
   }
 
@@ -360,17 +368,24 @@ export function isMusl(): boolean {
     if (
       Predicate.isObject(report) &&
       Predicate.hasProperty(report, "header") &&
-      Predicate.isObject(report.header) &&
-      "glibcVersionRuntime" in report.header
+      Predicate.isObject(report.header)
     ) {
-      return !report.header.glibcVersionRuntime
+      const glibc = Predicate.hasProperty(report.header, "glibcVersionRuntime")
+        ? report.header.glibcVersionRuntime
+        : undefined
+
+      muslCached = !glibc
+
+      return muslCached
     }
   } catch {
     // Fall through to ldd check.
   }
 
   try {
-    return execSync("ldd --version 2>&1", { encoding: "utf8" }).includes("musl")
+    muslCached = execSync("ldd --version 2>&1", { encoding: "utf8" }).includes("musl")
+
+    return muslCached
   } catch (error) {
     const out =
       Predicate.hasProperty(error, "stdout") && Predicate.isString(error.stdout) ? error.stdout : ""
@@ -378,7 +393,9 @@ export function isMusl(): boolean {
     const err =
       Predicate.hasProperty(error, "stderr") && Predicate.isString(error.stderr) ? error.stderr : ""
 
-    return `${out}${err}`.includes("musl")
+    muslCached = `${out}${err}`.includes("musl")
+
+    return muslCached
   }
 }
 
@@ -451,6 +468,8 @@ export function nativeBinary(projectDir?: string): string {
   )
 }
 
+const MAX_ANSWER_CACHE = 4096
+
 /**
  * Answers the host may reuse when running against a host-managed database (PGlite / SQLite files).
  */
@@ -468,7 +487,26 @@ export class AnswerCache {
     const answer = await fetch()
 
     if (!("error" in answer)) {
-      this.#entries.set(need.id, { at: Date.now(), answer })
+      const now = Date.now()
+
+      if (this.#entries.size >= MAX_ANSWER_CACHE) {
+        for (const [key, entry] of this.#entries) {
+          if (now - entry.at >= 60_000) {
+            this.#entries.delete(key)
+          }
+        }
+
+        if (this.#entries.size >= MAX_ANSWER_CACHE) {
+          const oldest = this.#entries.keys().next().value
+
+          if (oldest !== undefined) {
+            this.#entries.delete(oldest)
+          }
+        }
+      }
+
+      this.#entries.delete(need.id)
+      this.#entries.set(need.id, { at: now, answer })
     }
 
     return answer
@@ -762,11 +800,11 @@ class Channel {
     const id = reply.id ?? this.#pending.keys().next().value
     const done = id === undefined ? undefined : this.#pending.get(id)
 
-    if (!done) {
+    if (id === undefined || !done) {
       return
     }
 
-    this.#pending.delete(id!)
+    this.#pending.delete(id)
     done(reply)
 
     if (this.#pending.size === 0) {
@@ -989,7 +1027,11 @@ export class Engine {
     }
 
     if (this.#kept.size >= KEPT_ANSWERS) {
-      this.#kept.delete(this.#kept.keys().next().value!)
+      const oldest = this.#kept.keys().next().value
+
+      if (oldest !== undefined) {
+        this.#kept.delete(oldest)
+      }
     }
     this.#kept.set(key, answer)
 
@@ -1093,7 +1135,7 @@ export type NativeProject = {
   /** Where the URL came from, for a diagnostic: never the URL itself. */
   readonly urlSource: string
   /** Re-runs `$(command)` substitutions in `direct_url` after an auth refusal. */
-  readonly refreshUrl?: () => string | undefined
+  readonly refreshUrl?: (() => string | undefined) | undefined
   /** Cache-only analysis: `.reylo/` entries only, and never a connection. */
   readonly offline: boolean
   /** The project file and the `.env` files. */
@@ -1199,10 +1241,7 @@ export function readEnvFile(path: string): Map<string, string> {
 
     const start = at + eq + 1 + (/^[ \t]*/u.exec(line.slice(eq + 1))?.[0].length ?? 0)
 
-    let raw = text
-      .slice(start, end)
-      .split("#")[0]
-      .replace(/[ \t]+$/u, "")
+    let raw = (text.slice(start, end).split("#")[0] ?? "").replace(/[ \t]+$/u, "")
 
     const quote = text[start]
 
@@ -1210,8 +1249,20 @@ export function readEnvFile(path: string): Map<string, string> {
       const escaped: Array<number> = []
       let close = text.indexOf(quote, start + 1)
 
-      for (; close >= 0 && text[close - 1] === "\\"; close = text.indexOf(quote, close + 1)) {
-        escaped.push(close)
+      if (quote !== "'") {
+        const isEscaped = (pos: number) => {
+          let slashes = 0
+
+          for (let k = pos - 1; k > start && text[k] === "\\"; k--) {
+            slashes++
+          }
+
+          return slashes % 2 === 1
+        }
+
+        for (; close >= 0 && isEscaped(close); close = text.indexOf(quote, close + 1)) {
+          escaped.push(close)
+        }
       }
 
       const closes = [...(close >= 0 ? [close] : []), ...escaped.reverse()].find((pos) =>
@@ -1224,8 +1275,11 @@ export function readEnvFile(path: string): Map<string, string> {
       }
     }
 
+    const firstChar = raw[0]
     let value =
-      raw.length > 1 && /^["'`]/u.test(raw) && raw.endsWith(raw[0]) ? raw.slice(1, -1) : raw
+      raw.length > 1 && firstChar !== undefined && /^["'`]/u.test(raw) && raw.endsWith(firstChar)
+        ? raw.slice(1, -1)
+        : raw
 
     if (raw.startsWith('"')) {
       value = value.replaceAll(String.raw`\n`, "\n").replaceAll(String.raw`\r`, "\r")
@@ -1244,17 +1298,30 @@ export function readEnvFile(path: string): Map<string, string> {
 function place(text: string, offset: number): string {
   const lines = Buffer.from(text, "utf8").subarray(0, offset).toString("utf8").split("\n")
 
-  return `${lines.length}:${lines.at(-1)!.length + 1}`
+  return `${lines.length}:${(lines.at(-1)?.length ?? 0) + 1}`
 }
 
 const TYPES_KEY = /^types[ \t]*:/mu
-const COMMAND_CACHE = new Map<string, string>()
+const COMMAND_CACHE = new WeakMap<Env, Map<string, string>>()
 
-function runSecretCommand(command: string, cwd: string, env: Env, fresh: boolean): string {
-  const key = `${cwd}\0${command}`
+function runSecretCommand(
+  command: string,
+  cwd: string,
+  env: Env,
+  extraEnv: Readonly<Record<string, string>>,
+  fresh: boolean
+): string {
+  let cache = COMMAND_CACHE.get(env)
+
+  if (cache === undefined) {
+    cache = new Map()
+    COMMAND_CACHE.set(env, cache)
+  }
+
+  const key = `${cwd}\0${command}\0${JSON.stringify(extraEnv)}`
 
   if (!fresh) {
-    const cached = COMMAND_CACHE.get(key)
+    const cached = cache.get(key)
 
     if (cached !== undefined) {
       return cached
@@ -1264,63 +1331,201 @@ function runSecretCommand(command: string, cwd: string, env: Env, fresh: boolean
   const output = execSync(command, {
     cwd,
     // SAFETY: `Env` is a `Readonly<Record<string, string | undefined>>`, matching `NodeJS.ProcessEnv`.
-    env: { ...env },
+    env: { ...env, ...extraEnv },
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"]
   }).replace(/\r?\n$/u, "")
 
-  COMMAND_CACHE.set(key, output)
+  cache.set(key, output)
 
   return output
 }
 
-function expandCommands(
-  template: string,
-  cwd: string,
-  env: Env,
-  fresh: boolean
-):
-  | { readonly ok: true; readonly value: string; readonly hasCommand: boolean }
-  | { readonly ok: false; readonly error: string } {
-  let hasCommand = false
-  let result = ""
-  let i = 0
+function findCommandEnd(template: string, start: number): number {
+  let depth = 1
+  let quote: "'" | '"' | undefined
+  let j = start
 
-  while (i < template.length) {
-    if (template[i] === "$" && template[i + 1] === "(") {
-      let depth = 1
-      let j = i + 2
+  while (j < template.length && depth > 0) {
+    const ch = template[j]
 
-      while (j < template.length && depth > 0) {
-        if (template[j] === "(") {
-          depth++
-        } else if (template[j] === ")") {
-          depth--
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = undefined
+      }
+      j++
+    } else if (quote === '"') {
+      if (ch === "\\" && j + 1 < template.length) {
+        j += 2
+      } else {
+        if (ch === '"') {
+          quote = undefined
         }
         j++
       }
+    } else if (ch === "\\" && j + 1 < template.length) {
+      j += 2
+    } else if (ch === "'" || ch === '"') {
+      quote = ch
+      j++
+    } else if (ch === "(") {
+      depth++
+      j++
+    } else if (ch === ")") {
+      depth--
+      j++
+    } else {
+      j++
+    }
+  }
 
-      if (depth !== 0) {
+  return depth === 0 ? j : -1
+}
+
+type DirectUrlPart =
+  | { readonly kind: "text"; readonly value: string }
+  | { readonly kind: "env"; readonly name: string }
+  | { readonly kind: "command"; readonly command: string }
+
+function parseDirectUrl(
+  template: string
+):
+  | { readonly ok: true; readonly parts: ReadonlyArray<DirectUrlPart> }
+  | { readonly ok: false; readonly error: string } {
+  const parts: Array<DirectUrlPart> = []
+  let i = 0
+  let literal = ""
+
+  const flush = () => {
+    if (literal.length > 0) {
+      parts.push({ kind: "text", value: literal })
+      literal = ""
+    }
+  }
+
+  while (i < template.length) {
+    if (template[i] === "$" && template[i + 1] === "(") {
+      const end = findCommandEnd(template, i + 2)
+
+      if (end < 0) {
         return { ok: false, error: "unterminated $(...) command in direct_url" }
       }
 
-      const command = template.slice(i + 2, j - 1).trim()
-      hasCommand = true
+      flush()
+      parts.push({ kind: "command", command: template.slice(i + 2, end - 1).trim() })
+      i = end
+    } else if (template[i] === "$" && template[i + 1] === "{") {
+      const match = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}/u.exec(template.slice(i))
 
-      try {
-        result += runSecretCommand(command, cwd, env, fresh)
-      } catch (error) {
-        return { ok: false, error: `command $(${command}) failed: ${reason(error)}` }
+      if (match?.[1] !== undefined) {
+        flush()
+        parts.push({ kind: "env", name: match[1] })
+        i += match[0].length
+      } else {
+        literal += template[i]
+        i++
       }
-
-      i = j
     } else {
-      result += template[i]
+      literal += template[i]
       i++
     }
   }
 
-  return { ok: true, value: result, hasCommand }
+  flush()
+
+  return { ok: true, parts }
+}
+
+function expandDirectUrl(
+  template: string,
+  cwd: string,
+  env: Env,
+  lookup: (name: string) => { readonly value: string; readonly source: string } | undefined,
+  fresh: boolean
+):
+  | {
+      readonly ok: true
+      readonly value: string
+      readonly hasCommand: boolean
+      readonly sources: ReadonlyArray<string>
+    }
+  | {
+      readonly ok: false
+      readonly error?: string
+      readonly missing: ReadonlyArray<string>
+      readonly sources: ReadonlyArray<string>
+    } {
+  const parsed = parseDirectUrl(template)
+
+  if (!parsed.ok) {
+    return { ok: false, error: parsed.error, missing: [], sources: [] }
+  }
+
+  const missing: Array<string> = []
+  const sources: Array<string> = []
+  const resolvedEnv = new Map<string, string>()
+
+  const resolveName = (name: string): string => {
+    const hit = lookup(name)
+
+    if (hit) {
+      sources.push(hit.source)
+      resolvedEnv.set(name, hit.value)
+
+      return hit.value
+    }
+
+    missing.push(name)
+
+    return ""
+  }
+
+  // Resolve all ${VAR} references first (both top-level and inside commands) before running any command.
+  const expandedValues: Array<string> = []
+
+  for (const part of parsed.parts) {
+    if (part.kind === "env") {
+      expandedValues.push(resolveName(part.name))
+    } else if (part.kind === "command") {
+      for (const match of part.command.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/gu)) {
+        if (match[1] !== undefined) {
+          resolveName(match[1])
+        }
+      }
+    }
+  }
+
+  if (missing.length > 0) {
+    return { ok: false, missing, sources }
+  }
+
+  const extraEnv = Object.fromEntries(resolvedEnv)
+  let hasCommand = false
+  let value = ""
+  let envIndex = 0
+
+  for (const part of parsed.parts) {
+    if (part.kind === "text") {
+      value += part.value
+    } else if (part.kind === "env") {
+      value += expandedValues[envIndex++] ?? ""
+    } else {
+      hasCommand = true
+
+      try {
+        value += runSecretCommand(part.command, cwd, env, extraEnv, fresh)
+      } catch (error) {
+        return {
+          ok: false,
+          error: `command $(${part.command}) failed: ${reason(error)}`,
+          missing: [],
+          sources
+        }
+      }
+    }
+  }
+
+  return { ok: true, value, hasCommand, sources }
 }
 
 /**
@@ -1420,44 +1625,26 @@ export function resolveNativeProject(
   let refreshUrl: (() => string | undefined) | undefined
 
   if (config.direct_url !== undefined) {
-    const missing: Array<string> = []
-    const sources: Array<string> = []
+    const template = config.direct_url
+    const expanded = expandDirectUrl(template, root, env, lookup, false)
 
-    const envExpanded = config.direct_url.replaceAll(
-      /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/gu,
-      (_, name: string) => {
-        const hit = lookup(name)
+    urlSource = `"direct_url" in ${fileName}${expanded.sources.length > 0 ? `, ${expanded.sources.join(", ")}` : ""}`
 
-        if (hit) {
-          sources.push(hit.source)
-        } else {
-          missing.push(name)
-        }
-
-        return hit?.value ?? ""
+    if (!expanded.ok) {
+      if (expanded.missing.length > 0) {
+        error ??= `${fileName}: "direct_url" names ${expanded.missing.map((name) => `\${${name}}`).join(", ")}, which neither the environment nor ${envFiles.map(shown).join(" nor ")} sets.`
+      } else if (expanded.error !== undefined) {
+        error ??= `${fileName}: ${expanded.error}`
       }
-    )
-
-    urlSource = `"direct_url" in ${fileName}${sources.length > 0 ? `, ${sources.join(", ")}` : ""}`
-
-    if (missing.length > 0) {
-      error ??= `${fileName}: "direct_url" names ${missing.map((name) => `\${${name}}`).join(", ")}, which neither the environment nor ${envFiles.map(shown).join(" nor ")} sets.`
       url = undefined
     } else {
-      const cmd = expandCommands(envExpanded, root, env, false)
+      url = expanded.value
 
-      if (!cmd.ok) {
-        error ??= `${fileName}: ${cmd.error}`
-        url = undefined
-      } else {
-        url = cmd.value
+      if (expanded.hasCommand) {
+        refreshUrl = () => {
+          const refreshed = expandDirectUrl(template, root, env, lookup, true)
 
-        if (cmd.hasCommand) {
-          refreshUrl = () => {
-            const refreshed = expandCommands(envExpanded, root, env, true)
-
-            return refreshed.ok ? refreshed.value : undefined
-          }
+          return refreshed.ok ? refreshed.value : undefined
         }
       }
     }
@@ -1522,11 +1709,20 @@ function offlineDialect(root: string): Dialect | undefined {
 function entryDialects(dir: string): Set<Dialect> {
   const found = new Set<Dialect>()
 
+  let names: Array<string>
+
   try {
-    for (const name of readdirSync(dir)) {
-      if (!name.endsWith(".json")) {
-        continue
-      }
+    names = readdirSync(dir)
+  } catch {
+    return found
+  }
+
+  for (const name of names) {
+    if (!name.endsWith(".json")) {
+      continue
+    }
+
+    try {
       const parsed: unknown = JSON.parse(readFileSync(join(dir, name), "utf8"))
 
       if (
@@ -1535,9 +1731,9 @@ function entryDialects(dir: string): Set<Dialect> {
       ) {
         found.add(parsed.dialect)
       }
+    } catch {
+      continue
     }
-  } catch {
-    return found
   }
 
   return found
@@ -1545,13 +1741,23 @@ function entryDialects(dir: string): Set<Dialect> {
 
 /** `file:./dev.db`, `file:///abs/dev.db`, `sqlite:./dev.db`, `:memory:` → a path relative to `baseDir`. */
 export function sqlitePath(url: string, baseDir: string): string {
-  if (url === ":memory:" || url === "file::memory:") {
+  const stripped = url.replace(/[?#].*$/u, "")
+
+  if (/^(?:(?:file|sqlite):(?:\/\/)?)?:memory:$/iu.test(stripped)) {
     return ":memory:"
   }
 
-  const raw = url.startsWith("file://")
-    ? fileURLToPath(url)
-    : url.replace(/^(file|sqlite):(\/\/)?/u, "")
+  let raw: string
+
+  if (/^file:\/\//iu.test(url)) {
+    try {
+      raw = fileURLToPath(url)
+    } catch {
+      raw = stripped.replace(/^file:\/\//iu, "")
+    }
+  } else {
+    raw = stripped.replace(/^(?:file|sqlite):(?:\/\/)?/iu, "")
+  }
 
   return isAbsolute(raw) ? raw : resolve(baseDir, raw)
 }

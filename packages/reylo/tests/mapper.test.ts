@@ -303,9 +303,9 @@ void fail
 
     const result = await Promise.race([
       compile(project.dir),
-      new Promise<never>((_, reject) =>
+      new Promise<never>((_, reject) => {
         setTimeout(() => reject(new Error("the content mapper hung")), 60_000)
-      )
+      })
     ])
 
     assert.notEqual(result.code, 0, result.output)

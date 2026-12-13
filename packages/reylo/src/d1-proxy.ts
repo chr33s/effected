@@ -54,6 +54,10 @@ type D1Config = {
 const send = (message: Outgoing) => process.send?.(message)
 const [wrangler, dir] = process.argv.slice(2)
 
+if (wrangler === undefined || dir === undefined) {
+  throw new Error("d1-proxy requires wrangler path and working directory arguments")
+}
+
 process.chdir(dir)
 
 // SAFETY: wrangler's main entry exports `getPlatformProxy`.
@@ -96,11 +100,16 @@ if (!db && /\bnew_sqlite_classes\b|\bstorage"?\s*[:=]\s*"sqlite"/u.test(config))
 
   writeFileSync(join(scratch, "wrangler.json"), JSON.stringify(own))
 
-  proxy = await wranglerModule.getPlatformProxy({
-    configPath: join(scratch, "wrangler.json"),
-    persist: false,
-    remoteBindings: false
-  })
+  try {
+    proxy = await wranglerModule.getPlatformProxy({
+      configPath: join(scratch, "wrangler.json"),
+      persist: false,
+      remoteBindings: false
+    })
+  } catch (error) {
+    rmSync(scratch, { recursive: true, force: true })
+    throw error
+  }
   db = Object.values(proxy.env).find(isD1)
 }
 
@@ -120,22 +129,43 @@ const decodeSchemaObject = Schema.decodeUnknownOption(SchemaObject)
 async function replay(d1: D1, ddl: ReadonlyArray<string>) {
   const { results } = await d1
     .prepare(
-      "select type, name from sqlite_schema where type in ('view', 'table') and substr(name, 1, 7) <> 'sqlite_' and substr(name, 1, 4) <> '_cf_' order by type = 'table', rowid"
+      "select type, name from sqlite_schema where type in ('view', 'table') and substr(name, 1, 7) <> 'sqlite_' and substr(name, 1, 4) <> '_cf_' order by type = 'table', rowid desc"
     )
     .all()
+
+  let remaining: Array<{ readonly type: string; readonly name: string }> = []
 
   for (const row of results) {
     const decoded = decodeSchemaObject(row)
 
-    if (Option.isNone(decoded)) {
-      continue
+    if (Option.isSome(decoded)) {
+      remaining.push(decoded.value)
     }
-    const { type, name } = decoded.value
+  }
 
-    await d1
-      .prepare(`drop ${type} if exists "${name.replaceAll('"', '""')}"`)
-      .run()
-      .catch(() => undefined)
+  // Retry drops across passes so child tables are removed before FK-referenced parents.
+  while (remaining.length > 0) {
+    const next: Array<{ readonly type: string; readonly name: string }> = []
+
+    for (const { type, name } of remaining) {
+      const dropped = await d1
+        .prepare(`drop ${type} if exists "${name.replaceAll('"', '""')}"`)
+        .run()
+        .then(
+          () => true,
+          () => false
+        )
+
+      if (!dropped) {
+        next.push({ type, name })
+      }
+    }
+
+    if (next.length === remaining.length) {
+      break
+    }
+
+    remaining = next
   }
 
   for (const statement of ddl) {
@@ -174,9 +204,13 @@ async function handle(message: Message) {
 let queue = Promise.resolve()
 
 process.on("message", (message: Message) => {
-  queue = queue.then(() => handle(message))
+  queue = queue.then(() => handle(message)).catch(() => undefined)
 })
 
-process.on("disconnect", () => {
+const shutdown = () => {
   void end().finally(() => process.exit(0))
-})
+}
+
+process.on("disconnect", shutdown)
+process.on("SIGTERM", shutdown)
+process.on("SIGINT", shutdown)

@@ -116,7 +116,9 @@ async function settled(watcher: ViteDevServer["watcher"], quiet = 300, limit = 3
 
   try {
     while (Date.now() - last < quiet && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 25))
+      await new Promise((resolve) => {
+        setTimeout(resolve, 25)
+      })
     }
   } finally {
     watcher.off("all", seen)
@@ -136,7 +138,9 @@ export async function until(label: string, ready: () => Promise<boolean> | boole
       detail = error instanceof Error ? error.message : String(error)
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 40))
+    await new Promise((resolve) => {
+      setTimeout(resolve, 40)
+    })
   }
 
   throw new Error(`timed out waiting for ${label}: ${detail}`)

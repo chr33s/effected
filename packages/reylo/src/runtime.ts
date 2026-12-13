@@ -32,6 +32,7 @@ export {
   JsonBool,
   JsonInteger,
   MysqlBigInt,
+  MysqlUnsignedBigInt,
   Numeric,
   PostgresBytea,
   PostgresTime,

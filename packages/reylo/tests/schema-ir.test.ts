@@ -22,7 +22,7 @@ it("prints the schema text generated modules contain", () => {
         { name: "id", schema: codec("JsonInteger") },
         { name: "label text", schema: nullOr(codec("Text")), optional: true },
         { name: "__proto__", schema: arrayOf(effectSchema("Int")) },
-        { name: "kind", schema: SchemaIR.Literals({ values: ["a", 1, null] }) },
+        { name: "kind", schema: SchemaIR.Literals({ values: ["a", 1, true] }) },
         { name: "pair", schema: SchemaIR.Tuple({ items: [codec("Real"), effectSchema("Null")] }) },
         { name: "either", schema: union([codec("Blob"), SchemaIR.Ref({ identifier: "__G0" })]) }
       ])
@@ -31,7 +31,7 @@ it("prints the schema text generated modules contain", () => {
 
   assert.equal(
     printSchema(schema),
-    'Schema.NullOr(Json(Schema.Struct({ id: JsonInteger, "label text": Schema.optionalKey(Schema.NullOr(Text)), ["__proto__"]: Schema.Array(Schema.Int), kind: Schema.Literals(["a", 1, null]), pair: Schema.Tuple([Real, Schema.Null]), either: Schema.Union([Blob, __G0]) })))'
+    'Schema.NullOr(Json(Schema.Struct({ id: JsonInteger, "label text": Schema.optionalKey(Schema.NullOr(Text)), ["__proto__"]: Schema.Array(Schema.Int), kind: Schema.Literals(["a", 1, true]), pair: Schema.Tuple([Real, Schema.Null]), either: Schema.Union([Blob, __G0]) })))'
   )
   assert.deepEqual(schemaBindings(schema), ["Json", "JsonInteger", "Text", "Real", "Blob"])
   assert.equal(printSchema(struct([])), "Schema.Struct({})")

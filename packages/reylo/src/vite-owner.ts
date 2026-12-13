@@ -40,7 +40,7 @@ export type Compilation = {
   readonly sql: string
   readonly emitted: EmittedModule
   /** Live SQLite file, when this project analyzes one. Vite must not watch it directly. */
-  readonly sqlite?: string
+  readonly sqlite?: string | undefined
 }
 
 export type InvalidateQueries = (paths: ReadonlyArray<string>) => void
@@ -102,6 +102,8 @@ type Primitives = {
   readonly lifecycle: Semaphore.Semaphore
   readonly fs: FileSystem.FileSystem
 }
+
+const norm = (value: string) => value.replaceAll("\\", "/")
 
 /** Sessions, watches, and revisions for one Vite environment instance. */
 export class AnalysisOwner {
@@ -218,6 +220,7 @@ export class AnalysisOwner {
         yield* this.#lifecycle.withPermits(1)(
           Effect.gen({ self: this }, function* () {
             yield* this.#drain
+            yield* this.#stopWatchers
             yield* this.#closeSessions
             MutableHashMap.clear(this.#projects)
             MutableHashMap.clear(this.#queries)
@@ -443,12 +446,13 @@ export class AnalysisOwner {
           return current.value
         }
 
-        MutableHashMap.set(this.#sessions, root, session)
         const sqlite = sqliteDatabase(session.project)
 
         if (sqlite !== undefined) {
           this.#sqliteIdentities.set(session, yield* fileIdentity(this.#fs, sqlite))
         }
+
+        MutableHashMap.set(this.#sessions, root, session)
 
         return session
       }).pipe(
@@ -476,6 +480,16 @@ export class AnalysisOwner {
     return Effect.gen({ self: this }, function* () {
       const project = session.project
       const root = project.root
+      const previousKey = MutableHashMap.get(this.#queries, path)
+
+      if (Option.isSome(previousKey) && previousKey.value !== key) {
+        const oldProject = MutableHashMap.get(this.#projects, previousKey.value)
+
+        if (Option.isSome(oldProject)) {
+          MutableHashSet.remove(oldProject.value.queries, path)
+        }
+      }
+
       const previous = MutableHashMap.get(this.#projects, key)
 
       const queries = Option.match(previous, {
@@ -536,24 +550,31 @@ export class AnalysisOwner {
           continue
         }
 
+        const normalizedPath = norm(path)
         let matched = false
 
         for (const [key, project] of this.#projects) {
-          const sqlite = project.sqlite
+          const sqlite = project.sqlite === undefined ? undefined : norm(project.sqlite)
 
-          if (sqlite !== undefined && path === `${sqlite}-shm`) {
+          if (sqlite !== undefined && normalizedPath === `${sqlite}-shm`) {
             matched = true
             continue
           }
 
-          if (sqlite !== undefined && (path === sqlite || path === `${sqlite}-wal`)) {
+          if (
+            sqlite !== undefined &&
+            (normalizedPath === sqlite || normalizedPath === `${sqlite}-wal`)
+          ) {
             MutableHashSet.add(catalogs, key)
             matched = true
             continue
           }
 
           // A nested project file added or removed under the key moves its queries to another root.
-          if (project.watched.includes(path) || nestedProjectFile(key, path)) {
+          if (
+            project.watched.some((watched) => norm(watched) === normalizedPath) ||
+            nestedProjectFile(key, path)
+          ) {
             this.#bump(key, true)
             collect(project, changed)
             matched = true
@@ -571,25 +592,29 @@ export class AnalysisOwner {
           continue
         }
 
-        const root = MutableHashMap.get(this.#queries, path)
+        const directRoot = MutableHashMap.get(this.#queries, path)
+        const queryKey = Option.isSome(directRoot) ? path : normalizedPath
+        const root = Option.isSome(directRoot)
+          ? directRoot
+          : MutableHashMap.get(this.#queries, normalizedPath)
 
         if (Option.isNone(root)) {
           continue
         }
 
-        const text = yield* readSqlText(this.#fs, path)
+        const text = yield* readSqlText(this.#fs, queryKey)
 
         if (
           text !== undefined &&
-          text === Option.getOrUndefined(MutableHashMap.get(this.#seen, path))
+          text === Option.getOrUndefined(MutableHashMap.get(this.#seen, queryKey))
         ) {
           continue
         }
 
         if (text === undefined) {
-          MutableHashMap.remove(this.#seen, path)
+          MutableHashMap.remove(this.#seen, queryKey)
         } else {
-          MutableHashMap.set(this.#seen, path, text)
+          MutableHashMap.set(this.#seen, queryKey, text)
         }
 
         this.#bump(root.value, false)
@@ -758,6 +783,10 @@ export class AnalysisOwner {
    */
   #watchDirectory(dir: string): Effect.Effect<void, never, HostServices> {
     return Effect.gen({ self: this }, function* () {
+      if (this.#closed.current) {
+        return
+      }
+
       const scope = yield* Scope.make()
       const ready = yield* Deferred.make<void>()
 
@@ -790,12 +819,21 @@ export class AnalysisOwner {
       )
 
       yield* Deferred.await(ready)
+
+      if (this.#closed.current && Option.contains(MutableHashMap.get(this.#watchers, dir), scope)) {
+        MutableHashMap.remove(this.#watchers, dir)
+        yield* Scope.close(scope, Exit.void)
+      }
     })
   }
 
   /** FSEvents can omit writes to an open WAL. Poll only the two live database files. */
   #watchSqlite(database: string): Effect.Effect<void> {
     return Effect.gen({ self: this }, function* () {
+      if (this.#closed.current) {
+        return
+      }
+
       const scope = yield* Scope.make()
 
       MutableHashMap.set(this.#sqliteWatchers, database, scope)

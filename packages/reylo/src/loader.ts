@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url"
 import { Cause, Effect, Exit, FileSystem, Schema } from "effect"
 import { emitModule } from "./emit.ts"
 import { host } from "./host.ts"
+import { redactSecrets } from "./sql-request.ts"
 
 /** A `.sql` module whose analysis reported diagnostics. Thrown to Node's loader as its message. */
 class UnsupportedSqlModule extends Schema.TaggedError<
@@ -56,6 +57,6 @@ export const load: LoadHook = async (url, context, nextLoad) => {
   const failure = Cause.squash(exit.cause)
 
   throw failure instanceof Error
-    ? new Error(failure.message, { cause: failure })
-    : new Error(String(failure))
+    ? new Error(redactSecrets(failure.message), { cause: failure })
+    : new Error(redactSecrets(String(failure)))
 }

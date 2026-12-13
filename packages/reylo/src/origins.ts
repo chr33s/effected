@@ -73,12 +73,15 @@ async function sqliteOrigins(io: EngineIo, sql: string) {
       []
     )
 
+    const pkCount = rows.filter(([, , pk]) => Number(pk) > 0).length
+
     tables.set(
       table,
       new Map(
         rows.map(([name, notNull, pk, type]) => [
           String(name),
-          Number(notNull) === 0 && !(Number(pk) > 0 && /^integer$/iu.test(String(type)))
+          Number(notNull) === 0 &&
+            !(pkCount === 1 && Number(pk) > 0 && /^integer$/iu.test(String(type)))
         ])
       )
     )

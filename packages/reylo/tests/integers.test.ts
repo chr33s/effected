@@ -91,9 +91,10 @@ describe("integers: number", () => {
     assert.match(bigint.code, /id: Integer/)
     assert.doesNotMatch(bigint.code, /integers:/)
 
-    const hash = (code: string) => /contractHash: "([^"]+)"/.exec(code)?.[1]
+    const numberHash = /contractHash: "([^"]+)"/.exec(number.code)?.[1]
+    const bigintHash = /contractHash: "([^"]+)"/.exec(bigint.code)?.[1]
 
-    assert.notEqual(hash(number.code), hash(bigint.code))
+    assert.notEqual(numberHash, bigintHash)
   })
 
   it("reads and binds numbers through a SQLite client without SafeIntegers", async () => {

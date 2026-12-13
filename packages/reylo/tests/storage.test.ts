@@ -23,6 +23,18 @@ import {
 import { applyCast, emitContext, schemaOf, storageOf } from "./printed-map.ts"
 import type { JsonSchema } from "../src/reylo.ts"
 
+function jsonSchemaResult(schema: JsonSchema) {
+  if (schema === true) {
+    return schemaOf({ kind: "json", schema: { $schema: JSON_SCHEMA_DRAFT } }, false)
+  }
+
+  if (schema === false) {
+    return schemaOf({ kind: "json", schema: { $schema: JSON_SCHEMA_DRAFT, not: {} } }, false)
+  }
+
+  return schemaOf(jsonSchemaType(schema), false)
+}
+
 const JSON_SCHEMA_DRAFT = "https://json-schema.org/draft/2020-12/schema"
 
 const jsonSchemaType = (schema: Exclude<JsonSchema, boolean>) => ({
@@ -201,17 +213,7 @@ describe("storage mapping", () => {
   })
 
   it("emits every representable JSON schema shape and names the ones it cannot", () => {
-    const json = (schema: JsonSchema) => {
-      if (schema === true) {
-        return schemaOf({ kind: "json", schema: { $schema: JSON_SCHEMA_DRAFT } }, false)
-      }
-
-      if (schema === false) {
-        return schemaOf({ kind: "json", schema: { $schema: JSON_SCHEMA_DRAFT, not: {} } }, false)
-      }
-
-      return schemaOf(jsonSchemaType(schema), false)
-    }
+    const json = jsonSchemaResult
 
     const accepted: Array<[JsonSchema, string]> = [
       [{ type: "string" }, "Json(Text)"],
@@ -225,7 +227,7 @@ describe("storage mapping", () => {
         { anyOf: [{ type: "integer" }, { type: "string" }] },
         "Json(Schema.Union([JsonInteger, Text]))"
       ],
-      [{ enum: ["a", 1, true, null] }, 'Json(Schema.Literals(["a", 1, true, null]))'],
+      [{ enum: ["a", 1, true, null] }, 'Json(Schema.NullOr(Schema.Literals(["a", 1, true])))'],
       [{ type: "array", items: { type: "integer" } }, "Json(Schema.Array(JsonInteger))"],
       [
         {

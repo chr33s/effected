@@ -53,10 +53,10 @@ it("rebuilds successful contracts immediately and discovers new globbed migratio
 
   try {
     const initial = await context.rebuild()
-    assert.match(initial.outputFiles[0].text, /id:/u)
+    assert.match(initial.outputFiles[0]?.text ?? "", /id:/u)
     writeFileSync(schema, "create table t (id integer, name text);")
     const rebuilt = await context.rebuild()
-    assert.match(rebuilt.outputFiles[0].text, /name: Schema.NullOr\(Text\)/u)
+    assert.match(rebuilt.outputFiles[0]?.text ?? "", /name: Schema.NullOr\(Text\)/u)
 
     const waitFor = (field: string) =>
       new Promise<void>((resolve, reject) => {

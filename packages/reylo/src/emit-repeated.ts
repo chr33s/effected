@@ -117,6 +117,10 @@ const checkRepeated = Effect.fn("Emit.repeatedContract")(function* (
   }
 
   const full = checked[1]
+
+  if (full === undefined) {
+    return reject("Repeated expression analysis produced no full sample")
+  }
   const row = full.row.map((field) => ({ ...field }))
   const declaredRow = full.declared.map((field) => ({ ...field }))
 
@@ -126,13 +130,19 @@ const checkRepeated = Effect.fn("Emit.repeatedContract")(function* (
     }
 
     for (const [index, field] of contract.declared.entries()) {
-      if (admits(field.schema, declaredRow[index].schema)) {
+      const currentDeclared = declaredRow[index]
+
+      if (currentDeclared !== undefined && admits(field.schema, currentDeclared.schema)) {
         declaredRow[index] = field
       }
     }
 
     for (const [index, field] of contract.row.entries()) {
       const previous = row[index]
+
+      if (previous === undefined) {
+        return reject("Repeated expressions must retain consistent result columns")
+      }
 
       if (field.name !== previous.name || field.storageName !== previous.storageName) {
         return reject("Repeated expressions must retain consistent result columns")
@@ -180,7 +190,11 @@ const checkRepeated = Effect.fn("Emit.repeatedContract")(function* (
       if (!("repeat" in part)) {
         continue
       }
-      const group = groups.get(part.group)!
+      const group = groups.get(part.group)
+
+      if (!group) {
+        continue
+      }
       declare(group.name)
       inputFields.set(part.repeat, {
         name: part.repeat,
@@ -201,7 +215,11 @@ const checkRepeated = Effect.fn("Emit.repeatedContract")(function* (
     if (declared.has(name)) {
       return
     }
-    const group = groups.get(name)!
+    const group = groups.get(name)
+
+    if (!group) {
+      return
+    }
 
     const cases = group.cases.map((branch) => {
       const branchFields = inputFieldsFor(branch.parts, bindingScope(name, branch.tag))
@@ -212,9 +230,11 @@ const checkRepeated = Effect.fn("Emit.repeatedContract")(function* (
       ])
     })
 
+    const singleCase = cases.length === 1 ? cases[0] : undefined
+
     declarations.push({
       identifier: group.identifier,
-      schema: cases.length === 1 ? cases[0] : union(cases)
+      schema: singleCase ?? union(cases)
     })
     declared.add(name)
   }

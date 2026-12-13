@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto"
 import { dirname, join, resolve } from "node:path"
-import { Deferred, Effect, Exit, FileSystem, Predicate, Schema } from "effect"
+import { Deferred, Effect, Exit, FileSystem, Predicate, Schema, Semaphore } from "effect"
 import { anyEngineFor, projectDirectory, Session, resolveProject } from "./analysis.ts"
 import type { Dialect, ReyloError } from "./analysis.ts"
 import { PROJECT_FILES, serve } from "./reylo.ts"
 import { schemaFiles, schemaFingerprint } from "./schema-files.ts"
 import type { SchemaFiles } from "./schema-files.ts"
 import { emitModule, TARGET, unsupportedModule, watchFiles } from "./emit.ts"
-import { host } from "./host.ts"
+import { exclusive, host } from "./host.ts"
 import { reportDiagnostics } from "./mapper-diagnostics.ts"
+import { redactSecrets } from "./sql-request.ts"
 
 type Project = {
   /**
@@ -23,6 +24,20 @@ type Project = {
 type Sessions = Iterable<Deferred.Deferred<Session, ReyloError>>
 
 const projects = new Map<string, Project>()
+const projectLocks = new Map<string, Semaphore.Semaphore>()
+
+const projectLock = (handle: string): Semaphore.Semaphore => {
+  let lock = projectLocks.get(handle)
+
+  if (lock === undefined) {
+    lock = Semaphore.makeUnsafe(1)
+    projectLocks.set(handle, lock)
+  }
+
+  return lock
+}
+
+const normalizePath = (value: string): string => value.replaceAll("\\", "/")
 
 const InitializeRequest = Schema.NullishOr(
   Schema.Struct({ protocolVersion: Schema.optionalKey(Schema.Unknown) })
@@ -126,22 +141,26 @@ const configOf = Effect.fn("Mapper.config")(function* (
   dir: string,
   sessions: Map<string, Deferred.Deferred<Session, ReyloError>>
 ) {
-  const resolved = resolveProject(yield* anyEngineFor(dir), dir)
+  const resolved = yield* exclusive(
+    Effect.map(anyEngineFor(dir), (hostEngine) => resolveProject(hostEngine, dir))
+  )
 
   const found =
     resolved.schema === undefined ? undefined : yield* schemaFiles(resolved.root, resolved.schema)
 
   // Uninterruptible so a sibling's failure cannot leave this session open and unregistered.
   const opened = yield* Effect.uninterruptible(
-    Effect.tap(Session.open(dir), (session) =>
-      Effect.sync(() => {
-        sessions.set(dir, settled(session))
-      })
+    exclusive(
+      Effect.tap(Session.open(dir), (session) =>
+        Effect.sync(() => {
+          sessions.set(dir, settled(session))
+        })
+      )
     )
   )
 
   // TypeScript caches by configIdentity, so it carries the fingerprint for migrations to invalidate.
-  const live = yield* opened.schema
+  const live = yield* exclusive(opened.schema)
 
   const schema =
     found === undefined ? null : yield* schemaText(resolved.root, found, resolved.dialect)
@@ -196,7 +215,7 @@ const openProject = Effect.fn("Mapper.openProject")(function* ({
 
   projects.set(projectHandle, {
     sessions,
-    schemaFiles: new Set(configs.flatMap((config) => config.schemaFiles))
+    schemaFiles: new Set(configs.flatMap((config) => config.schemaFiles).map(normalizePath))
   })
 
   const configIdentity = createHash("sha1")
@@ -236,17 +255,23 @@ const transform = Effect.fn("Mapper.transform")(function* ({
       (name) => fileName === name || fileName.endsWith(`/${name}`) || fileName.endsWith(`\\${name}`)
     )
   ) {
-    const resolved = resolveProject(yield* anyEngineFor(dirname(fileName)), dirname(fileName))
+    const resolved = yield* exclusive(
+      Effect.map(anyEngineFor(dirname(fileName)), (hostEngine) =>
+        resolveProject(hostEngine, dirname(fileName))
+      )
+    )
 
     return {
       extension: ".ts" as const,
-      ...reportDiagnostics(resolved.error === undefined ? [] : [diag(resolved.error, 0, 1, 11)]),
+      ...reportDiagnostics(
+        resolved.error === undefined ? [] : [diag(redactSecrets(resolved.error), 0, 1, 11)]
+      ),
       text: "export {};\n",
       mappings: []
     }
   }
 
-  if (project.schemaFiles.has(fileName)) {
+  if (project.schemaFiles.has(normalizePath(fileName))) {
     return { extension: ".ts" as const, diagnostics: [], text: "export {};\n", mappings: [] }
   }
 
@@ -259,7 +284,7 @@ const transform = Effect.fn("Mapper.transform")(function* ({
     const opening = yield* Deferred.make<Session, ReyloError>()
 
     project.sessions.set(dir, opening)
-    yield* Deferred.into(Session.open(dir), opening)
+    yield* Deferred.into(exclusive(Session.open(dir)), opening)
     session = opening
   }
 
@@ -281,7 +306,9 @@ const transform = Effect.fn("Mapper.transform")(function* ({
   return {
     extension: ".ts" as const,
     ...reportDiagnostics(
-      emitted.diagnostics.map((item) => diag(item.message, item.start, item.length, item.code))
+      emitted.diagnostics.map((item) =>
+        diag(redactSecrets(item.message), item.start, item.length, item.code)
+      )
     ),
     text: emitted.code,
     mappings: mapToStatement(emitted.code, sql)
@@ -303,16 +330,30 @@ serve({
   // Each request is parsed at this boundary; a malformed one is a JSON-RPC error.
   openProject: (params) =>
     host.runPromise(
-      Effect.flatMap(Schema.decodeUnknownEffect(OpenProjectRequest)(params), openProject)
+      Effect.flatMap(Schema.decodeUnknownEffect(OpenProjectRequest)(params), (request) =>
+        projectLock(request.projectHandle).withPermits(1)(openProject(request))
+      )
     ),
   transform: (params) =>
     host.runPromise(
-      Effect.flatMap(Schema.decodeUnknownEffect(TransformRequest)(params), transform)
+      Effect.flatMap(Schema.decodeUnknownEffect(TransformRequest)(params), (request) =>
+        projectLock(request.projectHandle).withPermits(1)(transform(request))
+      )
     ),
   closeProject: (params) =>
     host.runPromise(
       Effect.flatMap(Schema.decodeUnknownEffect(CloseProjectRequest)(params), (request) =>
-        Effect.as(closeProject(request.projectHandle), {})
+        projectLock(request.projectHandle)
+          .withPermits(1)(Effect.as(closeProject(request.projectHandle), {}))
+          .pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (!projects.has(request.projectHandle)) {
+                  projectLocks.delete(request.projectHandle)
+                }
+              })
+            )
+          )
       )
     )
 })
@@ -329,17 +370,28 @@ function diag(messageText: string, start: number, length: number, code: number) 
   return { messageText, start, length, code }
 }
 
+function isAsciiWhitespace(byte: number): boolean {
+  return (
+    byte === 0x20 ||
+    byte === 0x09 ||
+    byte === 0x0a ||
+    byte === 0x0d ||
+    byte === 0x0b ||
+    byte === 0x0c
+  )
+}
+
 /** Maps the virtual module onto the statement so go-to-definition opens the `.sql` file. */
 function mapToStatement(text: string, sql: string): Array<Array<number>> {
   const bytes = Buffer.from(sql, "utf8")
   let start = 0
   let end = bytes.length
 
-  while (start < end && /\s/.test(String.fromCharCode(bytes[start]))) {
+  while (start < end && isAsciiWhitespace(bytes[start] ?? 0)) {
     start++
   }
 
-  while (end > start && /\s/.test(String.fromCharCode(bytes[end - 1]))) {
+  while (end > start && isAsciiWhitespace(bytes[end - 1] ?? 0)) {
     end--
   }
   const ATOM = 1

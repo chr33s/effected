@@ -33,6 +33,14 @@
       "types": "./dist/vite.d.ts",
       "default": "./dist/vite.js"
     },
+    "./host": {
+      "types": "./dist/host.d.ts",
+      "default": "./dist/host.js"
+    },
+    "./vite-owner": {
+      "types": "./dist/vite-owner.d.ts",
+      "default": "./dist/vite-owner.js"
+    },
     "./mapper": {
       "types": "./dist/mapper.d.ts",
       "default": "./dist/mapper.js"
@@ -43,16 +51,20 @@
   },
   "dependencies": {
     "@effect/platform-node": "^4.2.1",
-    "@electric-sql/pglite": "0.6.1",
+    "@electric-sql/pglite": "0.6.3",
     "yaml": "2.9.1"
   },
   "peerDependencies": {
     "@chr33s/effected-reylo": "0.10.0",
     "effect": "^4.2.1",
+    "esbuild": ">=0.20.0",
     "vite": ">=8.0.0 <9.0.0"
   },
   "peerDependenciesMeta": {
     "@chr33s/effected-reylo": {
+      "optional": true
+    },
+    "esbuild": {
       "optional": true
     },
     "vite": {
@@ -60,14 +72,14 @@
     }
   },
   "optionalDependencies": {
-    "@reylosql/engine-darwin-arm64": "0.10.0",
-    "@reylosql/engine-darwin-x64": "0.10.0",
-    "@reylosql/engine-linux-arm64": "0.10.0",
-    "@reylosql/engine-linux-arm64-musl": "0.10.0",
-    "@reylosql/engine-linux-x64": "0.10.0",
-    "@reylosql/engine-linux-x64-musl": "0.10.0",
-    "@reylosql/engine-win32-arm64": "0.10.0",
-    "@reylosql/engine-win32-x64": "0.10.0"
+    "@reylosql/engine-darwin-arm64": "0.11.1",
+    "@reylosql/engine-darwin-x64": "0.11.1",
+    "@reylosql/engine-linux-arm64": "0.11.1",
+    "@reylosql/engine-linux-arm64-musl": "0.11.1",
+    "@reylosql/engine-linux-x64": "0.11.1",
+    "@reylosql/engine-linux-x64-musl": "0.11.1",
+    "@reylosql/engine-win32-arm64": "0.11.1",
+    "@reylosql/engine-win32-x64": "0.11.1"
   },
   "typescript": {
     "contentMapper": {

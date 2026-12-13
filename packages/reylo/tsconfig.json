@@ -4,11 +4,7 @@
     "noEmit": true,
     "declaration": false,
     "declarationMap": false,
-    "types": ["node"],
-    "allowImportingTsExtensions": true,
-    "exactOptionalPropertyTypes": false,
-    "noUncheckedIndexedAccess": false,
-    "verbatimModuleSyntax": false
+    "types": ["node"]
   },
   "include": ["src", "tests", "scripts"]
 }

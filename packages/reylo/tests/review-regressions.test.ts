@@ -72,6 +72,7 @@ it("clones cached ArrayBuffer blobs before decoding, including nested values", a
   const first = await run(true)
   assert.deepEqual(first, uncached)
   first.blob[0] = 99
+  assert.ok(first.nested.blobs[0])
   first.nested.blobs[0][1] = 99
   const second = await run(true)
   assert.deepEqual(second, uncached)
@@ -276,23 +277,23 @@ it("streams returning mutations once, including a WITH prefix", async () => {
   }
 })
 
+const singleQuery = (cardinality: "one" | "maybeOne" | "none", sql: string) =>
+  makeQuery({
+    name: cardinality,
+    identity: `${cardinality}:${sql}`,
+    sql,
+    sqlHash: sql,
+    contractHash: sql,
+    cardinality,
+    order: [],
+    input: Schema.Struct({}),
+    row: Schema.Struct({ n: Integer })
+  })
+
+const collectStream = <A, E, R>(stream: Stream.Stream<A, E, R>) =>
+  Effect.map(Stream.runCollect(stream), (chunk) => [...chunk])
+
 it("streams one, maybeOne, and none queries as at most one row without paging", async () => {
-  const single = (cardinality: "one" | "maybeOne" | "none", sql: string) =>
-    makeQuery({
-      name: cardinality,
-      identity: `${cardinality}:${sql}`,
-      sql,
-      sqlHash: sql,
-      contractHash: sql,
-      cardinality,
-      order: [],
-      input: Schema.Struct({}),
-      row: Schema.Struct({ n: Integer })
-    })
-
-  const collect = <A, E, R>(stream: Stream.Stream<A, E, R>) =>
-    Effect.map(Stream.runCollect(stream), (chunk) => [...chunk])
-
   await Effect.runPromise(
     provideDb(
       ":memory:",
@@ -301,20 +302,31 @@ it("streams one, maybeOne, and none queries as at most one row without paging", 
         yield* sql.unsafe("create table t (n integer)")
         yield* sql.unsafe("insert into t values (1), (2)")
 
-        assert.deepEqual(yield* collect(single("one", "select 1 as n").stream({})), [{ n: 1n }])
-        assert.deepEqual(yield* collect(single("maybeOne", "select 1 as n where 0").stream({})), [])
-        assert.deepEqual(yield* collect(single("maybeOne", "select 2 as n").stream({})), [
-          { n: 2n }
+        assert.deepEqual(yield* collectStream(singleQuery("one", "select 1 as n").stream({})), [
+          { n: 1n }
         ])
-        assert.deepEqual(yield* collect(single("none", "update t set n = n + 1").stream({})), [])
+        assert.deepEqual(
+          yield* collectStream(singleQuery("maybeOne", "select 1 as n where 0").stream({})),
+          []
+        )
+        assert.deepEqual(
+          yield* collectStream(singleQuery("maybeOne", "select 2 as n").stream({})),
+          [{ n: 2n }]
+        )
+        assert.deepEqual(
+          yield* collectStream(singleQuery("none", "update t set n = n + 1").stream({})),
+          []
+        )
 
         // Cardinality is still enforced on the streamed statement.
-        const excess = yield* Effect.flip(collect(single("one", "select n from t").stream({})))
+        const excess = yield* Effect.flip(
+          collectStream(singleQuery("one", "select n from t").stream({}))
+        )
         assert.equal(excess._tag, "CardinalityError")
 
         // A paged read validates its page size before any SQL runs.
         const bad = yield* Effect.exit(
-          collect(query("select n from t").stream({}, { chunkSize: 0 }))
+          collectStream(query("select n from t").stream({}, { chunkSize: 0 }))
         )
 
         assert.match(

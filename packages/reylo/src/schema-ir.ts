@@ -22,12 +22,12 @@ export type SchemaIR = Data.TaggedEnum<{
   Json: { readonly item: SchemaIR }
 }>
 
-export type LiteralValue = string | number | boolean | null
+export type LiteralValue = string | number | boolean
 
 export type SchemaFieldIR = {
   readonly name: string
   readonly schema: SchemaIR
-  readonly optional?: boolean
+  readonly optional?: boolean | undefined
 }
 
 export const SchemaIR = Data.taggedEnum<SchemaIR>()
@@ -56,7 +56,7 @@ export function nonNull(schema: SchemaIR): SchemaIR | undefined {
 }
 
 export function sameSchema(left: SchemaIR, right: SchemaIR): boolean {
-  return JSON.stringify(left) === JSON.stringify(right)
+  return printSchema(left) === printSchema(right)
 }
 
 /** Whether `wider` is `narrower` itself or `narrower` made nullable. */

@@ -44,6 +44,7 @@ export type VitestPluginHook = {
 /** Compiles `.sql` imports for selected server environments. */
 export default function reyloEffect(options?: ReyloEffectViteOptions): Plugin & VitestPluginHook {
   const owners = new WeakMap<Environment, AnalysisOwner>()
+  const failedQueries = new WeakMap<Environment, Set<string>>()
   let names: ReadonlyArray<string> = ["ssr"]
 
   const ownerFor = (environment: Environment, watch: boolean): AnalysisOwner => {
@@ -69,6 +70,8 @@ export default function reyloEffect(options?: ReyloEffectViteOptions): Plugin & 
     }
 
     if (final || environment.mode !== "build" || !watchMode) {
+      owners.delete(environment)
+
       return owner.close()
     }
 
@@ -151,7 +154,11 @@ export default function reyloEffect(options?: ReyloEffectViteOptions): Plugin & 
           owner.note(path)
         }
 
-        return request?.kind !== "query"
+        if (request?.kind === "query") {
+          return failedQueries.get(this.environment)?.has(request.path) === true
+        }
+
+        return true
       })
     },
     async load(id) {
@@ -180,7 +187,15 @@ export default function reyloEffect(options?: ReyloEffectViteOptions): Plugin & 
 
       try {
         compiled = await owner.compile(request.path)
+        failedQueries.get(this.environment)?.delete(request.path)
       } catch (error) {
+        let failed = failedQueries.get(this.environment)
+
+        if (failed === undefined) {
+          failed = new Set()
+          failedQueries.set(this.environment, failed)
+        }
+        failed.add(request.path)
         this.addWatchFile(request.path)
 
         // The owner rejects with the typed failure itself; a read failure already names the file.
@@ -238,16 +253,17 @@ export default function reyloEffect(options?: ReyloEffectViteOptions): Plugin & 
         generate: (mod: { readonly id: string }) => false | undefined
       ): void
     }) {
-      const key = ({ id }: { readonly id: string }) => (id.endsWith(".sql") ? false : undefined)
-
       if (context.defineCacheKeyGenerator) {
-        context.defineCacheKeyGenerator(key)
+        context.defineCacheKeyGenerator(vitestSqlCacheKey)
       } else {
-        context.experimental_defineCacheKeyGenerator?.(key)
+        context.experimental_defineCacheKeyGenerator?.(vitestSqlCacheKey)
       }
     }
   }
 }
+
+const vitestSqlCacheKey = ({ id }: { readonly id: string }) =>
+  id.endsWith(".sql") || queryPath(id) !== undefined ? false : undefined
 
 function checkNames(
   options: ReyloEffectViteOptions | undefined,
@@ -399,7 +415,7 @@ function watchedPath(id: string): string | undefined {
   const hash = id.indexOf("#")
   const withoutHash = hash < 0 ? id : id.slice(0, hash)
   const query = withoutHash.indexOf("?")
-  const pathname = query < 0 ? withoutHash : withoutHash.slice(0, query)
+  const pathname = (query < 0 ? withoutHash : withoutHash.slice(0, query)).replaceAll("\\", "/")
 
   if (pathname.startsWith("/") || /^[A-Za-z]:\//u.test(pathname)) {
     return pathname

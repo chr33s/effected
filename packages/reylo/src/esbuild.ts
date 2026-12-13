@@ -2,6 +2,7 @@ import type { Plugin } from "esbuild"
 import { Effect, FileSystem } from "effect"
 import { emitModule, releaseAnalysis } from "./emit.ts"
 import { host } from "./host.ts"
+import { redactSecrets } from "./sql-request.ts"
 
 /** Line and column, from 1, of a UTF-8 byte offset. */
 function place(text: string, bytes: number): string {
@@ -30,7 +31,7 @@ const load = Effect.fn("Esbuild.load")(function* (path: string) {
       .map((diagnostic) => `${path}:${place(sql, diagnostic.start)}: ${diagnostic.message}`)
       .join("\n")
 
-    return { errors: [{ text: details }], watchFiles, watchDirs }
+    return { errors: [{ text: redactSecrets(details) }], watchFiles, watchDirs }
   }
 
   return { contents: emitted.code, loader: "js" as const, watchFiles, watchDirs }
@@ -41,7 +42,9 @@ export default function reyloEffect(): Plugin {
   return {
     name: "@chr33s/effected-reylo",
     setup(build) {
-      build.onLoad({ filter: /\.sql$/ }, (args) => host.runPromise(load(args.path)))
+      build.onLoad({ filter: /\.sql$/, namespace: "file" }, (args) =>
+        host.runPromise(load(args.path))
+      )
       build.onEnd(() => host.runPromise(releaseAnalysis))
     }
   }

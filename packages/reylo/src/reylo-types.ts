@@ -210,11 +210,13 @@ export function withBases(
     return type
   }
 
+  const mappedLabel =
+    "label" in type && type.label !== undefined && Object.hasOwn(domains, type.label)
+      ? domains[type.label]
+      : undefined
   // SAFETY: replacing `label` with another string preserves the discriminated union variant.
   const named: EngineType =
-    "label" in type && type.label !== undefined && domains[type.label] !== undefined
-      ? { ...type, label: domains[type.label] }
-      : type
+    "label" in type && mappedLabel !== undefined ? { ...type, label: mappedLabel } : type
 
   const slot = <S extends { readonly type: EngineType }>(entry: S): S => ({
     ...entry,
@@ -233,17 +235,22 @@ export function withBases(
     case "table":
       return { ...named, columns: named.columns.map(slot) }
     case "tuple": {
-      const optionalElements =
-        named.optional_elements === undefined ? undefined : named.optional_elements.map(slot)
-
-      const rest = named.rest === undefined ? undefined : slot(named.rest)
-
-      return {
+      const tuple: Extract<EngineType, { readonly kind: "tuple" }> = {
         ...named,
-        elements: named.elements.map(slot),
-        optional_elements: optionalElements,
-        rest
+        elements: named.elements.map(slot)
       }
+
+      if (named.optional_elements !== undefined) {
+        return named.rest !== undefined
+          ? {
+              ...tuple,
+              optional_elements: named.optional_elements.map(slot),
+              rest: slot(named.rest)
+            }
+          : { ...tuple, optional_elements: named.optional_elements.map(slot) }
+      }
+
+      return named.rest !== undefined ? { ...tuple, rest: slot(named.rest) } : tuple
     }
 
     case "json":

@@ -32,7 +32,7 @@ export type Emit = {
   /** SQLite INTEGER as `bigint`, or as a safe-integer `number` for D1 and Durable Objects. */
   readonly integers: "bigint" | "number"
   /** Match applications whose PostgreSQL int8/numeric driver codecs return numbers. */
-  readonly postgresNumbers?: "number"
+  readonly postgresNumbers?: "number" | undefined
 }
 
 const SQLITE_COLUMN: Emit = {
@@ -420,7 +420,7 @@ function integerExpr(
     return withNull(INTEGER, nullable)
   }
 
-  return withNull(MYSQL_BIGINT, nullable)
+  return withNull(type.unsigned === true ? codec("MysqlUnsignedBigInt") : MYSQL_BIGINT, nullable)
 }
 
 function floatExpr(nullable: boolean, emit: Emit): SchemaMapping {
@@ -456,12 +456,16 @@ function textExpr(nullable: boolean, emit: Emit): SchemaMapping {
 }
 
 function bytesExpr(nullable: boolean, emit: Emit): SchemaMapping {
-  if (emit.dialect === "sqlite") {
-    return schemaExpr("blob", nullable, emit)
-  }
-
   if (emit.dialect === "postgres" && emit.insideJson) {
     return withNull(emit.role === "parameter" ? codec("PostgresBytea") : TEXT, nullable)
+  }
+
+  if (emit.insideJson) {
+    return withNull(TEXT, nullable)
+  }
+
+  if (emit.dialect === "sqlite") {
+    return schemaExpr("blob", nullable, emit)
   }
 
   return withNull(BLOB, nullable)
@@ -587,7 +591,9 @@ function unionTypeExpr(
     mapped.push(inner.schema)
   }
 
-  return withNull(mapped.length === 1 ? mapped[0] : union(mapped), nullable)
+  const single = mapped.length === 1 ? mapped[0] : undefined
+
+  return withNull(single ?? union(mapped), nullable)
 }
 
 /** Own keys only: an analyzer type named `constructor` must not resolve through the prototype. */
@@ -619,8 +625,12 @@ function forChild(emit: Emit, kind: "object" | "rows" | "keep"): Emit {
 
 /** SQLite objects, and JSON text parameters, are bound with `Json()`. */
 function wrapsJson(emit: Emit, kind: "object" | "json" | "rows"): boolean {
+  if (emit.insideJson) {
+    return false
+  }
+
   if (kind === "object") {
-    return emit.dialect === "sqlite" && !emit.insideJson
+    return emit.dialect === "sqlite"
   }
 
   return emit.dialect === "sqlite" || emit.jsonText
@@ -631,7 +641,8 @@ function arrayExpr(
   nullable: boolean,
   emit: Emit
 ): SchemaMapping {
-  const isRowsParam = emit.role === "parameter" && type.element.type.kind === "struct"
+  const isRowsParam =
+    emit.role === "parameter" && !emit.insideJson && type.element.type.kind === "struct"
   const childEmit = isRowsParam ? forChild(emit, "rows") : forChild(emit, "keep")
   const item = schemaOf(type.element.type, type.element.nullable === true, childEmit)
 
@@ -770,7 +781,7 @@ function jsonSchemaExpr(schema: JsonSchema, emit: Emit): SchemaMapping {
 
   if (Array.isArray(schema.enum)) {
     const literals = schema.enum.filter(
-      (entry) =>
+      (entry): entry is string | number | boolean | null =>
         entry === null ||
         Predicate.isString(entry) ||
         Predicate.isNumber(entry) ||
@@ -781,14 +792,21 @@ function jsonSchemaExpr(schema: JsonSchema, emit: Emit): SchemaMapping {
       return { ok: false, reason: "the JSON enum has no representable members" }
     }
 
-    return { ok: true, schema: SchemaIR.Literals({ values: literals }) }
+    const hasNull = literals.includes(null)
+    const nonNull = literals.filter((entry): entry is string | number | boolean => entry !== null)
+
+    if (nonNull.length === 0) {
+      return { ok: true, schema: effectSchema("Null") }
+    }
+
+    return { ok: true, schema: nullOr(SchemaIR.Literals({ values: nonNull }), hasNull) }
   }
 
   const type = schema.type
 
   if (Array.isArray(type)) {
     return unionExpr(
-      type.map((name) => ({ type: name })),
+      type.map((name) => ({ ...schema, type: name })),
       emit
     )
   }
@@ -853,7 +871,7 @@ function arraySchemaExpr(schema: Exclude<JsonSchema, boolean>, emit: Emit): Sche
     )
   }
 
-  if (isJsonSchema(items) && !Predicate.isBoolean(items)) {
+  if (isJsonSchema(items) && items !== false) {
     const item = jsonSchemaExpr(items, emit)
 
     if (!item.ok) {
@@ -901,8 +919,10 @@ function unionExpr(members: ReadonlyArray<JsonSchema>, emit: Emit): SchemaMappin
   }
 
   return together(members, emit, (ok) => {
-    if (ok.length === 1) {
-      return ok[0]
+    const single = ok.length === 1 ? ok[0] : undefined
+
+    if (single !== undefined) {
+      return single
     }
 
     return { ok: true, schema: union(ok.map((entry) => entry.schema)) }

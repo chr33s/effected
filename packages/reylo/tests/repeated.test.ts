@@ -79,7 +79,9 @@ it("ignores directive-looking SQL literals and remaps multibyte source diagnosti
   const samples = repeatedSamples(parsed)
   assert.ok(samples.ok)
   const sample = samples.samples[1]
+  assert.ok(sample)
   const binding = sample.bindings[0]
+  assert.ok(binding)
   const offset = Buffer.byteLength(sample.sql.slice(0, sample.sql.indexOf(`:${binding.alias}`)))
   assert.equal(
     repeatedLocation(sample, { message: "test", start: offset, length: 1, code: 30 }).start,

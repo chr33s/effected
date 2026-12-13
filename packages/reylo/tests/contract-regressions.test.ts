@@ -154,7 +154,7 @@ it("rejects MySQL row and rows inserts that require optional-column omission", a
       assert.equal(emitted.ok, !optional)
 
       if (optional) {
-        assert.match(emitted.diagnostics[0].message, /preserve database defaults/)
+        assert.match(emitted.diagnostics[0]?.message ?? "", /preserve database defaults/)
         assert.doesNotMatch(emitted.code, /makeQuery/)
       }
     }

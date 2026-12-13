@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { dirname, join, posix, relative, resolve, sep } from "node:path"
 import {
+  Deferred,
   Effect,
   Exit,
   FileSystem,
@@ -11,7 +12,8 @@ import {
   RcRef,
   Ref,
   Schema,
-  Scope
+  Scope,
+  Semaphore
 } from "effect"
 import { isMap, isNode, isScalar, parseDocument } from "yaml"
 import type { Document } from "yaml"
@@ -33,19 +35,20 @@ import {
   describeCause,
   openSchemaDatabase,
   schemaFiles,
-  schemaFingerprint
+  schemaFingerprint,
+  SchemaLoadError
 } from "./schema-files.ts"
 import { originsOf } from "./origins.ts"
 
 export type { Dialect } from "./reylo.ts"
 
 export type ResolvedProject = NativeProject & {
-  readonly schema?: ReadonlyArray<string>
+  readonly schema?: ReadonlyArray<string> | undefined
   /** How the SQLite driver carries INTEGER, when `.reylo.yaml` sets it. Omitted is `bigint`. */
-  readonly integers?: "bigint" | "number"
-  readonly postgresNumbers?: "number"
-  readonly retryReads?: boolean
-  readonly resultNames?: "camelCase"
+  readonly integers?: "bigint" | "number" | undefined
+  readonly postgresNumbers?: "number" | undefined
+  readonly retryReads?: boolean | undefined
+  readonly resultNames?: "camelCase" | undefined
 }
 
 export type Outcome = Awaited<ReturnType<NativeSession["analyze"]>>
@@ -76,10 +79,9 @@ export interface Session {
   readonly project: ResolvedProject
   lex(sql: string): Effect.Effect<Lexed, LexError>
   readonly schema: Effect.Effect<SchemaStatus>
-  readonly describeParameters?: (
-    sql: string,
-    parameterTypes: ReadonlyArray<number>
-  ) => Effect.Effect<Described, ReyloError>
+  readonly describeParameters?:
+    | ((sql: string, parameterTypes: ReadonlyArray<number>) => Effect.Effect<Described, ReyloError>)
+    | undefined
   readonly recheck: Effect.Effect<boolean>
   analyze(sql: string): Effect.Effect<Outcome>
   /** Close the connection now; the next analysis opens another. */
@@ -121,9 +123,23 @@ function findProject(from: string): ProjectFile {
     return { dir: packageDir(from), file: resolve(configured) }
   }
 
+  const home = process.platform === "win32" ? process.env.USERPROFILE : process.env.HOME
+  const stops = home
+    ? [
+        resolve(home),
+        (() => {
+          try {
+            return realpathSync(home)
+          } catch {
+            return resolve(home)
+          }
+        })()
+      ]
+    : []
+
   let owner: { readonly dir: string; readonly stop: string } | undefined
 
-  for (let dir = resolve(from); ; dir = dirname(dir)) {
+  for (let dir = resolve(from); !stops.includes(dir); dir = dirname(dir)) {
     const file = PROJECT_FILES.map((name) => join(dir, name)).find((path) => existsSync(path))
 
     if (file !== undefined) {
@@ -142,6 +158,8 @@ function findProject(from: string): ProjectFile {
       return { dir: resolve(from) }
     }
   }
+
+  return { dir: owner?.dir ?? resolve(from) }
 }
 
 const WorkspacePatterns = Schema.Array(Schema.String)
@@ -334,8 +352,8 @@ export function resolveProject(
 
   // Reylo's own error explains a fallback dialect, so it outranks the SQLite-only check.
   const dialect =
-    integers === "number" && project.dialect !== "sqlite"
-      ? `"integers: number" in .reylo.yaml applies to SQLite; this project is ${project.dialect}`
+    integers !== undefined && project.dialect !== "sqlite"
+      ? `"integers: ${integers}" in .reylo.yaml applies to SQLite; this project is ${project.dialect}`
       : undefined
 
   const numbers =
@@ -376,10 +394,22 @@ function withoutOwnKeys(text: string, document: Document): string {
       continue
     }
     let start = key.range?.[0]
-    let end = (isNode(pair.value) ? pair.value.range?.[1] : undefined) ?? key.range?.[1]
+    let end = isNode(pair.value) ? pair.value.range?.[1] : undefined
 
-    if (start === undefined || end === undefined) {
+    if (start === undefined) {
       continue
+    }
+
+    if (end === undefined) {
+      const keyEnd = key.range?.[1]
+
+      if (keyEnd === undefined) {
+        continue
+      }
+
+      const colon = /^[ \t]*:/u.exec(blanked.slice(keyEnd))
+
+      end = keyEnd + (colon?.[0].length ?? 0)
     }
 
     if (contents.flow === true) {
@@ -447,12 +477,13 @@ const nativeSession = Effect.fn("Analysis.nativeSession")(function* (
 const BUILD_IDLE = 250
 
 const sessions = new Map<string, Session>()
+const openingSessions = new Map<string, Deferred.Deferred<Session, ReyloError>>()
 
 const sessionFor = Effect.fn("Analysis.session")(function* (
   project: ResolvedProject,
   idle: number
 ) {
-  if (project.schema === undefined && project.error === undefined) {
+  if (project.schema === undefined) {
     return yield* nativeSession(project, idle)
   }
 
@@ -478,10 +509,31 @@ export const Session = {
     if (existing !== undefined) {
       return existing
     }
-    const session = yield* sessionFor(project, BUILD_IDLE)
-    sessions.set(key, session)
 
-    return session
+    const pending = openingSessions.get(key)
+
+    if (pending !== undefined) {
+      return yield* Deferred.await(pending)
+    }
+
+    const deferred = Deferred.makeUnsafe<Session, ReyloError>()
+
+    openingSessions.set(key, deferred)
+
+    const opened = yield* Effect.exit(sessionFor(project, BUILD_IDLE))
+
+    openingSessions.delete(key)
+
+    if (Exit.isSuccess(opened)) {
+      sessions.set(key, opened.value)
+      yield* Deferred.succeed(deferred, opened.value)
+
+      return opened.value
+    }
+
+    yield* Deferred.failCause(deferred, opened.cause)
+
+    return yield* Effect.failCause(opened.cause)
   })
 } satisfies Record<string, (from: string) => Effect.Effect<Session, ReyloError, SessionServices>>
 
@@ -498,11 +550,14 @@ const fileSession = Effect.fn("Analysis.fileSession")(function* (
   const path = yield* Path.Path
   const scope = yield* Scope.make()
   const fingerprint = yield* Ref.make<string | undefined>(undefined)
+  const gate = Semaphore.makeUnsafe(1)
   const answers = new AnswerCache()
 
   const database = yield* RcRef.make({
     acquire: Effect.flatMap(schemaFiles(project.root, project.schema ?? []), (found) =>
-      openSchemaDatabase(project.dialect, found.files, project.root)
+      found.error !== undefined
+        ? Effect.fail(new SchemaLoadError({ message: found.error, cause: undefined }))
+        : openSchemaDatabase(project.dialect, found.files, project.root)
     ),
     idleTimeToLive: "2 seconds"
   }).pipe(Scope.provide(scope))
@@ -579,58 +634,71 @@ const fileSession = Effect.fn("Analysis.fileSession")(function* (
     const temporary = `${entry}.${randomUUID()}.tmp`
 
     return Effect.gen(function* () {
+      const cacheDir = path.join(project.root, ".reylo")
+      const ignore = path.join(cacheDir, ".gitignore")
+
       yield* fs.makeDirectory(path.dirname(entry), { recursive: true })
+
+      if (!(yield* fs.exists(ignore))) {
+        yield* fs.writeFileString(
+          ignore,
+          "# reylo's cache: written by the type check and build steps; never committed.\n*\n"
+        )
+      }
+
       yield* fs.writeFileString(temporary, JSON.stringify(value))
       yield* fs.rename(temporary, entry)
     }).pipe(Effect.ensuring(Effect.ignore(fs.remove(temporary, { force: true }))), Effect.ignore)
   }
 
   const analyze = (sql: string): Effect.Effect<Outcome> =>
-    Effect.gen(function* () {
-      const status = yield* schema
+    gate.withPermits(1)(
+      Effect.gen(function* () {
+        const status = yield* schema
 
-      if (status.value === null) {
-        return { ok: false, code: 5, message: status.error ?? "Cannot load schema" } as const
-      }
+        if (status.value === null) {
+          return { ok: false, code: 5, message: status.error ?? "Cannot load schema" } as const
+        }
 
-      const identity = createHash("sha256")
-        .update(
-          JSON.stringify(["schema/3", engine.fingerprint, project.dialect, status.value, sql])
+        const identity = createHash("sha256")
+          .update(
+            JSON.stringify(["schema/3", engine.fingerprint, project.dialect, status.value, sql])
+          )
+          .digest("hex")
+
+        const entry = path.join(project.root, ".reylo", "queries", `${identity}.json`)
+        const stored = yield* cached(entry, identity)
+
+        if (Option.isSome(stored)) {
+          return { ok: true, analysis: stored.value, source: "cache", entry } as const
+        }
+
+        // Cache-only analysis never loads the schema into a database.
+        if (project.offline) {
+          return { ok: false, code: 4, message: OFFLINE_MISS } as const
+        }
+
+        const io = yield* RcRef.get(database)
+
+        const analysis = yield* Effect.tryPromise({
+          try: async () => {
+            const analyzed = await engine.analyze(sql, project.dialect, io, answers)
+            const origins = await originsOf(io, project.dialect, analyzed)
+            const fresh = analyzed.fresh ?? (await freshnessOf(io, project.dialect, analyzed))
+
+            return fresh === undefined ? { ...analyzed, origins } : { ...analyzed, origins, fresh }
+          },
+          catch: ReyloError.from
+        })
+
+        yield* store(entry, { identity, analysis })
+
+        return { ok: true, analysis, source: "database", entry } as const
+      }).pipe(
+        Effect.scoped,
+        Effect.catch((error) =>
+          Effect.succeed({ ok: false, code: 5, message: messageOf(error) } as const)
         )
-        .digest("hex")
-
-      const entry = path.join(project.root, ".reylo", "queries", `${identity}.json`)
-      const stored = yield* cached(entry, identity)
-
-      if (Option.isSome(stored)) {
-        return { ok: true, analysis: stored.value, source: "cache", entry } as const
-      }
-
-      // Cache-only analysis never loads the schema into a database.
-      if (project.offline) {
-        return { ok: false, code: 4, message: OFFLINE_MISS } as const
-      }
-
-      const io = yield* RcRef.get(database)
-
-      const analysis = yield* Effect.tryPromise({
-        try: async () => {
-          const analyzed = await engine.analyze(sql, project.dialect, io, answers)
-          const origins = await originsOf(io, project.dialect, analyzed)
-          const fresh = analyzed.fresh ?? (await freshnessOf(io, project.dialect, analyzed))
-
-          return fresh === undefined ? { ...analyzed, origins } : { ...analyzed, origins, fresh }
-        },
-        catch: ReyloError.from
-      })
-
-      yield* store(entry, { identity, analysis })
-
-      return { ok: true, analysis, source: "database", entry } as const
-    }).pipe(
-      Effect.scoped,
-      Effect.catch((error) =>
-        Effect.succeed({ ok: false, code: 5, message: messageOf(error) } as const)
       )
     )
 
@@ -647,29 +715,40 @@ const fileSession = Effect.fn("Analysis.fileSession")(function* (
     describeParameters:
       project.dialect === "postgres"
         ? (sql, parameterTypes) =>
-            Effect.gen(function* () {
-              if (project.offline) {
-                return yield* new ReyloError({
-                  message: `${OFFLINE_MISS} Native JSON parameter descriptions are not cached.`,
-                  cause: undefined
+            gate.withPermits(1)(
+              Effect.gen(function* () {
+                if (project.offline) {
+                  return yield* new ReyloError({
+                    message: `${OFFLINE_MISS} Native JSON parameter descriptions are not cached.`,
+                    cause: undefined
+                  })
+                }
+
+                const status = yield* schema
+
+                if (status.value === null) {
+                  return yield* new ReyloError({
+                    message: status.error ?? "Cannot load schema",
+                    cause: undefined
+                  })
+                }
+
+                const io = yield* RcRef.get(database).pipe(Effect.mapError(ReyloError.from))
+                const describe = io.describeParameters
+
+                if (!describe) {
+                  return yield* new ReyloError({
+                    message: "Explicit PostgreSQL parameter types are unavailable",
+                    cause: undefined
+                  })
+                }
+
+                return yield* Effect.tryPromise({
+                  try: () => describe(sql, parameterTypes),
+                  catch: ReyloError.from
                 })
-              }
-
-              const io = yield* RcRef.get(database).pipe(Effect.mapError(ReyloError.from))
-              const describe = io.describeParameters
-
-              if (!describe) {
-                return yield* new ReyloError({
-                  message: "Explicit PostgreSQL parameter types are unavailable",
-                  cause: undefined
-                })
-              }
-
-              return yield* Effect.tryPromise({
-                try: () => describe(sql, parameterTypes),
-                catch: ReyloError.from
-              })
-            }).pipe(Effect.scoped, platform)
+              }).pipe(Effect.scoped, platform)
+            )
         : undefined,
     release,
     close: Effect.suspend(() => {

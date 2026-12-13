@@ -3,6 +3,7 @@ import { Predicate, Schema, SchemaGetter } from "effect"
 /** Signed 64-bit bounds; values outside are rejected before a statement runs. */
 export const INT64_MIN = -9_223_372_036_854_775_808n
 export const INT64_MAX = 9_223_372_036_854_775_807n
+export const UINT64_MAX = 18_446_744_073_709_551_615n
 
 const SAFE_MIN = BigInt(Number.MIN_SAFE_INTEGER)
 const SAFE_MAX = BigInt(Number.MAX_SAFE_INTEGER)
@@ -185,6 +186,20 @@ const MysqlBigIntFrom = Schema.Union([Schema.Int, Schema.BigIntFromString])
 /** mysql2 returns a safe BIGINT as a number and a wider one as a decimal string. */
 export const MysqlBigInt = MysqlBigIntFrom.pipe(
   Schema.decodeTo<typeof Integer, typeof MysqlBigIntFrom>(Integer, {
+    decode: SchemaGetter.transform((value: number | bigint) =>
+      Predicate.isBigInt(value) ? value : BigInt(value)
+    ),
+    encode: SchemaGetter.transform((value: bigint) => value)
+  })
+)
+
+const UnsignedInteger = Schema.BigInt.check(
+  Schema.isBetweenBigInt({ minimum: 0n, maximum: UINT64_MAX })
+)
+
+/** mysql2 BIGINT UNSIGNED: `[0, 2^64 - 1]`. */
+export const MysqlUnsignedBigInt = MysqlBigIntFrom.pipe(
+  Schema.decodeTo<typeof UnsignedInteger, typeof MysqlBigIntFrom>(UnsignedInteger, {
     decode: SchemaGetter.transform((value: number | bigint) =>
       Predicate.isBigInt(value) ? value : BigInt(value)
     ),

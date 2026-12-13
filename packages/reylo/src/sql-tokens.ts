@@ -7,6 +7,8 @@ export type SqlToken = {
   readonly end: number
 }
 
+const DOLLAR_TAG = /\$(?:[A-Za-z_][\w]*)?\$/uy
+
 /** SQL tokens with source ranges; optionally retain comments for schema-file directives. */
 export function* sqlTokens(
   sql: string,
@@ -15,7 +17,7 @@ export function* sqlTokens(
 ): Generator<SqlToken> {
   for (let index = 0; index < sql.length;) {
     const start = index
-    const ch = sql[index]
+    const ch = sql[index] ?? ""
 
     if (/\s/u.test(ch)) {
       index++
@@ -48,6 +50,22 @@ export function* sqlTokens(
         } else if (sql.startsWith("*/", index)) {
           depth--
           index += 2
+        } else if (executable && (sql[index] === "'" || sql[index] === '"' || sql[index] === "`")) {
+          const q = sql[index]
+          const backslash = q !== "`"
+          index++
+
+          while (index < sql.length) {
+            if (backslash && sql[index] === "\\") {
+              index += 2
+            } else if (sql[index++] === q) {
+              if (sql[index] === q) {
+                index++
+              } else {
+                break
+              }
+            }
+          }
         } else {
           index++
         }
@@ -56,7 +74,7 @@ export function* sqlTokens(
       if (comments) {
         yield { kind: "comment", text: sql.slice(start, index), start, end: index }
       } else if (executable) {
-        const prefix = /^\/\*!\d*\s*/u.exec(sql.slice(start))![0].length
+        const prefix = (/^\/\*!\d*\s*/u.exec(sql.slice(start))?.[0] ?? "").length
         const offset = start + prefix
         const body = sql.slice(offset, depth === 0 ? index - 2 : index)
 
@@ -74,7 +92,7 @@ export function* sqlTokens(
     if (
       quote === "'" ||
       quote === '"' ||
-      quote === "`" ||
+      (dialect !== "postgres" && quote === "`") ||
       (dialect === "sqlite" && quote === "[")
     ) {
       const close = quote === "[" ? "]" : quote
@@ -98,13 +116,17 @@ export function* sqlTokens(
     }
 
     if (ch === "$" && dialect !== "mysql") {
-      const tag = /^\$(?:[A-Za-z_][\w]*)?\$/u.exec(sql.slice(index))?.[0]
+      DOLLAR_TAG.lastIndex = index
+      const tag = DOLLAR_TAG.exec(sql)?.[0]
 
       if (tag !== undefined) {
         const end = sql.indexOf(tag, index + tag.length)
-        index = end < 0 ? sql.length : end + tag.length
-        yield { kind: "quoted", text: sql.slice(start, index), start, end: index }
-        continue
+
+        if (end >= 0 || dialect === "postgres") {
+          index = end < 0 ? sql.length : end + tag.length
+          yield { kind: "quoted", text: sql.slice(start, index), start, end: index }
+          continue
+        }
       }
     }
 

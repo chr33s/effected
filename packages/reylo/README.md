@@ -9,10 +9,10 @@ SQL is analyzed during typechecking, bundling, or Node module loading and emitte
 ## Requirements
 
 - Node.js 24+ for analysis, builds, and the Node loader.
-- Effect and your SQL client on **4.2.0**. Keep one copy of `effect` so service tags match.
+- Effect and your SQL client on **4.2.1**. Keep one copy of `effect` so service tags match.
 - Your Effect SQL adapter and database driver, installed by your application: `@effect/sql-sqlite-node`, `@effect/sql-pg` (with `pg`), `@effect/sql-mysql2` (with `mysql2`), or `@effect/sql-d1`. Since 0.5.0 `@chr33s/effected-reylo` no longer installs them.
 - Vite **8.x** if using the Vite plugin.
-- Where `.sql` is compiled (development, CI, builds, and `register` deployments): `@chr33s/effected-reylo-tooling` **0.10.0**, which installs Reylo's native engine (`@reylosql/engine-<platform>@0.10.0`) automatically via optional dependencies.
+- Where `.sql` is compiled (development, CI, builds, and `register` deployments): `@chr33s/effected-reylo-tooling` **0.10.0**, which installs Reylo's native engine (`@reylosql/engine-<platform>@0.11.1`) automatically via optional dependencies.
 
 `@chr33s/effected-reylo` itself depends only on `effect`. The compiler host — the Node loader, the Vite and esbuild plugins, the content mapper, PGlite, and YAML — is the separate `@chr33s/effected-reylo-tooling` package; `@chr33s/effected-reylo/register`, `@chr33s/effected-reylo/vite`, `@chr33s/effected-reylo/esbuild`, and the `@chr33s/effected-reylo` content mapper forward to it, and name it when it is missing. Generated queries never load it. Generated queries also run on [Cloudflare Workers](#cloudflare-workers). See [SPEC.md](SPEC.md) for the full contract.
 

@@ -54,7 +54,7 @@ export interface RollupSqlPlugin {
   closeWatcher(): Promise<void>
 }
 
-const SQL_FILTER = /\.sql$/
+const SQL_FILTER = /\.sql(?:[?#]|$)/
 
 /** Compiles `.sql` imports for Rollup and Rolldown builds, with hook filters for zero JS overhead on other modules. */
 export default function reyloEffect(): RollupSqlPlugin {

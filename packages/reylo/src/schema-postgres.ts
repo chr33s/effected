@@ -3,7 +3,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { messages as pgMessages, PGlite } from "@electric-sql/pglite"
 import type { Extension, Extensions } from "@electric-sql/pglite"
-import { Effect, Option, Predicate, Schema } from "effect"
+import { Effect, Exit, Option, Predicate, Schema } from "effect"
 import type { Scope } from "effect"
 import { splitSql } from "./split-sql.ts"
 import { sqlTokens } from "./sql-tokens.ts"
@@ -102,16 +102,20 @@ const openWithRoles = (
   extensions: Extensions,
   roles: ReadonlySet<string>
 ): Effect.Effect<PGlite, SchemaLoadError, Scope.Scope> =>
-  Effect.gen(function* () {
-    const database = yield* Effect.promise(() => PGlite.create({ extensions }))
-    const close = Effect.promise(() => database.close())
+  Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const database = yield* Effect.promise(() => PGlite.create({ extensions }))
+      const close = Effect.promise(() => database.close()).pipe(Effect.ignore)
 
-    // A failed attempt closes at once; a populated database closes with the caller's scope.
-    yield* Effect.onError(populate(database, texts, roles), () => close)
-    yield* Effect.addFinalizer(() => close)
+      // A failed or interrupted attempt closes at once; a populated database closes with the caller's scope.
+      yield* restore(populate(database, texts, roles)).pipe(
+        Effect.onExit((exit) => (Exit.isFailure(exit) ? close : Effect.void))
+      )
+      yield* Effect.addFinalizer(() => close)
 
-    return database
-  }).pipe(
+      return database
+    })
+  ).pipe(
     Effect.catchTag("MissingRole", (missing) =>
       roles.has(missing.role) || roles.size >= MAX_ROLES
         ? SchemaLoadError.forFile(missing.file, missing.cause)
@@ -154,7 +158,7 @@ const extensionsOf = Effect.fn("SchemaPostgres.extensions")(function* (
   const extensions: Extensions = {}
   const require = createRequire(join(root, "package.json"))
 
-  for (const { text } of texts) {
+  for (const { file, text } of texts) {
     for (const statement of splitSql(text, "postgres")) {
       const key = extensionKey(statement)
 
@@ -174,7 +178,10 @@ const extensionsOf = Effect.fn("SchemaPostgres.extensions")(function* (
         continue
       }
 
-      const loaded: unknown = yield* Effect.promise(() => import(pathToFileURL(path.value).href))
+      const loaded: unknown = yield* Effect.tryPromise({
+        try: () => import(pathToFileURL(path.value).href),
+        catch: (cause) => SchemaLoadError.forFile(file, cause)
+      })
       const extension = Predicate.isReadonlyObject(loaded) ? loaded[key] : undefined
 
       if (isExtension(extension)) {
@@ -199,7 +206,9 @@ function extensionKey(statement: string): string | undefined {
   }
   const name = raw.startsWith('"') ? raw.slice(1, -1).replaceAll('""', '"') : raw.toLowerCase()
 
-  return name.replaceAll("-", "_")
+  const key = name.replaceAll("-", "_")
+
+  return /^[a-z0-9_]+$/u.test(key) ? key : undefined
 }
 
 function resolveFrom(require: NodeJS.Require, specifier: string): Option.Option<string> {

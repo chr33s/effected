@@ -24,13 +24,14 @@ async function rows(project: Project, sql = QUERY) {
 
   assert.equal(emitted.ok, true, emitted.diagnostics.map((d) => d.message).join("\n"))
 
-  const fields = (name: string) =>
-    Object.fromEntries(
-      emitted.code
-        .match(new RegExp(`export const ${name} = Schema\\.Struct\\(\\{ (.*) \\}\\);`))![1]
-        .split(/, (?=\w+: )/)
-        .map((field) => field.split(": "))
-    )
+  const fields = (name: string) => {
+    const body =
+      emitted.code.match(
+        new RegExp(`export const ${name} = Schema\\.Struct\\(\\{ (.*) \\}\\);`)
+      )?.[1] ?? ""
+
+    return Object.fromEntries(body.split(/, (?=\w+: )/).map((field) => field.split(": ")))
+  }
 
   return { row: fields("Row"), declared: fields("DeclaredRow") }
 }

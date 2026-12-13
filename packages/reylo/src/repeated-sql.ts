@@ -73,6 +73,15 @@ const problem = (
 export const bindingScope = (group?: string, tag?: string) =>
   group === undefined ? "root" : JSON.stringify([group, tag])
 
+const toRuntimeParts = (parts: ReadonlyArray<SourcePart>): Array<StatementPart> =>
+  parts.map((part) =>
+    "text" in part
+      ? part.text
+      : "parameter" in part
+        ? { parameter: part.parameter }
+        : { repeat: part.repeat, group: part.group, join: part.join }
+  )
+
 /** Definitions are footer expressions, never independent statements or unchecked SQL strings. */
 export function parseRepeatedSql(source: string, dialect: SqlDialect = "postgres") {
   const tokens = [...sqlTokens(source, dialect, true)]
@@ -105,7 +114,12 @@ export function parseRepeatedSql(source: string, dialect: SqlDialect = "postgres
         )
       } else {
         footer = Math.min(footer, token.start)
-        open = { group: branch[1], tag: branch[2], start: token.start, body: token.end }
+        open = {
+          group: branch[1] ?? "",
+          tag: branch[2] ?? "",
+          start: token.start,
+          body: token.end
+        }
       }
     } else if (endPattern.test(token.text)) {
       if (!open) {
@@ -114,7 +128,18 @@ export function parseRepeatedSql(source: string, dialect: SqlDialect = "postgres
         definitions.push({ ...open, end: token.start, close: token.end })
         open = undefined
       }
-    } else if (!repeatPattern.test(token.text)) {
+    } else if (repeatPattern.test(token.text)) {
+      if (!open && token.start >= footer) {
+        diagnostics.push(
+          problem(
+            source,
+            "Only expression definitions may follow the query",
+            token.start,
+            token.end
+          )
+        )
+      }
+    } else {
       diagnostics.push(
         problem(source, "Malformed repeated-expression directive", token.start, token.end)
       )
@@ -156,7 +181,7 @@ export function parseRepeatedSql(source: string, dialect: SqlDialect = "postgres
       const repeat = token.kind === "comment" ? repeatPattern.exec(token.text) : null
 
       if (repeat) {
-        const name = repeat[1]
+        const name = repeat[1] ?? ""
 
         if (reserved.has(name) || (tagged && name === "_tag")) {
           diagnostics.push(
@@ -166,7 +191,7 @@ export function parseRepeatedSql(source: string, dialect: SqlDialect = "postgres
         flush(token.start)
         parts.push({
           repeat: name,
-          group: repeat[2],
+          group: repeat[2] ?? "",
           join: repeat[3] === "AND" ? "AND" : "OR",
           start: token.start,
           end: token.end
@@ -328,22 +353,13 @@ export function parseRepeatedSql(source: string, dialect: SqlDialect = "postgres
 
   for (const [name, cases] of groups) {
     if (!reached.has(name)) {
-      diagnostics.push(problem(source, `Unused expression group: ${name}`, cases[0].start))
+      diagnostics.push(problem(source, `Unused expression group: ${name}`, cases[0]?.start ?? 0))
     }
   }
 
   if (diagnostics.length) {
     return { ok: false as const, diagnostics }
   }
-
-  const runtimeParts = (parts: ReadonlyArray<SourcePart>): Array<StatementPart> =>
-    parts.map((part) =>
-      "text" in part
-        ? part.text
-        : "parameter" in part
-          ? { parameter: part.parameter }
-          : { repeat: part.repeat, group: part.group, join: part.join }
-    )
 
   const sourceGroups = [...groups].map(([name, cases]) => ({ name, cases }))
 
@@ -354,12 +370,12 @@ export function parseRepeatedSql(source: string, dialect: SqlDialect = "postgres
       root,
       groups: sourceGroups,
       program: {
-        root: runtimeParts(root),
+        root: toRuntimeParts(root),
         groups: sourceGroups.map((group) => ({
           name: group.name,
           cases: group.cases.map((branch) => ({
             tag: branch.tag,
-            parts: runtimeParts(branch.parts)
+            parts: toRuntimeParts(branch.parts)
           }))
         }))
       }
@@ -414,15 +430,16 @@ export function repeatedSamples(query: RepeatedSql, dialect: SqlDialect = "postg
         } else {
           append("(", part.start, part.end)
           positional.push("(")
-          const group = groups.get(part.group)!
+          const group = groups.get(part.group)
 
-          const cases = empty
-            ? []
-            : group.cases.flatMap((branch) =>
-                selected?.group !== part.group || selected.tag === branch.tag
-                  ? [branch, branch]
-                  : []
-              )
+          const cases =
+            empty || !group
+              ? []
+              : group.cases.flatMap((branch) =>
+                  selected?.group !== part.group || selected.tag === branch.tag
+                    ? [branch, branch]
+                    : []
+                )
 
           if (!cases.length) {
             const value = part.join === "AND" ? "TRUE" : "FALSE"

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
-import { readFileSync, symlinkSync, writeFileSync } from "node:fs"
+import { readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
 import type { AddressInfo } from "node:net"
-import { join } from "node:path"
+import { join, relative, resolve } from "node:path"
 import { describe, it } from "node:test"
 import * as esbuild from "esbuild"
 import { PgClient } from "@effect/sql-pg"
@@ -45,20 +45,21 @@ export default {
 }
 `
 
-function writeWrangler(dir: string): string {
-  const path = join(dir, "wrangler.json")
-
+function writeWrangler(dir: string): void {
   writeFileSync(
-    path,
-    JSON.stringify({
-      name: "worker",
-      main: "./worker.js",
-      compatibility_date: "2026-01-01",
-      d1_databases: [{ binding: "DB", database_name: "db", database_id: "local" }]
-    })
+    join(dir, "cloudflare.config.ts"),
+    `export default {
+  worker: {
+    name: "worker",
+    entrypoint: "./worker.js",
+    compatibilityDate: "2026-01-01",
+    env: {
+      DB: { type: "d1", name: "db", id: "local" }
+    }
+  }
+}
+`
   )
-
-  return path
 }
 
 function workerProject(): Project {
@@ -83,13 +84,44 @@ function workerProject(): Project {
   return project
 }
 
+type EsmModule = { readonly type: "esm"; readonly contents: string }
+
+function collectModules(root: string, dir = root) {
+  const modules: Record<string, EsmModule> = {}
+
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name)
+
+    if (entry.isDirectory()) {
+      Object.assign(modules, collectModules(root, path))
+    } else if (entry.name.endsWith(".js") || entry.name.endsWith(".mjs")) {
+      modules[relative(root, path).replaceAll("\\", "/")] = {
+        type: "esm",
+        contents: readFileSync(path, "utf8")
+      }
+    }
+  }
+
+  return modules
+}
+
 /** No `nodejs_compat`: the bundle must load on plain workerd. */
 async function serve(options: { scriptPath: string; modulesRoot: string }) {
+  const mainModule = relative(options.modulesRoot, options.scriptPath).replaceAll("\\", "/")
   const mf = new Miniflare({
-    modules: true,
-    ...options,
-    compatibilityDate: "2026-01-01",
-    d1Databases: ["DB"]
+    workers: [
+      {
+        config: {
+          name: "worker",
+          compatibilityDate: "2026-01-01",
+          env: { DB: { type: "d1", id: "DB" } },
+          manifest: {
+            mainModule,
+            modules: collectModules(options.modulesRoot)
+          }
+        }
+      }
+    ]
   })
 
   try {
@@ -139,7 +171,7 @@ describe("cloudflare workers", () => {
     const { default: reyloEffect } = await import("@chr33s/effected-reylo/vite")
     const project = workerProject()
 
-    const configPath = writeWrangler(project.dir)
+    writeWrangler(project.dir)
 
     try {
       const builder = await vite.createBuilder({
@@ -147,14 +179,16 @@ describe("cloudflare workers", () => {
         root: project.dir,
         logLevel: "silent",
         plugins: [
-          cloudflare({ configPath, inspectorPort: false }),
+          cloudflare({ viteEnvironment: { name: "worker" }, inspectorPort: false }),
           reyloEffect({ serverEnvironments: ["worker"] })
         ]
       })
 
       await builder.buildApp()
 
-      const out = join(project.dir, "dist/worker")
+      const workerEnv = builder.environments.worker
+      assert.ok(workerEnv)
+      const out = resolve(project.dir, workerEnv.config.build.outDir)
 
       assert.deepEqual(
         await serve({ scriptPath: join(out, "index.js"), modulesRoot: out }),
@@ -170,7 +204,7 @@ describe("cloudflare workers", () => {
     const { cloudflare } = await import("@cloudflare/vite-plugin")
     const { default: reyloEffect } = await import("@chr33s/effected-reylo/vite")
     const project = workerProject()
-    const configPath = writeWrangler(project.dir)
+    writeWrangler(project.dir)
 
     try {
       const builder = await vite.createBuilder({
@@ -179,7 +213,7 @@ describe("cloudflare workers", () => {
         logLevel: "silent",
         environments: { api: { consumer: "server" } },
         plugins: [
-          cloudflare({ configPath, inspectorPort: false }),
+          cloudflare({ viteEnvironment: { name: "worker" }, inspectorPort: false }),
           reyloEffect({ serverEnvironments: ["api"] })
         ]
       })
@@ -198,7 +232,7 @@ describe("cloudflare workers", () => {
     const { cloudflare } = await import("@cloudflare/vite-plugin")
     const { default: reyloEffect } = await import("@chr33s/effected-reylo/vite")
     const project = workerProject()
-    const configPath = writeWrangler(project.dir)
+    writeWrangler(project.dir)
 
     const server = await vite.createServer({
       configFile: false,
@@ -206,7 +240,7 @@ describe("cloudflare workers", () => {
       logLevel: "silent",
       server: { port: 0, host: "127.0.0.1" },
       plugins: [
-        cloudflare({ configPath, inspectorPort: false }),
+        cloudflare({ viteEnvironment: { name: "worker" }, inspectorPort: false }),
         reyloEffect({ serverEnvironments: ["worker"] })
       ]
     })
@@ -274,17 +308,20 @@ export default {
 }
 `
       )
-      const configPath = join(project.dir, "wrangler.json")
-
       writeFileSync(
-        configPath,
-        JSON.stringify({
-          name: "worker",
-          main: "./worker.js",
-          compatibility_date: "2026-01-01",
-          compatibility_flags: ["nodejs_compat"],
-          hyperdrive: [{ binding: "HYPERDRIVE", id: "local", localConnectionString: url }]
-        })
+        join(project.dir, "cloudflare.config.ts"),
+        `export default {
+  worker: {
+    name: "worker",
+    entrypoint: "./worker.js",
+    compatibilityDate: "2026-01-01",
+    compatibilityFlags: ["nodejs_compat"],
+    env: {
+      HYPERDRIVE: { type: "hyperdrive", id: "local", dev: { connectionString: ${JSON.stringify(url)} } }
+    }
+  }
+}
+`
       )
 
       try {
@@ -293,22 +330,34 @@ export default {
           root: project.dir,
           logLevel: "silent",
           plugins: [
-            cloudflare({ configPath, inspectorPort: false }),
+            cloudflare({ viteEnvironment: { name: "worker" }, inspectorPort: false }),
             reyloEffect({ serverEnvironments: ["worker"] })
           ]
         })
 
         await builder.buildApp()
 
-        const out = join(project.dir, "dist/worker")
+        const workerEnv = builder.environments.worker
+        assert.ok(workerEnv)
+        const out = resolve(project.dir, workerEnv.config.build.outDir)
 
         const mf = new Miniflare({
-          modules: true,
-          scriptPath: join(out, "index.js"),
-          modulesRoot: out,
-          compatibilityDate: "2026-01-01",
-          compatibilityFlags: ["nodejs_compat"],
-          hyperdrives: { HYPERDRIVE: url }
+          workers: [
+            {
+              config: {
+                name: "worker",
+                compatibilityDate: "2026-01-01",
+                compatibilityFlags: ["nodejs_compat"],
+                env: {
+                  HYPERDRIVE: { type: "hyperdrive", id: "local", dev: { connectionString: url } }
+                },
+                manifest: {
+                  mainModule: "index.js",
+                  modules: collectModules(out)
+                }
+              }
+            }
+          ]
         })
 
         try {
@@ -364,6 +413,8 @@ async function poll(url: string, done: (body: Body) => boolean): Promise<Body> {
       throw new Error(`no matching response before the deadline: ${text}`)
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 100))
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100)
+    })
   }
 }

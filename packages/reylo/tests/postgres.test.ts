@@ -424,27 +424,28 @@ function bytea(value: string): Uint8Array {
   return bytes
 }
 
-function client(database: PGlite, statements?: Array<string>): SqlClient.SqlClient {
-  const fail = (cause: unknown, statement: string) =>
-    new SqlError({
-      reason: new UnknownError({
-        cause: cause instanceof Error ? cause : new Error(statement)
-      })
+function failQuery(cause: unknown, statement: string) {
+  return new SqlError({
+    reason: new UnknownError({
+      cause: cause instanceof Error ? cause : new Error(statement)
     })
+  })
+}
 
+function client(database: PGlite, statements?: Array<string>): SqlClient.SqlClient {
   const run = (
     statement: string,
     parameters: ReadonlyArray<unknown> = []
   ): Effect.Effect<ReadonlyArray<object>, SqlError> =>
     Effect.tryPromise({
       try: async () => (await database.query<object>(statement, [...parameters])).rows,
-      catch: (cause) => fail(cause, statement)
+      catch: (cause) => failQuery(cause, statement)
     })
 
   const exec = (statement: "begin" | "commit" | "rollback") =>
     Effect.tryPromise({
       try: () => database.exec(statement),
-      catch: (cause) => fail(cause, statement)
+      catch: (cause) => failQuery(cause, statement)
     })
 
   const sql = {

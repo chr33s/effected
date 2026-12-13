@@ -188,7 +188,7 @@ it("retains driver errors in the transaction error channel and rolls back", asyn
       captured.slice(before).map((entry) => entry.sql.trim().split(/\s/u)[0]),
       ["BEGIN", "/*", "ROLLBACK"]
     )
-    assert.deepEqual(captured[before + 1].parameters, ["failure", { x: 1 }])
+    assert.deepEqual(captured[before + 1]?.parameters, ["failure", { x: 1 }])
     const errors = result.cause.reasons.filter(Cause.isFailReason).map((reason) => reason.error)
     assert.deepEqual(errors, [nativeFailure])
   } finally {
@@ -278,8 +278,8 @@ it("rejects a line-comment directive instead of compiling it as TEXT", async () 
   assert.equal(hasNativeJson(source, "postgres"), true)
   const emitted = await emit(source)
   assert.equal(emitted.ok, false)
-  assert.match(emitted.diagnostics[0].message, /block comments/u)
-  assert.equal(emitted.diagnostics[0].start, 0)
+  assert.match(emitted.diagnostics[0]?.message ?? "", /block comments/u)
+  assert.equal(emitted.diagnostics[0]?.start, 0)
 })
 
 it("locates IN-list diagnostics in the authored source", async () => {
@@ -289,6 +289,7 @@ it("locates IN-list diagnostics in the authored source", async () => {
   const emitted = await emit(source)
   assert.equal(emitted.ok, false)
   const diagnostic = emitted.diagnostics[0]
+  assert.ok(diagnostic)
   assert.equal(source.slice(diagnostic.start, diagnostic.start + diagnostic.length), "nosuch")
   assert.equal(diagnostic.message.includes("__pg_native"), false)
   assert.ok(emitted.entry, "a failed native emission keeps its analysis entry")

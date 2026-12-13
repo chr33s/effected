@@ -19,7 +19,7 @@ export function splitSql(sql: string, dialect: SqlDialect = "sqlite"): Array<str
   let start = 0
   let hasSql = false
   let caseDepth = 0
-  let mode: "sql" | "create" | "trigger" | "routine" = "sql"
+  let mode: "sql" | "create" | "create-definer" | "trigger" | "routine" = "sql"
   let body = 0
   let routineDepth = 0
   let statementStart = true
@@ -68,8 +68,10 @@ export function splitSql(sql: string, dialect: SqlDialect = "sqlite"): Array<str
         statementStart = true
       }
 
-      // The opening BEGIN follows the parameter list; a later one nests only at statement start.
-      if (upper === "BEGIN" && (routineDepth === 0 || initial)) {
+      // The opening BEGIN follows the parameter list; a later one nests at statement start or after a label (`lbl: BEGIN`).
+      const labeled = tokens[index - 1]?.kind === "symbol" && tokens[index - 1]?.text === ":"
+
+      if (upper === "BEGIN" && (routineDepth === 0 || initial || labeled)) {
         routineDepth++
         statementStart = true
       } else if (upper === "END" && routineDepth > 0 && initial && !COMPOUND_END.has(nextWord)) {
@@ -88,17 +90,24 @@ export function splitSql(sql: string, dialect: SqlDialect = "sqlite"): Array<str
       statementStart = true
     } else if (initial && upper === "CREATE") {
       mode = "create"
-    } else if (mode === "create") {
-      // TEMP, OR, and REPLACE may sit between CREATE and TRIGGER, PROCEDURE, or FUNCTION.
+    } else if (mode === "create" || mode === "create-definer") {
+      // TEMP, OR, REPLACE, AGGREGATE, and MySQL DEFINER = user@host may sit between CREATE and TRIGGER/PROCEDURE/FUNCTION.
       if (upper === "TRIGGER") {
         mode = dialect === "mysql" ? "routine" : "trigger"
       } else if (upper === "PROCEDURE" || upper === "FUNCTION") {
         mode = "routine"
+      } else if (dialect === "mysql" && upper === "DEFINER") {
+        mode = "create-definer"
+      } else if (mode === "create-definer") {
+        if (upper === "VIEW" || upper === "EVENT" || upper === "TABLE") {
+          mode = "sql"
+        }
       } else if (
         upper !== "TEMP" &&
         upper !== "TEMPORARY" &&
         upper !== "OR" &&
-        upper !== "REPLACE"
+        upper !== "REPLACE" &&
+        upper !== "AGGREGATE"
       ) {
         mode = "sql"
       }

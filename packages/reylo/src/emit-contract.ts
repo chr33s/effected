@@ -34,23 +34,25 @@ export type Contract = {
   readonly row: ReadonlyArray<Field>
   /** `row` at the declared nullability of the table columns it reads; never narrower. */
   readonly declared: ReadonlyArray<Field>
-  readonly fresh?: { readonly query: string; readonly rows: ReadonlyArray<ReadonlyArray<string>> }
+  readonly fresh?:
+    | { readonly query: string; readonly rows: ReadonlyArray<ReadonlyArray<string>> }
+    | undefined
   readonly dialect: SqlDialect
-  readonly integers?: "number"
-  readonly retryReads?: boolean
+  readonly integers?: "number" | undefined
+  readonly retryReads?: boolean | undefined
   /** Checked statement parts a repeated-predicate module expands at runtime. */
-  readonly program?: StatementProgram
+  readonly program?: StatementProgram | undefined
   /** Module-level schemas emitted before `Input`, such as tagged case unions. */
-  readonly declarations?: ReadonlyArray<Declaration>
+  readonly declarations?: ReadonlyArray<Declaration> | undefined
 }
 
 export type Field = {
   readonly name: string
   /** The SQL column name, when `result_names` renamed it. */
-  readonly storageName?: string
+  readonly storageName?: string | undefined
   readonly schema: SchemaIR
   /** An input key the caller may omit. */
-  readonly optional?: boolean
+  readonly optional?: boolean | undefined
 }
 
 /** `const identifier = schema;`, referenced from fields as a `Ref`. */
@@ -113,15 +115,17 @@ export const withEntry = <E, R>(
     return Effect.map(check(seen), (checked) => ({ ...checked, entry: seen.entry }))
   })
 
+const refusedContract = (message: string, code: number) => ({
+  ok: false as const,
+  diagnostics: [{ message, start: 0, length: 1, code }],
+  entry: undefined
+})
+
 export const analyzeContract = Effect.fn("Emit.analyzeContract")(function* (
   sql: string,
   owned: Session
 ): Effect.fn.Return<AnalyzedContract> {
-  const refused = (message: string, code: number) => ({
-    ok: false as const,
-    diagnostics: [{ message, start: 0, length: 1, code }],
-    entry: undefined
-  })
+  const refused = refusedContract
 
   const lexed = yield* Effect.result(owned.lex(sql))
 
@@ -249,7 +253,15 @@ export function contractOf(
   const byName = new Map(analysis.params.map((param) => [param.name, param]))
   const input: Array<Field> = []
 
+  const seen = new Set<string>()
+
   for (const name of analysis.rewritten.order) {
+    if (seen.has(name)) {
+      continue
+    }
+
+    seen.add(name)
+
     const param = byName.get(name)
 
     if (param === undefined) {
@@ -322,7 +334,7 @@ export function contractOf(
     cardinality,
     sql,
     order,
-    input: input.map((field) => [field.name, printSchema(field.schema)]),
+    input: input.map((field) => [field.name, printField(field)]),
     row: row.map((field) =>
       field.storageName === undefined
         ? [field.name, printSchema(field.schema)]
