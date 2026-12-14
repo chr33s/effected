@@ -3,6 +3,11 @@
   "version": "0.2.0",
   "description": "Sortable drag-and-drop built on Effect and effect/ui",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chr33s/effected.git",
+    "directory": "packages/dnd"
+  },
   "files": [
     "dist",
     "src",

@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "description": "Structured search input with typed query parsing, built on Effect and effect/ui",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chr33s/effected.git",
+    "directory": "packages/query-input"
+  },
   "files": [
     "dist",
     "src",

@@ -3,6 +3,11 @@
   "version": "0.2.0",
   "description": "Native i18n for Effect and effect/ui: fbtee-compatible strings, catalogs and tooling, no React",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chr33s/effected.git",
+    "directory": "packages/i18n"
+  },
   "files": [
     "dist",
     "src",

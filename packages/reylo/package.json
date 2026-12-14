@@ -3,6 +3,11 @@
   "version": "0.10.0",
   "description": "Import .sql files as Effect queries checked against SQLite, Postgres, or MySQL.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chr33s/effected.git",
+    "directory": "packages/reylo"
+  },
   "files": [
     "dist",
     "README.md",

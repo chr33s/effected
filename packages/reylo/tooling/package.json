@@ -3,6 +3,11 @@
   "version": "0.10.0",
   "description": "The SQL compiler host behind @chr33s/effected-reylo: the Node loader, Vite and esbuild plugins, and the TypeScript content mapper.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chr33s/effected.git",
+    "directory": "packages/reylo/tooling"
+  },
   "files": [
     "dist",
     "README.md"

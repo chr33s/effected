@@ -3,6 +3,11 @@
   "version": "0.2.0",
   "description": "A rich text editor built on Effect and effect/ui",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chr33s/effected.git",
+    "directory": "packages/editor"
+  },
   "files": [
     "dist",
     "src",
