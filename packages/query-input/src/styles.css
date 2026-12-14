@@ -1,0 +1,106 @@
+/*
+ * Optional styles for QueryInput. Wrap the highlight and the input in an
+ * element with the `effected-query-input` class:
+ *
+ *   h.div.class("effected-query-input").children(
+ *     queryInput.highlight(h.div).children(...tokens),
+ *     queryInput.input(h.input)
+ *   )
+ *
+ * The highlight sits under the input with the same font and padding, and the
+ * input's text is painted transparent so only its caret and selection show.
+ * The input keeps the inherited `color`, so the caret and the border follow
+ * the text colour on light and dark pages alike.
+ */
+.effected-query-input {
+  --query-input-padding-block: 0.5em;
+  --query-input-padding-inline: 0.75em;
+  --query-input-border: currentColor;
+  --query-input-keyword: #0b6bcb;
+  --query-input-value: #1a7f37;
+  --query-input-operator: #cf222e;
+  --query-input-combinator: #8250df;
+  --query-input-delimiter: #9a6700;
+  --query-input-invalid: #cf222e;
+
+  position: relative;
+  display: grid;
+  font: inherit;
+}
+
+.effected-query-input > [data-query-highlight],
+.effected-query-input > input {
+  grid-area: 1 / 1;
+  box-sizing: border-box;
+  margin: 0;
+  padding: var(--query-input-padding-block) var(--query-input-padding-inline);
+  border: 1px solid transparent;
+  font: inherit;
+  letter-spacing: inherit;
+  white-space: pre;
+}
+
+.effected-query-input > [data-query-highlight] {
+  overflow: hidden;
+  /* An input clips its text at the content box; clip the scrolled tokens there too. */
+  clip-path: inset(0 calc(var(--query-input-padding-inline) + 1px));
+  pointer-events: none;
+  color: inherit;
+}
+
+.effected-query-input > [data-query-highlight] > * {
+  display: inline-block;
+  transform: translateX(var(--query-input-scroll, 0px));
+}
+
+.effected-query-input > input {
+  border-color: var(--query-input-border);
+  background: transparent;
+  color: inherit;
+  -webkit-text-fill-color: transparent;
+  caret-color: currentColor;
+}
+
+.effected-query-input > input::placeholder {
+  -webkit-text-fill-color: GrayText;
+  color: GrayText;
+}
+
+[data-token="keyword"],
+[data-token="separator"] {
+  color: var(--query-input-keyword);
+}
+
+[data-token="value"] {
+  color: var(--query-input-value);
+}
+
+[data-token="operator"] {
+  color: var(--query-input-operator);
+}
+
+[data-token="combinator"] {
+  color: var(--query-input-combinator);
+  font-weight: 600;
+}
+
+[data-token="open"],
+[data-token="close"] {
+  color: var(--query-input-delimiter);
+}
+
+[data-token][data-invalid] {
+  text-decoration: wavy underline var(--query-input-invalid);
+  text-decoration-skip-ink: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  .effected-query-input {
+    --query-input-keyword: #58a6ff;
+    --query-input-value: #3fb950;
+    --query-input-operator: #ff7b72;
+    --query-input-combinator: #d2a8ff;
+    --query-input-delimiter: #e3b341;
+    --query-input-invalid: #ff7b72;
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "name": "@chr33s/effected-query-input",
+  "version": "0.1.0",
+  "description": "Structured search input with typed query parsing, built on Effect and effect/ui",
+  "license": "MIT",
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "type": "module",
+  "sideEffects": [
+    "**/*.css"
+  ],
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./query": {
+      "source": "./src/query.ts",
+      "types": "./dist/query.d.ts",
+      "import": "./dist/query.js"
+    },
+    "./styles.css": "./dist/styles.css",
+    "./src/*": "./src/*"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/styles.css dist/styles.css",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/**/*.test.ts"
+  },
+  "devDependencies": {
+    "effect": "^4.2.1"
+  },
+  "peerDependencies": {
+    "effect": "^4.2.1"
+  }
+}
