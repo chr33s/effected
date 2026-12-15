@@ -84,7 +84,7 @@ it("names @chr33s/effected-reylo-tooling when the compiler is not installed", as
     )
 
     assert.notEqual(result.status, 0)
-    assert.match(result.stderr, /npm install -D @chr33s\/effected-reylo-tooling@0\.10\.0/)
+    assert.match(result.stderr, /npm install -D @chr33s\/effected-reylo-tooling@0\.11\.0/)
   } finally {
     await project.cleanup()
   }

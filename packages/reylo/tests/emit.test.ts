@@ -119,11 +119,23 @@ describe("emission", () => {
       "select id from accounts where id = :id or id = :id\n"
     )
 
-    assert.equal(repeated.ok, false)
+    // Since engine 0.12.0 a repeated `:name` binds one `?` per use, in the engine's order.
     assert.equal(
-      repeated.diagnostics.some((diagnostic) => diagnostic.code === 3),
-      true
+      repeated.ok,
+      true,
+      repeated.diagnostics.map((diagnostic) => diagnostic.message).join("\n")
     )
+    assert.match(repeated.code, /order: \["id","id"\]/)
+
+    // Engine 0.12.0 types a one-value constant as a `literal`, no longer an enum of one value.
+    const literal = await emitModule(join(project.dir, "literal.sql"), "select 'user' as kind\n")
+    assert.equal(literal.ok, true, literal.diagnostics.map((d) => d.message).join("\n"))
+    assert.match(literal.code, /kind: Schema\.Literals\(\["user"\]\)/)
+
+    // Engine 0.12.0 refuses a file that holds no statement.
+    const empty = await emitModule(join(project.dir, "empty.sql"), "-- later\n")
+    assert.equal(empty.ok, false)
+    assert.match(empty.diagnostics.map((d) => d.message).join("\n"), /holds none/)
 
     const mixed = await emitModule(
       join(project.dir, "mixed.sql"),

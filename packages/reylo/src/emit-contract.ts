@@ -197,7 +197,10 @@ export function contractOf(
     const param = analysis.params.find((entry) => entry.name === structured.name)
     const rowFields = structuredFieldsOf(param?.type)
 
-    if (rowFields !== undefined && rowFields.some((field) => field.optional)) {
+    if (
+      rowFields !== undefined &&
+      rowFields.some((field) => "optional" in field && field.optional === true)
+    ) {
       reject(
         `Parameter :${structured.name} is unsupported: MySQL structured inserts with optional fields require runtime column omission to preserve database defaults. Use an explicit INSERT column list instead.`,
         structured.name

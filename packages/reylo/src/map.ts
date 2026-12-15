@@ -1,7 +1,8 @@
 import { Predicate } from "effect"
 import type { StorageKind } from "./storage.ts"
-import { bareName, jsonSchemaOf } from "./reylo.ts"
+import { bareName, isPatternField, jsonSchemaOf } from "./reylo.ts"
 import type { EngineType, JsonSchema } from "./reylo.ts"
+import type { Field } from "./reylo-types.ts"
 import { arrayOf, codec, effectSchema, json, nullOr, struct, union, SchemaIR } from "./schema-ir.ts"
 import type { SchemaFieldIR } from "./schema-ir.ts"
 
@@ -178,7 +179,7 @@ export function storageOf(type: EngineType): StorageMapping {
       type.kind === "integer" ||
       type.kind === "float" ||
       type.kind === "decimal" ||
-      type.kind === "text" ||
+      type.kind === "string" ||
       type.kind === "bytes" ||
       type.kind === "boolean") &&
     isKey(SQLITE_LABEL, label)
@@ -197,7 +198,7 @@ export function storageOf(type: EngineType): StorageMapping {
       return { ok: true, storage: "real" }
     case "decimal":
       return { ok: true, storage: "numeric" }
-    case "text":
+    case "string":
     case "uuid":
     case "time":
     case "duration":
@@ -289,7 +290,7 @@ export function schemaOf(
       type.kind === "integer" ||
       type.kind === "float" ||
       type.kind === "decimal" ||
-      type.kind === "text" ||
+      type.kind === "string" ||
       type.kind === "bytes" ||
       type.kind === "date" ||
       type.kind === "time" ||
@@ -318,7 +319,7 @@ export function schemaOf(
       return floatExpr(nullable, emit)
     case "decimal":
       return decimalExpr(nullable, emit)
-    case "text":
+    case "string":
     case "uuid":
     case "duration":
     case "zoned_datetime":
@@ -339,6 +340,8 @@ export function schemaOf(
       return withNull(dynamicOf(emit), nullable)
     case "enum":
       return enumExpr(type, nullable, emit)
+    case "literal":
+      return literalExpr(type, nullable, emit)
     case "array":
       return arrayExpr(type, nullable, emit)
     case "tuple":
@@ -359,6 +362,10 @@ export function schemaOf(
     case "multirange":
     case "geometry":
       return { ok: false, reason: `${type.kind} results have no storage representation` }
+    case "ref":
+      return { ok: false, reason: `named type \`${type.ref}\` has no storage representation` }
+    case "never":
+      return { ok: false, reason: "the type holds no value" }
   }
 }
 
@@ -404,7 +411,7 @@ function integerExpr(
     return schemaExpr("integer", nullable, emit)
   }
 
-  if (type.bits <= 32) {
+  if (type.bits !== undefined && type.bits <= 32) {
     return withNull(INT, nullable)
   }
 
@@ -534,11 +541,30 @@ function enumExpr(
 
   // String enums (CREATE TYPE ... AS ENUM, MySQL ENUM, string literals) map to Schema.Literals.
   // Non-text constant enums (e.g. integer or boolean constants) keep their storage codec.
-  if (type.type.kind === "text") {
+  if (type.type.kind === "string") {
     return withNull(SchemaIR.Literals({ values: type.values.map(({ value }) => value) }), nullable)
   }
 
   return schemaOf(type.type, nullable, emit)
+}
+
+/** One constant value: a string maps to its literal, as an enum of one value did before 0.12. */
+function literalExpr(
+  type: Extract<EngineType, { kind: "literal" }>,
+  nullable: boolean,
+  emit: Emit
+): SchemaMapping {
+  return enumExpr(
+    {
+      kind: "enum",
+      type: type.type,
+      values: [
+        type.name === undefined ? { value: type.value } : { value: type.value, name: type.name }
+      ]
+    },
+    nullable,
+    emit
+  )
 }
 
 function opaqueExpr(
@@ -694,7 +720,9 @@ function structKindExpr(
   nullable: boolean,
   emit: Emit
 ): SchemaMapping {
-  if (type.extra !== undefined) {
+  const fields = type.fields.filter((field): field is Field => !isPatternField(field))
+
+  if (type.extra !== undefined || fields.length !== type.fields.length) {
     return { ok: false, reason: "open JSON objects have no representation" }
   }
 
@@ -703,12 +731,12 @@ function structKindExpr(
     return { ok: false, reason: `composite results have no storage representation` }
   }
 
-  if (type.fields.length === 0 && emit.role === "parameter" && !emit.insideJson) {
+  if (fields.length === 0 && emit.role === "parameter" && !emit.insideJson) {
     return { ok: false, reason: "row parameters have no fields" }
   }
 
   const kind = emit.role === "parameter" && !emit.insideJson ? "rows" : "object"
-  const built = structExpr(type.fields, forChild(emit, kind))
+  const built = structExpr(fields, forChild(emit, kind))
 
   if (!built.ok) {
     return built

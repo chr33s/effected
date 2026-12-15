@@ -1,5 +1,5 @@
 /**
- * Reylo 0.8 Type Descriptor types and helpers. Leaf module with no Node imports.
+ * Reylo 0.12 Type Defs types and helpers. Leaf module with no Node imports.
  */
 import { Predicate } from "effect"
 
@@ -37,7 +37,20 @@ export interface Field extends Slot {
   readonly default?: string
   readonly comment?: string
   readonly title?: string
+  readonly read_only?: true
+  readonly write_only?: true
 }
+
+/** A struct's slot for every key `pattern` (ECMA-262 `/u`, unanchored) matches. */
+export interface PatternField extends Slot {
+  readonly pattern: string
+  readonly comment?: string
+  readonly title?: string
+}
+
+/** Whether a struct field covers a pattern's keys rather than naming one. */
+export const isPatternField = (field: Field | PatternField): field is PatternField =>
+  "pattern" in field && !("name" in field)
 
 export interface SortKey {
   readonly column: string
@@ -63,7 +76,8 @@ export type EngineType =
   | (BaseType & { readonly kind: "boolean" })
   | (BaseType & {
       readonly kind: "integer"
-      readonly bits: number
+      /** Absent where the source states no width: any whole number. */
+      readonly bits?: number
       readonly unsigned?: true
       readonly min?: string
       readonly max?: string
@@ -85,8 +99,9 @@ export type EngineType =
       readonly nan?: true
     })
   | (BaseType & {
-      readonly kind: "text"
+      readonly kind: "string"
       readonly size?: Size & { readonly unit?: "code_unit" | "byte" }
+      /** ECMA-262 `/u`, matching anywhere in the value unless anchored. */
       readonly pattern?: string
       readonly format?: string
     })
@@ -97,17 +112,23 @@ export type EngineType =
       readonly type: EngineType
       readonly values: ReadonlyArray<EnumValue>
     })
+  | (BaseType & {
+      readonly kind: "literal"
+      readonly type: EngineType
+      readonly value: string
+      readonly name?: string
+    })
   | (BaseType & { readonly kind: "date"; readonly infinity?: true })
-  | (BaseType & { readonly kind: "time"; readonly tick: string; readonly offset?: true })
-  | (BaseType & { readonly kind: "datetime"; readonly tick: string; readonly infinity?: true })
-  | (BaseType & { readonly kind: "instant"; readonly tick: string; readonly infinity?: true })
+  | (BaseType & { readonly kind: "time"; readonly tick?: string; readonly offset?: true })
+  | (BaseType & { readonly kind: "datetime"; readonly tick?: string; readonly infinity?: true })
+  | (BaseType & { readonly kind: "instant"; readonly tick?: string; readonly infinity?: true })
   | (BaseType & {
       readonly kind: "zoned_datetime"
-      readonly tick: string
+      readonly tick?: string
       readonly offset_only?: true
       readonly infinity?: true
     })
-  | (BaseType & { readonly kind: "duration"; readonly max: string; readonly tick?: string })
+  | (BaseType & { readonly kind: "duration"; readonly max?: string; readonly tick?: string })
   | (BaseType & {
       readonly kind: "array"
       readonly element: Slot
@@ -122,7 +143,8 @@ export type EngineType =
     })
   | (BaseType & {
       readonly kind: "struct"
-      readonly fields: ReadonlyArray<Field>
+      /** Named fields first, then pattern fields. */
+      readonly fields: ReadonlyArray<Field | PatternField>
       readonly extra?: Slot
     })
   | (BaseType & {
@@ -161,6 +183,8 @@ export type EngineType =
   | { readonly kind: "null" }
   | (BaseType & { readonly kind: "opaque"; readonly label: string })
   | { readonly kind: "unknown" }
+  | { readonly kind: "ref"; readonly ref: string }
+  | { readonly kind: "never" }
 
 /**
  * A JSON type's JSON Schema in the engine's canonical form, without `$schema`, restoring `true`
@@ -225,6 +249,7 @@ export function withBases(
 
   switch (named.kind) {
     case "enum":
+    case "literal":
       return { ...named, type: withBases(named.type, domains) }
     case "array":
       return { ...named, element: slot(named.element) }

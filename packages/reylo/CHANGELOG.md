@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.11.0 — 2026-12-15
+
+### Breaking
+
+- Reylo's native engine moves from 0.11.1 to 0.12.0 (`@reylosql/engine-<platform>@0.12.0`); an engine of another version is refused.
+
+### Changed
+
+- Engine types follow Reylo Type Defs 0.12: `kind: "text"` is `"string"`, a one-value constant is a `literal` (still emitted as `Schema.Literals`), integer `bits`, time `tick` and duration `max` are optional (an integer of no stated width takes the 64-bit codecs), and `ref`, `never` and struct pattern fields are recognised and refused as having no representation.
+- A named parameter used more than once (`where a = :id or b = :id`) now compiles on SQLite and MySQL: the engine binds one `?` per use, in its binding order. It was refused before.
+- A `.sql` file that is empty or holds only comments and semicolons is refused by the engine instead of being typed as a query of no columns.
+- A `.sql` file saved with a UTF-8 byte order mark is analyzed with the mark read as blank space, so diagnostics stay placed.
+- Postgres queries with `HAVING` and no `GROUP BY` are analyzed as `at_most_one` (`Option`) instead of `many`.
+
 ## 0.10.0 — 2026-12-05
 
 ### Breaking

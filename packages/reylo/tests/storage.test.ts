@@ -129,7 +129,7 @@ describe("storage mapping", () => {
       ok: true,
       storage: "real"
     })
-    assert.deepEqual(storageOf({ kind: "text" }), { ok: true, storage: "text" })
+    assert.deepEqual(storageOf({ kind: "string" }), { ok: true, storage: "text" })
     assert.deepEqual(storageOf({ kind: "bytes" }), { ok: true, storage: "blob" })
     assert.deepEqual(storageOf({ kind: "decimal" }), {
       ok: true,
@@ -188,7 +188,7 @@ describe("storage mapping", () => {
       {
         kind: "enum",
         label: "color",
-        type: { kind: "text" },
+        type: { kind: "string" },
         values: [{ value: "red" }, { value: "blue" }]
       },
       true
@@ -200,7 +200,7 @@ describe("storage mapping", () => {
       assert.equal(enumMapping.expr, 'Schema.NullOr(Schema.Literals(["red", "blue"]))')
     }
     assert.deepEqual(
-      schemaOf({ kind: "enum", label: "empty", type: { kind: "text" }, values: [] }, false),
+      schemaOf({ kind: "enum", label: "empty", type: { kind: "string" }, values: [] }, false),
       {
         ok: false,
         reason: "the enum has no labels"
@@ -210,6 +210,33 @@ describe("storage mapping", () => {
       schemaOf({ kind: "range", subtype: { kind: "integer", bits: 32 } }, false).ok,
       false
     )
+
+    // Reylo Type Defs 0.12: one constant is a `literal`; `never`, `ref` and pattern fields are new.
+    const literal = schemaOf({ kind: "literal", type: { kind: "string" }, value: "user" }, false)
+
+    assert.equal(literal.ok && literal.expr, 'Schema.Literals(["user"])')
+    assert.deepEqual(schemaOf({ kind: "never" }, false), {
+      ok: false,
+      reason: "the type holds no value"
+    })
+    assert.equal(schemaOf({ kind: "ref", ref: "#/types/role" }, false).ok, false)
+    assert.deepEqual(
+      schemaOf(
+        { kind: "struct", fields: [{ pattern: "^x-", type: { kind: "string" } }] },
+        false,
+        emitContext({ dialect: "postgres", role: "column", insideJson: true })
+      ),
+      { ok: false, reason: "open JSON objects have no representation" }
+    )
+
+    // An integer of no stated width is any whole number: it takes the 64-bit path.
+    const wide = schemaOf(
+      { kind: "integer" },
+      false,
+      emitContext({ dialect: "postgres", role: "parameter" })
+    )
+
+    assert.equal(wide.ok && wide.expr, "Integer")
   })
 
   it("emits every representable JSON schema shape and names the ones it cannot", () => {
@@ -300,21 +327,24 @@ describe("storage mapping", () => {
       reason: "the analyzer reported an empty union"
     })
     assert.deepEqual(
-      storageOf({ kind: "union", members: [{ kind: "integer", bits: 64 }, { kind: "text" }] }),
+      storageOf({ kind: "union", members: [{ kind: "integer", bits: 64 }, { kind: "string" }] }),
       { ok: true, storage: "numeric" }
     )
-    assert.deepEqual(storageOf({ kind: "union", members: [{ kind: "text" }, { kind: "bytes" }] }), {
-      ok: true,
-      storage: "dynamic"
-    })
+    assert.deepEqual(
+      storageOf({ kind: "union", members: [{ kind: "string" }, { kind: "bytes" }] }),
+      {
+        ok: true,
+        storage: "dynamic"
+      }
+    )
     assert.equal(
-      storageOf({ kind: "union", members: [{ kind: "boolean" }, { kind: "text" }] }).ok,
+      storageOf({ kind: "union", members: [{ kind: "boolean" }, { kind: "string" }] }).ok,
       false
     )
 
     // A Postgres column typed as one of several scalars becomes a union of their codecs.
     const either = schemaOf(
-      { kind: "union", members: [{ kind: "integer", bits: 32 }, { kind: "text" }] },
+      { kind: "union", members: [{ kind: "integer", bits: 32 }, { kind: "string" }] },
       false,
       emitContext({ dialect: "postgres" })
     )
@@ -446,7 +476,7 @@ describe("storage mapping", () => {
     const postgresJson = schemaOf({ kind: "json" }, true, postgres)
 
     const postgresTags = schemaOf(
-      { kind: "array", element: { type: { kind: "text" }, nullable: true } },
+      { kind: "array", element: { type: { kind: "string" }, nullable: true } },
       false,
       postgres
     )
