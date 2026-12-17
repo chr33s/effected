@@ -77,6 +77,23 @@ export class ImmutableProp extends Schema.TaggedError<
   }
 }
 
+/** An existing resource differs from the declaration in a way apply cannot change. */
+export class ConfigMismatch extends Schema.TaggedError<
+  ConfigMismatch,
+  { readonly brand: unique symbol }
+>("@chr33s/effected-cf/ConfigMismatch")("ConfigMismatch", {
+  physicalName: Schema.String,
+  declared: Schema.String,
+  /** `undefined` when Cloudflare did not report it. */
+  found: Schema.optional(Schema.String)
+}) {
+  override get message(): string {
+    return this.found === undefined
+      ? `${this.physicalName} exists, but Cloudflare did not report its config, so it cannot be checked against ${this.declared}`
+      : `${this.physicalName} exists with ${this.found}, not the declared ${this.declared}`
+  }
+}
+
 export const accountOperations = ["create", "adopt", "list", "update", "delete"] as const
 export type AccountOperation = (typeof accountOperations)[number]
 
@@ -87,7 +104,7 @@ export class AccountOperationFailed extends Schema.TaggedError<
   kind: AccountKind,
   logicalName: Schema.String,
   operation: Schema.Literals(accountOperations),
-  reason: Schema.Union([ApiError, MissingId, NotListed, ImmutableProp])
+  reason: Schema.Union([ApiError, MissingId, NotListed, ImmutableProp, ConfigMismatch])
 }) {
   override get message(): string {
     return `${this.operation} ${this.kind} ${this.logicalName}: ${this.reason.message}`

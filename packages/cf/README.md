@@ -6,7 +6,7 @@ Effect declarations for Cloudflare Worker-platform resources.
 
 It deploys a Worker only when the Worker asks for it (see [Deploying Workers](#deploying-workers)). It does not apply D1 migrations, build container images, or provide a runtime client for a binding. Zone, DNS, and WAF resources are not included. Secret declarations store a name only. A Hyperdrive origin is sent to the API on apply and is not written to state or config.
 
-Removing an account resource from the program deletes it on the next apply. Apply does not take over, or change, a resource that already exists with the same name unless it is declared with `{ adopt: true }`. Adopting applies the declared Hyperdrive origin or queue retention. Removing an adopted resource from the program deletes it too. An R2 `locationHint` cannot be changed after create. R2 `cors` rules replace the bucket's rules on create, adopt, and update; removing them (or declaring `[]`) clears the rules on the next apply, and adopting without `cors` leaves the bucket's own rules alone. A Vectorize index's `dimensions` and `metric` cannot be changed after create, and adopting an index whose config differs fails with `ImmutableProp`. Queue `messageRetentionSeconds` must be from 60 to 1,209,600, and it cannot be cleared once set. R2 bucket names must be 3–63 characters of lowercase letters, numbers, and hyphens. Queue, Hyperdrive, and Worker names follow the same alphabet and may be 1–63 characters. A rate limit `period` must be 10 or 60. Plan, apply, and `writeConfig` check every declaration's props against a Schema for its kind before reading state, and fail with `ResourceRejected` if one does not match.
+Removing an account resource from the program deletes it on the next apply. Apply does not take over, or change, a resource that already exists with the same name unless it is declared with `{ adopt: true }`. Adopting applies the declared Hyperdrive origin or queue retention. Removing an adopted resource from the program deletes it too. An R2 `locationHint` cannot be changed after create. R2 `cors` rules replace the bucket's rules on create, adopt, and update; removing them (or declaring `[]`) clears the rules on the next apply, and adopting without `cors` leaves the bucket's own rules alone. If the rules fail after the bucket is created, apply records the bucket without them and fails; the next apply puts them as an update, and removing the bucket still deletes it. A Vectorize index's `dimensions` and `metric` cannot be changed after create (`ImmutableProp`), and adopting an index whose config differs, or whose config Cloudflare does not report, fails with `ConfigMismatch`. Vectorize index names follow the Queue alphabet. Workflow names, and the AI Gateway id, Analytics Engine dataset, and Artifacts namespace in use (the override, or else the physical name), must be 1–64 letters, numbers, hyphens, and underscores, starting and ending with a letter or number. Queue `messageRetentionSeconds` must be from 60 to 1,209,600, and it cannot be cleared once set. R2 bucket names must be 3–63 characters of lowercase letters, numbers, and hyphens. Queue, Hyperdrive, and Worker names follow the same alphabet and may be 1–63 characters. A rate limit `period` must be 10 or 60. Plan, apply, and `writeConfig` check every declaration's props against a Schema for its kind before reading state, and fail with `ResourceRejected` if one does not match.
 
 ## Install
 
@@ -105,11 +105,19 @@ const layer = Layer.mergeAll(
 - Without a `Deployer` layer, apply fails with `MissingDeployer` before changing anything, and plan warns that it will.
 - Apply deploys before it deletes removed Workers and account resources, so new code stops using a resource before it is deleted.
 
+### Upgrading from 0.3
+
+- State written by 0.4 can hold Vectorize indexes (`kind: "vectorize"`), which 0.3 cannot read, and an R2 bucket with `cors` gets a props hash 0.3 reports as a `locationHint` change. Upgrade every machine that applies a stage at once.
+- Apply now creates Vectorize indexes. An index that already exists under the stack's physical name, such as one made by hand while 0.3 left Vectorize to you, needs `{ adopt: true }` on its first 0.4 apply; its `dimensions` and `metric` must match. Vectorize names are now checked: a logical name that yields a physical name outside lowercase letters, numbers, and hyphens is rejected.
+- Workflows, Worker Loader, Vectorize, Analytics Engine, AI Gateway, and Artifacts bindings are now written to `cloudflare.config.ts`, so each Worker that binds one gets a new config and, with `deploy: "apply"`, a deploy. Workflow, AI Gateway, Analytics Engine, and Artifacts names are now checked as above.
+- A custom `CloudflareApi` needs `r2.buckets.cors` (`update`, `delete`) and `vectorize.indexes` (`create`, `list`, `delete`). `new Cloudflare({ apiToken })` has them.
+- `CreateOutcome` may carry `unapplied`, for a custom `AccountApi`.
+
 ### Upgrading from 0.2
 
 0.2 wrote the Worker's config to `cloudflare.config.ts` in `cwd`. On the first apply that records Workers, a Worker with a `directory` has that file removed if it is still the generated config for the Worker's script.
 
-Tracking Workers needs Workers Scripts Read. With a token that lacks it, apply warns and leaves Workers out of state, and does not track the configs it writes for them. A Worker deployed from such a config needs `{ adopt: true }` once apply can read it. A custom `CloudflareApi` needs `workers.scripts` and `durableObjects.namespaces` too, and, from this release, `r2.buckets.cors` and `vectorize.indexes`.
+Tracking Workers needs Workers Scripts Read. With a token that lacks it, apply warns and leaves Workers out of state, and does not track the configs it writes for them. A Worker deployed from such a config needs `{ adopt: true }` once apply can read it. A custom `CloudflareApi` needs `workers.scripts` and `durableObjects.namespaces` too.
 
 State written by 0.3 can hold Workers (`kind: "worker"`), which 0.2 cannot read, so upgrade every machine that applies a stage at once. A Worker deployed under 0.2 is not in state, so the first 0.3 apply refuses it until it is declared with `{ adopt: true }`. Once one apply has recorded it, the flag can be removed.
 
@@ -156,7 +164,7 @@ runStack(program, { mode: "apply" }).pipe(
 
 | Error                    | `reason`                                                                                                            |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------- |
-| `AccountOperationFailed` | `ApiError` (`status`, `codes`, `cause`), `MissingId`, `NotListed`, `ImmutableProp` (`prop`)                         |
+| `AccountOperationFailed` | `ApiError` (`status`, `codes`, `cause`), `MissingId`, `NotListed`, `ImmutableProp` (`prop`), `ConfigMismatch`       |
 | `WorkerOperationFailed`  | `ApiError`, `UnexpectedResponse`, `ImmutableProp`, `CommandFailed` (`command`, `exitCode`, `output`), `Io`          |
 | `StateError`             | `Io`, `Malformed`, `ApiError`, `QueryFailed`, `MissingId`, `LockRenewal`, `LockContention`, `NotApplied`, `NoState` |
 

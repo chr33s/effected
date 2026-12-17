@@ -60,6 +60,7 @@ export {
   AccountOperationFailed,
   ApiError,
   CommandFailed,
+  ConfigMismatch,
   DuplicateDeclaration,
   ImmutableProp,
   InvalidInput,

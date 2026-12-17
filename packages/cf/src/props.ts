@@ -279,6 +279,38 @@ export type VectorizeResource = typeof VectorizeResource.Type
 /** A Worker named by a tail or service binding. Only its identity is used. */
 const WorkerRef = declared("worker", Schema.String, Schema.Unknown)
 
+const namePattern = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9])?$/
+
+const nameMessage = (label: string) =>
+  `the ${label} name must be 1-64 letters, numbers, hyphens, and underscores, starting and ending with a letter or number`
+
+/**
+ * Bound by its physical name unless an option overrides it. The name in use is checked here, so
+ * one with spaces or dots fails plan, not `cf deploy`.
+ */
+const validName = <T extends { readonly physicalName: string }>(
+  label: string,
+  nameOf: (resource: T) => string
+) =>
+  Schema.makeFilter((resource: T) => namePattern.test(nameOf(resource)), {
+    message: nameMessage(label)
+  })
+
+const AiGatewayResource = declared("aiGateway", Schema.String, AiGatewayProps).check(
+  validName("AI Gateway", (r) => r.props.id ?? r.physicalName)
+)
+const AnalyticsEngineResource = declared(
+  "analyticsEngine",
+  Schema.String,
+  AnalyticsEngineProps
+).check(validName("Analytics Engine dataset", (r) => r.props.dataset ?? r.physicalName))
+const ArtifactsResource = declared("artifacts", Schema.String, ArtifactsProps).check(
+  validName("Artifacts namespace", (r) => r.props.namespace ?? r.physicalName)
+)
+const WorkflowResource = declared("workflow", Schema.String, WorkflowProps).check(
+  validName("Workflow", (r) => r.physicalName)
+)
+
 const bindable = [
   R2Resource,
   D1Resource,
@@ -287,9 +319,9 @@ const bindable = [
   HyperdriveResource,
   VectorizeResource,
   declared("ai", Schema.String, NoProps),
-  declared("aiGateway", Schema.String, AiGatewayProps),
-  declared("analyticsEngine", Schema.String, AnalyticsEngineProps),
-  declared("artifacts", Schema.String, ArtifactsProps),
+  AiGatewayResource,
+  AnalyticsEngineResource,
+  ArtifactsResource,
   declared("assets", Schema.String, AssetsProps),
   declared("browser", Schema.String, NoProps),
   declared("container", Schema.String, ContainerProps),
@@ -304,7 +336,7 @@ const bindable = [
   declared("route", Schema.String, RouteProps),
   declared("secret", Schema.String, NoProps),
   declared("workerLoader", Schema.String, NoProps),
-  declared("workflow", Schema.String, WorkflowProps)
+  WorkflowResource
 ] as const
 
 const Binding = Schema.Union([...bindable, WorkerRef])

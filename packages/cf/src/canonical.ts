@@ -84,6 +84,15 @@ const declaredOrigin = (declaration: Resource | undefined): string | undefined =
     : undefined
 }
 
+/**
+ * The hash of what one create call sets, before any follow-up call such as R2 CORS rules. A
+ * resource recorded with it is brought up to its declared props by the next apply's update.
+ */
+export const createdPropsHash = (resource: AccountResource): string =>
+  resource.kind === "r2"
+    ? JSON.stringify({ locationHint: resource.props.locationHint ?? null })
+    : ""
+
 /** Hashes only props the API sees. A Hyperdrive origin is digested, never stored. Needs `Digest`. */
 export const apiPropsHash = Effect.fnUntraced(function* (
   resource: AccountResource,
@@ -91,12 +100,14 @@ export const apiPropsHash = Effect.fnUntraced(function* (
 ) {
   switch (resource.kind) {
     case "r2": {
-      const locationHint = resource.props.locationHint ?? null
       const cors = resource.props.cors ?? []
       // Without rules, the hash 0.3 wrote, so existing buckets plan no change.
       return cors.length === 0
-        ? JSON.stringify({ locationHint })
-        : JSON.stringify({ locationHint, cors: canonicalize(cors) })
+        ? createdPropsHash(resource)
+        : JSON.stringify({
+            locationHint: resource.props.locationHint ?? null,
+            cors: canonicalize(cors)
+          })
     }
     case "vectorize":
       return JSON.stringify({

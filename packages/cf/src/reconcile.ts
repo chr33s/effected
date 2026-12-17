@@ -2,7 +2,7 @@ import { Array as Arr, Duration, Effect, Option, Order, Path, Ref, Schedule, Sch
 import { Digest } from "effect/crypto"
 import { Account } from "./account.ts"
 import type { AccountApi } from "./account.ts"
-import { apiPropsHash, resourceKey } from "./canonical.ts"
+import { apiPropsHash, createdPropsHash, resourceKey } from "./canonical.ts"
 import {
   checkConfigTargets,
   configDirectory,
@@ -1206,9 +1206,16 @@ const applyChanges = Effect.fn("effected-cf/applyChanges")(function* (
     yield* mark(name, "attempted")
     const outcome = yield* client.create(planned.resource)
     const id = outcome.exists ? yield* adoptExisting(planned.resource, name) : outcome.id
-    yield* setEntry(name, entryOf(planned, id))
+    const unapplied = outcome.exists ? undefined : outcome.unapplied
+    // Created, but a follow-up call failed: recorded as created, so a removal deletes it and
+    // the next apply finishes it as an update.
+    const hash = unapplied === undefined ? planned.hash : createdPropsHash(planned.resource)
+    yield* setEntry(name, entryOf({ ...planned, hash }, id))
     yield* mark(name, "settled")
     yield* save
+    if (unapplied !== undefined) {
+      return yield* unapplied
+    }
     return !outcome.exists
   })
 

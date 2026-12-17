@@ -1,7 +1,7 @@
 import { Context, Effect, Layer } from "effect"
 import { CloudflareClient, apiError, notFound, request } from "./client.ts"
 import type { CorsRuleParam, RequestOptions, Settled } from "./client.ts"
-import { AccountOperationFailed, ImmutableProp, MissingId, NotListed } from "./errors.ts"
+import { AccountOperationFailed, ConfigMismatch, MissingId, NotListed } from "./errors.ts"
 import type { AccountOperation, ApiError } from "./errors.ts"
 import type {
   AccountResource,
@@ -15,9 +15,17 @@ import type {
 import type { AccountKind } from "./resource.ts"
 import { WorkerScripts } from "./workers.ts"
 
-/** `exists`: the name was taken and nothing was changed. */
+/**
+ * `exists`: the name was taken and nothing was changed. `unapplied`: the resource was created,
+ * but a setting made by a second call, such as R2 CORS rules, failed. Apply records the resource
+ * without that setting, so it is still deleted once removed, and fails with the error.
+ */
 export type CreateOutcome =
-  | { readonly exists: false; readonly id: string }
+  | {
+      readonly exists: false
+      readonly id: string
+      readonly unapplied?: AccountOperationFailed
+    }
   | { readonly exists: true }
 
 export interface AccountApi {
@@ -61,14 +69,24 @@ const call = <A>(
   run: (options: RequestOptions) => PromiseLike<A>
 ) => request(run, (reason) => failed(target, operation, reason))
 
-/**
- * 409 is the usual already-exists status. KV uses 400 (code 10014) when the title is taken, and
- * Vectorize code 3002 when the index name is.
- */
+/** 409 is the usual already-exists status. KV uses 400 (code 10014) when the title is taken. */
 const isConflict = (kind: AccountKind, reason: ApiError): boolean =>
-  reason.status === 409 ||
-  (kind === "kv" && reason.status === 400 && reason.codes.includes(10_014)) ||
-  (kind === "vectorize" && reason.codes.includes(3002))
+  reason.status === 409 || (kind === "kv" && reason.status === 400 && reason.codes.includes(10_014))
+
+/** R2's code for a bucket that does not exist. */
+const noSuchBucket = 10_006
+
+/** A 404 Cloudflare could route means it is already gone. */
+const ignoreNotFound = <A>(
+  effect: Effect.Effect<A, AccountOperationFailed>,
+  unless: (reason: ApiError) => boolean = () => false
+) =>
+  effect.pipe(
+    Effect.asVoid,
+    Effect.catchReason("@chr33s/effected-cf/AccountOperationFailed", "ApiError", (reason, error) =>
+      notFound(reason) && !unless(reason) ? Effect.void : Effect.fail(error)
+    )
+  )
 
 /** The declared rules as the API takes them, or `undefined` when none are declared. */
 const corsRules = (resource: R2Resource): Array<CorsRuleParam> | undefined => {
@@ -116,29 +134,45 @@ const exists: CreateOutcome = { exists: true }
 
 const createdWith = (id: string): CreateOutcome => ({ exists: false, id })
 
-/** Fails unless an item gives a non-empty id. */
-const findListed = <A>(
+/** The first listed item `matches` accepts. Fails with `NotListed` when there is none. */
+const findItem = <A>(
   resource: AccountResource,
   page: (options: RequestOptions) => AsyncIterable<A>,
-  idOf: (item: A) => string | undefined
+  matches: (item: A) => boolean
 ) =>
   Effect.tryPromise({
     try: async (signal) => {
       for await (const item of page({ signal })) {
-        const id = idOf(item)
-        if (id !== undefined && id !== "") {
-          return id
+        if (matches(item)) {
+          return { item }
         }
       }
       return undefined
     },
     catch: (cause) => failed(resource, "list", apiError(cause))
   }).pipe(
-    Effect.filterOrFail(
-      (id): id is string => id !== undefined,
-      () => failed(resource, "adopt", new NotListed({ physicalName: resource.physicalName }))
+    Effect.flatMap((found) =>
+      found === undefined
+        ? Effect.fail(
+            failed(resource, "adopt", new NotListed({ physicalName: resource.physicalName }))
+          )
+        : Effect.succeed(found.item)
     )
   )
+
+/** Fails unless an item gives a non-empty id. */
+const findListed = <A>(
+  resource: AccountResource,
+  page: (options: RequestOptions) => AsyncIterable<A>,
+  idOf: (item: A) => string | undefined
+) =>
+  findItem(resource, page, (item) => {
+    const id = idOf(item)
+    return id !== undefined && id !== ""
+  }).pipe(Effect.map((item) => idOf(item) ?? ""))
+
+const describeIndex = (config: { readonly dimensions: number; readonly metric: string }) =>
+  `${config.dimensions} dimensions and metric ${config.metric}`
 
 const missingId = (resource: AccountResource, field: string) =>
   failed(resource, "create", new MissingId({ field }))
@@ -160,20 +194,18 @@ const makeAccount = Effect.gen(function* () {
         fulfilled(api.r2.buckets.cors.update(bucket, { ...account, rules }, options))
       )
     }
+    // A 404 means the bucket has no rules, unless it says the bucket itself is gone.
     return clear
-      ? call(resource, operation, (options) =>
-          fulfilled(api.r2.buckets.cors.delete(bucket, account, options))
-        ).pipe(
-          Effect.catchReason(
-            "@chr33s/effected-cf/AccountOperationFailed",
-            "ApiError",
-            (reason, error) => (notFound(reason) ? Effect.void : Effect.fail(error))
-          )
+      ? ignoreNotFound(
+          call(resource, operation, (options) =>
+            fulfilled(api.r2.buckets.cors.delete(bucket, account, options))
+          ),
+          (reason) => reason.codes.includes(noSuchBucket)
         )
       : Effect.void
   }
 
-  /** A CORS failure leaves the bucket pending, so the next apply adopts it and tries again. */
+  /** A CORS failure is `unapplied`, so the next apply puts the rules as an update. */
   const createR2 = Effect.fnUntraced(function* (resource: R2Resource) {
     const name = resource.physicalName
     const { locationHint } = resource.props
@@ -187,8 +219,12 @@ const makeAccount = Effect.gen(function* () {
       return exists
     }
     const bucket = created.value.name ?? name
-    yield* applyCors(bucket, resource, "create", false)
-    return createdWith(bucket)
+    return yield* applyCors(bucket, resource, "create", false).pipe(
+      Effect.as(createdWith(bucket)),
+      Effect.catch((error) =>
+        Effect.succeed<CreateOutcome>({ exists: false, id: bucket, unapplied: error })
+      )
+    )
   })
 
   const createVectorize = Effect.fnUntraced(function* (resource: VectorizeResource) {
@@ -318,32 +354,28 @@ const makeAccount = Effect.gen(function* () {
     return name
   })
 
-  /** Refuses an index whose dimensions or metric differ from the declared ones. */
+  /** Refuses an index whose dimensions or metric differ from, or cannot be checked against, the declared ones. */
   const adoptVectorize = Effect.fnUntraced(function* (resource: VectorizeResource) {
-    const index = yield* Effect.tryPromise({
-      try: async (signal) => {
-        for await (const item of api.vectorize.indexes.list(account, { signal })) {
-          if (item.name === resource.physicalName) {
-            return item
-          }
-        }
-        return undefined
-      },
-      catch: (cause) => failed(resource, "list", apiError(cause))
-    })
-    if (index === undefined) {
+    const index = yield* findItem(
+      resource,
+      (options) => api.vectorize.indexes.list(account, options),
+      (item) => item.name === resource.physicalName
+    )
+    const { dimensions, metric } = resource.props
+    if (
+      index.config === undefined ||
+      index.config.dimensions !== dimensions ||
+      index.config.metric !== metric
+    ) {
       return yield* failed(
         resource,
         "adopt",
-        new NotListed({ physicalName: resource.physicalName })
+        new ConfigMismatch({
+          physicalName: resource.physicalName,
+          declared: describeIndex({ dimensions, metric }),
+          found: index.config === undefined ? undefined : describeIndex(index.config)
+        })
       )
-    }
-    const { dimensions, metric } = resource.props
-    if (
-      index.config !== undefined &&
-      (index.config.dimensions !== dimensions || index.config.metric !== metric)
-    ) {
-      return yield* failed(resource, "adopt", new ImmutableProp({ prop: "indexConfig" }))
     }
     return resource.physicalName
   })
@@ -439,13 +471,9 @@ const makeAccount = Effect.gen(function* () {
     id: string,
     logicalName?: string
   ) {
-    yield* call({ kind, logicalName: logicalName ?? id }, "delete", (options) =>
-      deleteCall(kind, id, options)
-    ).pipe(
-      Effect.catchReason(
-        "@chr33s/effected-cf/AccountOperationFailed",
-        "ApiError",
-        (reason, error) => (notFound(reason) ? Effect.void : Effect.fail(error))
+    yield* ignoreNotFound(
+      call({ kind, logicalName: logicalName ?? id }, "delete", (options) =>
+        deleteCall(kind, id, options)
       )
     )
   })

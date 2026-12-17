@@ -6,19 +6,21 @@ import { describe, it } from "node:test"
 import { Effect, Layer, Predicate } from "effect"
 import { Cloudflare } from "../src/cloudflare.ts"
 import type { CorsRule } from "../src/cloudflare.ts"
-import { ImmutableProp } from "../src/errors.ts"
+import type { CloudflareApi } from "../src/client.ts"
+import { ConfigMismatch, ImmutableProp } from "../src/errors.ts"
 import { runStack } from "../src/stack.ts"
 import { Stage } from "../src/stage.ts"
-import { account, fakeApi, files } from "./fake-api.ts"
+import { account, fakeApi, files, httpError } from "./fake-api.ts"
 
 const stage = Stage.layer({ app: "shop", name: "staging" })
 
 const tempDir = () => mkdtemp(path.join(tmpdir(), "effected-cf-"))
 
-const setup = async () => {
+/** `wrap` replaces parts of the fake client, such as a call that should fail. */
+const setup = async (wrap: (client: CloudflareApi) => CloudflareApi = (client) => client) => {
   const cwd = await tempDir()
   const api = fakeApi()
-  const layer = Layer.mergeAll(files(cwd), account(api.client), stage)
+  const layer = Layer.mergeAll(files(cwd), account(wrap(api.client)), stage)
   const apply = <A, E, R>(program: Effect.Effect<A, E, R>, mode: "plan" | "apply" = "apply") =>
     runStack(program, { cwd, mode }).pipe(Effect.provide(layer))
   return { cwd, api, apply }
@@ -105,7 +107,14 @@ describe("vectorize", () => {
         Cloudflare.Vectorize.index("Docs", { dimensions: 768, metric: "euclidean", adopt: true })
       ).pipe(Effect.flip)
     )
-    assert.deepEqual(accountFailure(mismatch), new ImmutableProp({ prop: "indexConfig" }))
+    assert.deepEqual(
+      accountFailure(mismatch),
+      new ConfigMismatch({
+        physicalName: "shop-docs-staging",
+        declared: "768 dimensions and metric euclidean",
+        found: "384 dimensions and metric euclidean"
+      })
+    )
 
     const { report } = await Effect.runPromise(
       apply(
@@ -114,6 +123,34 @@ describe("vectorize", () => {
     )
     assert.equal(report.created, 0)
     assert.equal(api.indexes.size, 1)
+  })
+
+  it("refuses to adopt an index whose config Cloudflare does not report", async () => {
+    const { api, apply } = await setup((client) => ({
+      ...client,
+      vectorize: {
+        indexes: {
+          ...client.vectorize.indexes,
+          async *list(params, options) {
+            for await (const index of client.vectorize.indexes.list(params, options)) {
+              // The fake always names its indexes.
+              yield { name: index.name ?? "" }
+            }
+          }
+        }
+      }
+    }))
+    await api.client.vectorize.indexes.create({
+      account_id: "account",
+      name: "shop-docs-staging",
+      config: { dimensions: 384, metric: "euclidean" }
+    })
+    const error = await Effect.runPromise(
+      apply(
+        Cloudflare.Vectorize.index("Docs", { dimensions: 768, metric: "cosine", adopt: true })
+      ).pipe(Effect.flip)
+    )
+    assert.equal(Predicate.isTagged(accountFailure(error), "ConfigMismatch"), true)
   })
 
   it("rejects dimensions that are not a positive integer", async () => {
@@ -155,6 +192,60 @@ describe("R2 CORS", () => {
 
     const quiet = await Effect.runPromise(apply(Cloudflare.R2.bucket("Media", { cors: [] })))
     assert.equal(quiet.report.updated, 0)
+  })
+
+  it("records a created bucket whose rules failed, then deletes it once removed", async () => {
+    let failing = true
+    const { cwd, api, apply } = await setup((client) => ({
+      ...client,
+      r2: {
+        buckets: {
+          ...client.r2.buckets,
+          cors: {
+            ...client.r2.buckets.cors,
+            update: async (name, params, options) => {
+              if (failing) {
+                throw httpError(400, [10_040])
+              }
+              return client.r2.buckets.cors.update(name, params, options)
+            }
+          }
+        }
+      }
+    }))
+    const declared = rule("https://app.example.com")
+    const failed = await Effect.runPromise(
+      apply(Cloudflare.R2.bucket("Media", { cors: [declared] })).pipe(Effect.flip)
+    )
+    assert.equal(failed._tag, "@chr33s/effected-cf/AccountOperationFailed")
+    const state = await readFile(path.join(cwd, ".effected-cf", "shop", "staging.json"), "utf8")
+    assert.doesNotMatch(state, /"pending"/)
+    assert.match(state, /"cloudflareId": ?"shop-media-staging"/)
+
+    failing = false
+    const retried = await Effect.runPromise(
+      apply(Cloudflare.R2.bucket("Media", { cors: [declared] }))
+    )
+    assert.equal(retried.report.updated, 1)
+    assert.deepEqual(api.cors.get("shop-media-staging"), [declared])
+
+    failing = true
+    await Effect.runPromise(
+      apply(Cloudflare.R2.bucket("Other", { cors: [declared] })).pipe(Effect.flip)
+    )
+    const removed = await Effect.runPromise(apply(Effect.void))
+    assert.equal(removed.report.deleted, 2)
+    assert.equal(api.buckets.size, 0)
+  })
+
+  it("fails to clear rules on a bucket deleted outside apply", async () => {
+    const { api, apply } = await setup()
+    await Effect.runPromise(
+      apply(Cloudflare.R2.bucket("Media", { cors: [rule("https://app.example.com")] }))
+    )
+    api.buckets.delete("shop-media-staging")
+    const error = await Effect.runPromise(apply(Cloudflare.R2.bucket("Media")).pipe(Effect.flip))
+    assert.equal(error._tag, "@chr33s/effected-cf/AccountOperationFailed")
   })
 
   it("plans no change for a bucket applied before CORS existed", async () => {
@@ -261,6 +352,24 @@ describe("config bindings", () => {
     ]) {
       assert.equal(config.includes(`      ${line}\n`), true, line)
     }
+  })
+
+  it("rejects a bound name Cloudflare will not accept, checking the override when there is one", async () => {
+    const { apply } = await setup()
+    const invalid = [
+      Cloudflare.Workflow.of("Release Flow", { className: "ReleaseWorkflow" }).pipe(Effect.asVoid),
+      Cloudflare.AnalyticsEngine.dataset("Requests", { dataset: "bad name" }).pipe(Effect.asVoid),
+      Cloudflare.Artifacts.namespace("Repos.v2").pipe(Effect.asVoid),
+      Cloudflare.AiGateway.of("Gateway", { id: "gw/1" }).pipe(Effect.asVoid)
+    ]
+    for (const declaration of invalid) {
+      const error = await Effect.runPromise(apply(declaration, "plan").pipe(Effect.flip))
+      assert.equal(error._tag, "@chr33s/effected-cf/ResourceRejected")
+    }
+    const overridden = await Effect.runPromise(
+      apply(Cloudflare.Artifacts.namespace("Repos.v2", { namespace: "repos" }), "plan")
+    )
+    assert.equal(overridden.resources.length, 1)
   })
 
   it("binds a workflow from another Worker to the Worker that exports it", async () => {
