@@ -90,8 +90,19 @@ export const apiPropsHash = Effect.fnUntraced(function* (
   declaration: Resource | undefined
 ) {
   switch (resource.kind) {
-    case "r2":
-      return JSON.stringify({ locationHint: resource.props.locationHint ?? null })
+    case "r2": {
+      const locationHint = resource.props.locationHint ?? null
+      const cors = resource.props.cors ?? []
+      // Without rules, the hash 0.3 wrote, so existing buckets plan no change.
+      return cors.length === 0
+        ? JSON.stringify({ locationHint })
+        : JSON.stringify({ locationHint, cors: canonicalize(cors) })
+    }
+    case "vectorize":
+      return JSON.stringify({
+        dimensions: resource.props.dimensions,
+        metric: resource.props.metric
+      })
     case "queue":
       return JSON.stringify({
         messageRetentionSeconds: resource.props.messageRetentionSeconds ?? null

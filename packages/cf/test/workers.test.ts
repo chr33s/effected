@@ -1377,7 +1377,7 @@ describe("workers", () => {
     const cwd = await tempDir()
     const fake = fakeApi()
     const stack = Effect.gen(function* () {
-      const gateway = yield* Cloudflare.AiGateway.of("Gw")
+      const gateway = yield* Cloudflare.Pipelines.pipeline("Gw")
       yield* Cloudflare.Worker.of("Api", {
         entrypoint: "./src/index.ts",
         bindings: { ["Bad\u2028Name\u2029Here"]: gateway }
@@ -1390,7 +1390,7 @@ describe("workers", () => {
     )
     const config = await readFile(path.join(cwd, "cloudflare.config.ts"), "utf8")
     assert.equal(/[\u2028\u2029]/.test(config), false)
-    assert.match(config, /Not emitted: Bad Name Here \(aiGateway\)/)
+    assert.match(config, /Not emitted: Bad Name Here \(pipeline\)/)
   })
 
   it("treats a directory lock it cannot read as held", async () => {

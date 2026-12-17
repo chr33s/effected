@@ -688,7 +688,7 @@ describe("reconcile", () => {
     const layer = Layer.mergeAll(account(api.client), Stage.layer({ app: "shop", name: "staging" }))
 
     const skippedNewline = Effect.gen(function* () {
-      const gw = yield* Cloudflare.AiGateway.of("Gw")
+      const gw = yield* Cloudflare.Pipelines.pipeline("Gw")
       yield* Cloudflare.Worker.of("Api", {
         entrypoint: "./src/index.ts",
         bindings: { "Bad\nName": gw }
@@ -700,8 +700,8 @@ describe("reconcile", () => {
       )
     )
     const config = await readFile(path.join(cwd, "cloudflare.config.ts"), "utf8")
-    assert.match(config, /\/\/ Not emitted: Bad Name \(aiGateway\)\./)
-    assert.equal(config.includes("\nName (aiGateway)"), false)
+    assert.match(config, /\/\/ Not emitted: Bad Name \(pipeline\)\./)
+    assert.equal(config.includes("\nName (pipeline)"), false)
 
     const conflictingDo = Effect.gen(function* () {
       const a = yield* Cloudflare.DurableObject.of("A", { className: "Counter", sqlite: true })

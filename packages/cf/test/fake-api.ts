@@ -2,7 +2,7 @@ import { NodeServices } from "@effect/platform-node"
 import { Effect, Layer } from "effect"
 import { Account } from "../src/account.ts"
 import { CloudflareClient } from "../src/client.ts"
-import type { CloudflareApi } from "../src/client.ts"
+import type { CloudflareApi, VectorizeMetric } from "../src/client.ts"
 import type { D1StateOptions } from "../src/d1-state.ts"
 import { D1StateStore, FileStateStore } from "../src/index.ts"
 import { StateStore } from "../src/state-model.ts"
@@ -15,6 +15,15 @@ export const httpError = (status: number, codes: ReadonlyArray<number> = []) =>
 
 export const fakeApi = () => {
   const buckets = new Map<string, { readonly name: string }>()
+  /** CORS rules by bucket name, as the last update put them. */
+  const cors = new Map<string, ReadonlyArray<unknown>>()
+  const indexes = new Map<
+    string,
+    {
+      readonly name: string
+      readonly config: { readonly dimensions: number; readonly metric: VectorizeMetric }
+    }
+  >()
   const namespaces = new Map<string, { readonly id: string; readonly title: string }>()
   const databases = new Map<string, { readonly uuid: string; readonly name: string }>()
   const queues = new Map<
@@ -73,7 +82,47 @@ export const fakeApi = () => {
             throw httpError(404)
           }
           buckets.delete(name)
+          cors.delete(name)
           deleted.push(`r2:${name}`)
+        },
+        cors: {
+          update: async (name, params) => {
+            if (!buckets.has(name)) {
+              throw httpError(404, [10_006])
+            }
+            cors.set(name, params.rules ?? [])
+          },
+          delete: async (name) => {
+            if (!buckets.has(name)) {
+              throw httpError(404, [10_006])
+            }
+            if (!cors.has(name)) {
+              throw httpError(404, [10_059])
+            }
+            cors.delete(name)
+          }
+        }
+      }
+    },
+    vectorize: {
+      indexes: {
+        create: async (params) => {
+          if (indexes.has(params.name)) {
+            throw httpError(409, [3002])
+          }
+          const index = { name: params.name, config: { ...params.config } }
+          indexes.set(params.name, index)
+          return index
+        },
+        async *list() {
+          yield* indexes.values()
+        },
+        delete: async (name) => {
+          if (!indexes.has(name)) {
+            throw httpError(404, [3000])
+          }
+          indexes.delete(name)
+          deleted.push(`vectorize:${name}`)
         }
       }
     },
@@ -240,6 +289,8 @@ export const fakeApi = () => {
   return {
     client,
     buckets,
+    cors,
+    indexes,
     namespaces,
     databases,
     queues,

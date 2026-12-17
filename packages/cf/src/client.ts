@@ -12,6 +12,25 @@ interface AccountParams {
   readonly account_id: string
 }
 
+/** One R2 CORS rule as the API takes it. Mutable, as the `cloudflare` client types it. */
+export interface CorsRuleParam {
+  allowed: {
+    methods: Array<"GET" | "PUT" | "POST" | "DELETE" | "HEAD">
+    origins: Array<string>
+    headers?: Array<string>
+  }
+  id?: string
+  exposeHeaders?: Array<string>
+  maxAgeSeconds?: number
+}
+
+export type VectorizeMetric = "cosine" | "euclidean" | "dot-product"
+
+interface VectorizeIndex {
+  readonly name?: string
+  readonly config?: { readonly dimensions: number; readonly metric: VectorizeMetric }
+}
+
 /** The subset of the `cloudflare` client this package calls. `new Cloudflare({ apiToken })` satisfies it. */
 // oxlint-disable quality/no-unknown-returns -- the cloudflare client types these bodies as unknown
 export interface CloudflareApi {
@@ -27,6 +46,38 @@ export interface CloudflareApi {
       ) => Promise<{ readonly buckets?: ReadonlyArray<{ readonly name?: string }> }>
       readonly delete: (
         bucketName: string,
+        params: AccountParams,
+        options?: RequestOptions
+      ) => Settled
+      readonly cors: {
+        readonly update: (
+          bucketName: string,
+          params: AccountParams & { rules?: Array<CorsRuleParam> },
+          options?: RequestOptions
+        ) => Settled
+        readonly delete: (
+          bucketName: string,
+          params: AccountParams,
+          options?: RequestOptions
+        ) => Settled
+      }
+    }
+  }
+  readonly vectorize: {
+    readonly indexes: {
+      readonly create: (
+        params: AccountParams & {
+          readonly name: string
+          readonly config: { readonly dimensions: number; readonly metric: VectorizeMetric }
+        },
+        options?: RequestOptions
+      ) => Promise<VectorizeIndex | null>
+      readonly list: (
+        params: AccountParams,
+        options?: RequestOptions
+      ) => AsyncIterable<VectorizeIndex>
+      readonly delete: (
+        indexName: string,
         params: AccountParams,
         options?: RequestOptions
       ) => Settled

@@ -2,6 +2,9 @@ import { Effect } from "effect"
 import type { DuplicateDeclaration } from "./errors.ts"
 import type {
   AdoptProps,
+  AiGatewayProps,
+  AnalyticsEngineProps,
+  ArtifactsProps,
   AssetsProps,
   ContainerProps,
   CronProps,
@@ -23,7 +26,11 @@ import { Stage } from "./stage.ts"
 
 export type {
   AdoptProps,
+  AiGatewayProps,
+  AnalyticsEngineProps,
+  ArtifactsProps,
   AssetsProps,
+  CorsRule,
   ContainerProps,
   CronProps,
   D1Props,
@@ -80,9 +87,15 @@ const declareResource = Effect.fnUntraced(function* <Kind extends ResourceKind, 
 })
 
 export const R2 = {
+  /** `cors` replaces the bucket's CORS rules on apply. */
   bucket: (logicalName: string, props?: R2Props) => {
-    const locationHint = props?.locationHint
-    const declared: R2Props = locationHint === undefined ? {} : { locationHint }
+    const declared: Mutable<R2Props> = {}
+    if (props?.locationHint !== undefined) {
+      declared.locationHint = props.locationHint
+    }
+    if (props?.cors !== undefined) {
+      declared.cors = props.cors
+    }
     return declareResource("r2", logicalName, withAdopt(declared, props))
   }
 }
@@ -137,7 +150,14 @@ export const DurableObject = {
 }
 
 export const Workflow = {
-  of: (logicalName: string, props: WorkflowProps) => declareResource("workflow", logicalName, props)
+  /** Exported by one Worker, as a Durable Object is. Its name is the physical name. */
+  of: (logicalName: string, props: WorkflowProps) => {
+    const declared: Mutable<WorkflowProps> = { className: props.className }
+    if (props.worker !== undefined) {
+      declared.worker = props.worker
+    }
+    return declareResource("workflow", logicalName, declared)
+  }
 }
 
 export const Container = {
@@ -159,12 +179,31 @@ export const RateLimit = {
 }
 
 export const Vectorize = {
+  /** Created on apply. `dimensions` and `metric` cannot change after that. */
   index: (logicalName: string, props: VectorizeProps) =>
-    declareResource("vectorize", logicalName, props)
+    declareResource(
+      "vectorize",
+      logicalName,
+      withAdopt<VectorizeProps>({ dimensions: props.dimensions, metric: props.metric }, props)
+    )
 }
 
 export const AnalyticsEngine = {
-  dataset: (logicalName: string) => declareResource("analyticsEngine", logicalName, {})
+  /** `dataset` names it; the physical name otherwise. Cloudflare creates it on first write. */
+  dataset: (logicalName: string, props?: AnalyticsEngineProps) => {
+    const dataset = props?.dataset
+    const declared: AnalyticsEngineProps = dataset === undefined ? {} : { dataset }
+    return declareResource("analyticsEngine", logicalName, declared)
+  }
+}
+
+export const Artifacts = {
+  /** `namespace` names it; the physical name otherwise. Not created by apply. */
+  namespace: (logicalName: string, props?: ArtifactsProps) => {
+    const namespace = props?.namespace
+    const declared: ArtifactsProps = namespace === undefined ? {} : { namespace }
+    return declareResource("artifacts", logicalName, declared)
+  }
 }
 
 export const Ai = {
@@ -172,7 +211,15 @@ export const Ai = {
 }
 
 export const AiGateway = {
-  of: (logicalName: string) => declareResource("aiGateway", logicalName, {})
+  /**
+   * Bound as a text variable holding the gateway id: `id`, or the physical name. Pass it to
+   * `env.AI.gateway(id)`. Not created by apply.
+   */
+  of: (logicalName: string, props?: AiGatewayProps) => {
+    const id = props?.id
+    const declared: AiGatewayProps = id === undefined ? {} : { id }
+    return declareResource("aiGateway", logicalName, declared)
+  }
 }
 
 export const Browser = {
@@ -287,6 +334,7 @@ export const Cloudflare = {
   Ai,
   AiGateway,
   AnalyticsEngine,
+  Artifacts,
   Assets,
   Browser,
   Container,

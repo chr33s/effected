@@ -32,13 +32,20 @@ type BindingLine = { readonly line: string } | { readonly skipped: string }
 
 type DurableObjectResource = Extract<DeclaredResource, { readonly kind: "durableObject" }>
 
-/** The stack's Workers, and which Worker each Durable Object class lives in. */
+type WorkflowResource = Extract<DeclaredResource, { readonly kind: "workflow" }>
+
+/** A class one Worker exports and others bind to. */
+type HostedResource = DurableObjectResource | WorkflowResource
+
+/** The stack's Workers, and which Worker each Durable Object and Workflow class lives in. */
 export interface WorkerLayout {
   readonly workers: ReadonlyArray<WorkerResource>
-  /** Durable Object resource key to the Worker that exports the class. */
+  /** Durable Object or Workflow resource key to the Worker that exports the class. */
   readonly hosts: ReadonlyMap<string, WorkerResource>
-  /** Worker logical name to the classes it exports, by name, with their storage backend. */
+  /** Worker logical name to the Durable Object classes it exports, with their storage backend. */
   readonly exports: ReadonlyMap<string, ReadonlyMap<string, Storage>>
+  /** Worker logical name to the Workflow classes it exports, with the Workflow's name. */
+  readonly workflows: ReadonlyMap<string, ReadonlyMap<string, string>>
 }
 
 type Storage = "sqlite" | "legacy-kv"
@@ -57,8 +64,13 @@ export const exportedNames = (layout: WorkerLayout, worker: WorkerResource) =>
 const isWorker = (resource: DeclaredResource): resource is WorkerResource =>
   resource.kind === "worker"
 
-const isDurableObject = (resource: DeclaredResource): resource is DurableObjectResource =>
+const isHosted = (resource: { readonly kind: string }): resource is HostedResource =>
+  resource.kind === "durableObject" || resource.kind === "workflow"
+
+const describeHosted = (resource: HostedResource) =>
   resource.kind === "durableObject"
+    ? { label: "durable object", declare: "DurableObject.of" }
+    : { label: "workflow", declare: "Workflow.of" }
 
 /** `.` for `cwd`. Separators become `/`. Empty and `.` segments are dropped. */
 export const workerDirectory = (worker: WorkerResource): string => {
@@ -81,7 +93,8 @@ const names = (workers: ReadonlyArray<WorkerResource>) =>
 
 /**
  * Checks that each Worker has its own directory and script name, and that each Durable Object
- * has one exporting Worker: the one named by `worker`, or else the only Worker that binds it.
+ * and Workflow has one exporting Worker: the one named by `worker`, or else the only Worker that
+ * binds it.
  */
 export const workerLayout = (
   declared: ReadonlyArray<DeclaredResource>
@@ -127,7 +140,7 @@ export const workerLayout = (
   const binders = new Map<string, Array<WorkerResource>>()
   for (const worker of workers) {
     for (const binding of Object.values(worker.props.bindings)) {
-      if (binding.kind !== "durableObject") {
+      if (!isHosted(binding)) {
         continue
       }
       const bound = binders.get(resourceKey(binding)) ?? []
@@ -137,17 +150,18 @@ export const workerLayout = (
       binders.set(resourceKey(binding), bound)
     }
   }
-  const durableObjects = declared.filter(isDurableObject)
+  const hosted = declared.filter(isHosted)
   const hosts = new Map<string, WorkerResource>()
-  for (const durableObject of durableObjects) {
-    const key = resourceKey(durableObject)
-    const named = durableObject.props.worker
+  for (const resource of hosted) {
+    const key = resourceKey(resource)
+    const { label, declare } = describeHosted(resource)
+    const named = resource.props.worker
     if (named !== undefined) {
       const host = workers.find((worker) => worker.logicalName === named)
       if (host === undefined) {
         return Effect.fail(
           new InvalidInput({
-            message: `durable object ${durableObject.logicalName} names worker ${named}, which the stack does not declare`
+            message: `${label} ${resource.logicalName} names worker ${named}, which the stack does not declare`
           })
         )
       }
@@ -158,7 +172,7 @@ export const workerLayout = (
     if (bound.length > 1) {
       return Effect.fail(
         new InvalidInput({
-          message: `durable object ${durableObject.logicalName} is bound by Workers ${names(bound)}. Set worker on DurableObject.of to the Worker that exports it.`
+          message: `${label} ${resource.logicalName} is bound by Workers ${names(bound)}. Set worker on ${declare} to the Worker that exports it.`
         })
       )
     }
@@ -168,27 +182,56 @@ export const workerLayout = (
     }
   }
   const exports = new Map<string, Map<string, Storage>>()
-  for (const durableObject of durableObjects) {
-    const host = hosts.get(resourceKey(durableObject))
+  const workflows = new Map<string, Map<string, string>>()
+  for (const resource of hosted) {
+    const host = hosts.get(resourceKey(resource))
     if (host === undefined) {
       continue
     }
-    const { className, sqlite } = durableObject.props
-    const storage = sqlite === true ? "sqlite" : "legacy-kv"
+    const { className } = resource.props
     const classes = exports.get(host.logicalName) ?? new Map<string, Storage>()
-    const previous = classes.get(className)
-    if (previous !== undefined && previous !== storage) {
+    const flows = workflows.get(host.logicalName) ?? new Map<string, string>()
+    if (resource.kind === "durableObject") {
+      const storage = resource.props.sqlite === true ? "sqlite" : "legacy-kv"
+      const previous = classes.get(className)
+      if (previous !== undefined && previous !== storage) {
+        return Effect.fail(
+          new InvalidInput({
+            message: `durable object class ${className} is declared with two storage backends`
+          })
+        )
+      }
+      classes.set(className, storage)
+      exports.set(host.logicalName, classes)
+    } else {
+      const previous = flows.get(className)
+      if (previous !== undefined && previous !== resource.physicalName) {
+        return Effect.fail(
+          new InvalidInput({
+            message: `workflow class ${className} is declared as Workflows ${previous} and ${resource.physicalName} on worker ${host.logicalName}. A class can be exported once.`
+          })
+        )
+      }
+      flows.set(className, resource.physicalName)
+      workflows.set(host.logicalName, flows)
+    }
+    if (classes.has(className) && flows.has(className)) {
       return Effect.fail(
         new InvalidInput({
-          message: `durable object class ${className} is declared with two storage backends`
+          message: `class ${className} is declared as both a durable object and a workflow on worker ${host.logicalName}`
         })
       )
     }
-    classes.set(className, storage)
-    exports.set(host.logicalName, classes)
   }
-  return Effect.succeed({ workers, hosts, exports })
+  return Effect.succeed({ workers, hosts, exports, workflows })
 }
+
+/** Workflow classes a Worker exports with their names, by class in code-point order. */
+const exportedWorkflows = (layout: WorkerLayout, worker: WorkerResource) =>
+  Arr.sort(
+    [...(layout.workflows.get(worker.logicalName) ?? new Map<string, string>())],
+    Order.mapInput(Order.String, ([className]: readonly [string, string]) => className)
+  )
 
 const bindingLine = (
   name: string,
@@ -251,6 +294,32 @@ const bindingLine = (
         line: `${key(name)}: bindings.rateLimit({ namespace: ${JSON.stringify(namespaceId)}, simple: { limit: ${limit}, period: ${period} } })`
       }
     }
+    case "vectorize":
+      return {
+        line: `${key(name)}: bindings.vectorize({ name: ${JSON.stringify(binding.physicalName)} })`
+      }
+    case "analyticsEngine":
+      return {
+        line: `${key(name)}: bindings.analyticsEngineDataset({ name: ${JSON.stringify(binding.props.dataset ?? binding.physicalName)} })`
+      }
+    case "aiGateway":
+      return {
+        line: `${key(name)}: bindings.text(${JSON.stringify(binding.props.id ?? binding.physicalName)})`
+      }
+    case "artifacts":
+      return {
+        line: `${key(name)}: bindings.artifacts({ namespace: ${JSON.stringify(binding.props.namespace ?? binding.physicalName)} })`
+      }
+    case "workerLoader":
+      return { line: `${key(name)}: bindings.workerLoader()` }
+    case "workflow": {
+      const host = layout.hosts.get(resourceKey(binding))
+      return host === undefined
+        ? { skipped: `${name} (${binding.kind}) has no exporting Worker` }
+        : {
+            line: `${key(name)}: bindings.workflow({ name: ${JSON.stringify(binding.physicalName)}, worker: ${JSON.stringify(host.physicalName)}, exportName: ${JSON.stringify(binding.props.className)} })`
+          }
+    }
     default:
       return { skipped: `${name} (${binding.kind})` }
   }
@@ -274,6 +343,7 @@ const renderWorker = (
   const env: Array<string> = []
   const skipped: Array<string> = []
   const classes = exportedClasses(layout, worker)
+  const flows = exportedWorkflows(layout, worker)
   const dependsOn = new Set<string>()
   if (props.tail !== undefined && props.tail.logicalName !== worker.logicalName) {
     dependsOn.add(props.tail.logicalName)
@@ -311,7 +381,7 @@ const renderWorker = (
   if (env.length > 0) {
     imported.push("bindings")
   }
-  if (classes.length > 0) {
+  if (classes.length > 0 || flows.length > 0) {
     imported.push("exports")
   }
   if (triggers.length > 0) {
@@ -343,10 +413,23 @@ const renderWorker = (
   if (props.tail !== undefined) {
     lines.push(`    tailConsumers: [{ worker: ${JSON.stringify(props.tail.physicalName)} }],`)
   }
-  if (classes.length > 0) {
+  if (classes.length > 0 || flows.length > 0) {
+    const entries = [
+      ...classes.map(
+        ([className, storage]) =>
+          [className, `exports.durableObject({ storage: "${storage}" })`] as const
+      ),
+      ...flows.map(
+        ([className, workflowName]) =>
+          [className, `exports.workflow({ name: ${JSON.stringify(workflowName)} })`] as const
+      )
+    ]
     lines.push("    exports: {")
-    for (const [className, storage] of classes) {
-      lines.push(`      ${key(className)}: exports.durableObject({ storage: "${storage}" }),`)
+    for (const [className, call] of Arr.sort(
+      entries,
+      Order.mapInput(Order.String, ([className]: readonly [string, string]) => className)
+    )) {
+      lines.push(`      ${key(className)}: ${call},`)
     }
     lines.push("    },")
   }

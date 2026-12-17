@@ -155,6 +155,14 @@ const immutable = (resource: AccountResource, prop: ImmutableProp["prop"]) =>
     reason: new ImmutableProp({ prop })
   })
 
+const decodeR2Hash = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ locationHint: Schema.NullOr(Schema.String) }))
+)
+
+/** The location hint an R2 props hash recorded. `undefined` when the hash cannot be read. */
+const previousLocationHint = (propsHash: string) =>
+  Option.getOrUndefined(Option.map(decodeR2Hash(propsHash), (props) => props.locationHint))
+
 const diffAccount = Effect.fnUntraced(function* (
   resources: ReadonlyArray<DeclaredResource>,
   declarations: ReadonlyArray<Resource>,
@@ -205,7 +213,14 @@ const diffAccount = Effect.fnUntraced(function* (
     }
     switch (resource.kind) {
       case "r2":
-        return yield* immutable(resource, "locationHint")
+        // Only the CORS rules can change in place.
+        if (previousLocationHint(existing.propsHash) !== (resource.props.locationHint ?? null)) {
+          return yield* immutable(resource, "locationHint")
+        }
+        update.push({ id: existing.cloudflareId, resource, hash })
+        break
+      case "vectorize":
+        return yield* immutable(resource, "indexConfig")
       case "queue":
         if (resource.props.messageRetentionSeconds === undefined) {
           return yield* immutable(resource, "messageRetentionSeconds")

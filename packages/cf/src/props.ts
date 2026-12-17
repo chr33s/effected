@@ -94,9 +94,34 @@ export const AdoptProps = Schema.Struct({
 })
 export type AdoptProps = typeof AdoptProps.Encoded
 
+const corsMessage = "an R2 CORS rule needs at least one method and one origin"
+
+const maxAgeMessage = "an R2 CORS maxAgeSeconds must be an integer from 0 to 86400"
+
+export const CorsRule = Schema.Struct({
+  allowed: Schema.Struct({
+    methods: Schema.Array(Schema.Literals(["GET", "PUT", "POST", "DELETE", "HEAD"])).check(
+      Schema.isMinLength(1, { message: corsMessage })
+    ),
+    origins: Schema.Array(Schema.String).check(Schema.isMinLength(1, { message: corsMessage })),
+    headers: Schema.optionalKey(Schema.Array(Schema.String))
+  }),
+  id: Schema.optionalKey(Schema.String),
+  exposeHeaders: Schema.optionalKey(Schema.Array(Schema.String)),
+  maxAgeSeconds: Schema.optionalKey(
+    Schema.Number.check(
+      Schema.isInt({ message: maxAgeMessage }),
+      Schema.isBetween({ minimum: 0, maximum: 86_400 }, { message: maxAgeMessage })
+    )
+  )
+})
+export type CorsRule = typeof CorsRule.Encoded
+
 export const R2Props = Schema.Struct({
   ...AdoptProps.fields,
-  locationHint: Schema.optionalKey(LocationHint)
+  locationHint: Schema.optionalKey(LocationHint),
+  /** Replaces the bucket's CORS rules on apply. Empty or absent clears rules apply set. */
+  cors: Schema.optionalKey(Schema.Array(CorsRule))
 })
 export type R2Props = typeof R2Props.Encoded
 
@@ -132,7 +157,11 @@ export const DurableObjectProps = Schema.Struct({
 })
 export type DurableObjectProps = typeof DurableObjectProps.Encoded
 
-export const WorkflowProps = Schema.Struct({ className: Schema.String })
+export const WorkflowProps = Schema.Struct({
+  className: Schema.String,
+  /** Logical name of the Worker that exports the class. Required when more than one Worker binds it. */
+  worker: Schema.optionalKey(Schema.String)
+})
 export type WorkflowProps = typeof WorkflowProps.Encoded
 
 export const ContainerProps = Schema.Struct({
@@ -156,11 +185,37 @@ export const RateLimitProps = Schema.Struct({
 })
 export type RateLimitProps = typeof RateLimitProps.Encoded
 
+const dimensionsMessage = "Vectorize dimensions must be a positive integer"
+
 export const VectorizeProps = Schema.Struct({
-  dimensions: Schema.Int,
+  ...AdoptProps.fields,
+  /** Cannot be changed after create. */
+  dimensions: Schema.Number.check(
+    Schema.isInt({ message: dimensionsMessage }),
+    Schema.isGreaterThan(0, { message: dimensionsMessage })
+  ),
+  /** Cannot be changed after create. */
   metric: Schema.Literals(["cosine", "euclidean", "dot-product"])
 })
 export type VectorizeProps = typeof VectorizeProps.Encoded
+
+export const AnalyticsEngineProps = Schema.Struct({
+  /** The dataset name. Defaults to the physical name. Cloudflare creates it on first write. */
+  dataset: Schema.optionalKey(Schema.NonEmptyString)
+})
+export type AnalyticsEngineProps = typeof AnalyticsEngineProps.Encoded
+
+export const AiGatewayProps = Schema.Struct({
+  /** The gateway id. Defaults to the physical name. */
+  id: Schema.optionalKey(Schema.NonEmptyString)
+})
+export type AiGatewayProps = typeof AiGatewayProps.Encoded
+
+export const ArtifactsProps = Schema.Struct({
+  /** The namespace name. Defaults to the physical name. */
+  namespace: Schema.optionalKey(Schema.NonEmptyString)
+})
+export type ArtifactsProps = typeof ArtifactsProps.Encoded
 
 export const AssetsProps = Schema.Struct({ directory: Schema.String })
 export type AssetsProps = typeof AssetsProps.Encoded
@@ -218,6 +273,8 @@ export const QueueResource = declared("queue", DnsName, QueueProps)
 export type QueueResource = typeof QueueResource.Type
 export const HyperdriveResource = declared("hyperdrive", DnsName, HyperdriveProps)
 export type HyperdriveResource = typeof HyperdriveResource.Type
+export const VectorizeResource = declared("vectorize", DnsName, VectorizeProps)
+export type VectorizeResource = typeof VectorizeResource.Type
 
 /** A Worker named by a tail or service binding. Only its identity is used. */
 const WorkerRef = declared("worker", Schema.String, Schema.Unknown)
@@ -228,9 +285,11 @@ const bindable = [
   KVResource,
   QueueResource,
   HyperdriveResource,
+  VectorizeResource,
   declared("ai", Schema.String, NoProps),
-  declared("aiGateway", Schema.String, NoProps),
-  declared("analyticsEngine", Schema.String, NoProps),
+  declared("aiGateway", Schema.String, AiGatewayProps),
+  declared("analyticsEngine", Schema.String, AnalyticsEngineProps),
+  declared("artifacts", Schema.String, ArtifactsProps),
   declared("assets", Schema.String, AssetsProps),
   declared("browser", Schema.String, NoProps),
   declared("container", Schema.String, ContainerProps),
@@ -244,7 +303,6 @@ const bindable = [
   declared("rateLimit", Schema.String, RateLimitProps),
   declared("route", Schema.String, RouteProps),
   declared("secret", Schema.String, NoProps),
-  declared("vectorize", Schema.String, VectorizeProps),
   declared("workerLoader", Schema.String, NoProps),
   declared("workflow", Schema.String, WorkflowProps)
 ] as const

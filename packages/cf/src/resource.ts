@@ -4,6 +4,7 @@ export const resourceKinds = [
   "ai",
   "aiGateway",
   "analyticsEngine",
+  "artifacts",
   "assets",
   "browser",
   "container",
@@ -31,7 +32,7 @@ export const resourceKinds = [
 export type ResourceKind = (typeof resourceKinds)[number]
 
 /** Kinds that apply creates, updates, and deletes through the Cloudflare API. */
-export const accountKinds = ["d1", "hyperdrive", "kv", "queue", "r2"] as const
+export const accountKinds = ["d1", "hyperdrive", "kv", "queue", "r2", "vectorize"] as const
 
 export const AccountKind = Schema.Literals(accountKinds)
 export type AccountKind = typeof AccountKind.Type

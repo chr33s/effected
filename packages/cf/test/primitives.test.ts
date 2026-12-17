@@ -24,6 +24,7 @@ describe("primitives", () => {
         metric: "cosine"
       })
       const requests = yield* Cloudflare.AnalyticsEngine.dataset("Requests")
+      const repos = yield* Cloudflare.Artifacts.namespace("Repos")
       const ai = yield* Cloudflare.Ai.of("Ai")
       const gateway = yield* Cloudflare.AiGateway.of("Gateway")
       const counter = yield* Cloudflare.DurableObject.of("Counter", {
@@ -90,6 +91,7 @@ describe("primitives", () => {
         api,
         events,
         requests,
+        repos,
         ai,
         gateway,
         browser,

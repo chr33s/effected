@@ -53,12 +53,18 @@ export class NotListed extends Schema.TaggedError<NotListed, { readonly brand: u
   }
 }
 
-const immutableProps = ["physicalName", "locationHint", "messageRetentionSeconds"] as const
+const immutableProps = [
+  "physicalName",
+  "locationHint",
+  "messageRetentionSeconds",
+  "indexConfig"
+] as const
 
 const immutableMessages: Record<(typeof immutableProps)[number], string> = {
   physicalName: "the physical name changed. Refusing to replace the resource.",
   locationHint: "locationHint cannot be changed after the bucket is created",
-  messageRetentionSeconds: "messageRetentionSeconds cannot be cleared after the queue is created"
+  messageRetentionSeconds: "messageRetentionSeconds cannot be cleared after the queue is created",
+  indexConfig: "dimensions and metric cannot be changed after the Vectorize index is created"
 }
 
 /** The declaration changes something Cloudflare cannot change in place. Nothing was called. */

@@ -6,6 +6,7 @@ export {
   Ai,
   AiGateway,
   AnalyticsEngine,
+  Artifacts,
   Assets,
   Browser,
   Cloudflare,
@@ -32,8 +33,12 @@ export {
 } from "./cloudflare.ts"
 export type {
   AdoptProps,
+  AiGatewayProps,
+  AnalyticsEngineProps,
+  ArtifactsProps,
   AssetsProps,
   ContainerProps,
+  CorsRule,
   CronProps,
   D1Props,
   DurableObjectProps,

@@ -1,7 +1,7 @@
 import { Context, Effect, Layer } from "effect"
 import { CloudflareClient, apiError, notFound, request } from "./client.ts"
-import type { RequestOptions, Settled } from "./client.ts"
-import { AccountOperationFailed, MissingId, NotListed } from "./errors.ts"
+import type { CorsRuleParam, RequestOptions, Settled } from "./client.ts"
+import { AccountOperationFailed, ImmutableProp, MissingId, NotListed } from "./errors.ts"
 import type { AccountOperation, ApiError } from "./errors.ts"
 import type {
   AccountResource,
@@ -9,7 +9,8 @@ import type {
   HyperdriveResource,
   KVResource,
   QueueResource,
-  R2Resource
+  R2Resource,
+  VectorizeResource
 } from "./props.ts"
 import type { AccountKind } from "./resource.ts"
 import { WorkerScripts } from "./workers.ts"
@@ -60,9 +61,40 @@ const call = <A>(
   run: (options: RequestOptions) => PromiseLike<A>
 ) => request(run, (reason) => failed(target, operation, reason))
 
-/** 409 is the usual already-exists status. KV uses 400 (code 10014) when the title is taken. */
+/**
+ * 409 is the usual already-exists status. KV uses 400 (code 10014) when the title is taken, and
+ * Vectorize code 3002 when the index name is.
+ */
 const isConflict = (kind: AccountKind, reason: ApiError): boolean =>
-  reason.status === 409 || (kind === "kv" && reason.status === 400 && reason.codes.includes(10_014))
+  reason.status === 409 ||
+  (kind === "kv" && reason.status === 400 && reason.codes.includes(10_014)) ||
+  (kind === "vectorize" && reason.codes.includes(3002))
+
+/** The declared rules as the API takes them, or `undefined` when none are declared. */
+const corsRules = (resource: R2Resource): Array<CorsRuleParam> | undefined => {
+  const rules = resource.props.cors
+  if (rules === undefined || rules.length === 0) {
+    return undefined
+  }
+  return rules.map((rule) => {
+    const param: CorsRuleParam = {
+      allowed: { methods: [...rule.allowed.methods], origins: [...rule.allowed.origins] }
+    }
+    if (rule.allowed.headers !== undefined) {
+      param.allowed.headers = [...rule.allowed.headers]
+    }
+    if (rule.id !== undefined) {
+      param.id = rule.id
+    }
+    if (rule.exposeHeaders !== undefined) {
+      param.exposeHeaders = [...rule.exposeHeaders]
+    }
+    if (rule.maxAgeSeconds !== undefined) {
+      param.maxAgeSeconds = rule.maxAgeSeconds
+    }
+    return param
+  })
+}
 
 type Attempt<A> = { readonly exists: false; readonly value: A } | { readonly exists: true }
 
@@ -115,6 +147,33 @@ const makeAccount = Effect.gen(function* () {
   const { api, accountId } = yield* CloudflareClient
   const account = { account_id: accountId }
 
+  /** Puts the declared CORS rules. With `clear`, removes the bucket's rules when none are declared. */
+  const applyCors = (
+    bucket: string,
+    resource: R2Resource,
+    operation: AccountOperation,
+    clear: boolean
+  ) => {
+    const rules = corsRules(resource)
+    if (rules !== undefined) {
+      return call(resource, operation, (options) =>
+        fulfilled(api.r2.buckets.cors.update(bucket, { ...account, rules }, options))
+      )
+    }
+    return clear
+      ? call(resource, operation, (options) =>
+          fulfilled(api.r2.buckets.cors.delete(bucket, account, options))
+        ).pipe(
+          Effect.catchReason(
+            "@chr33s/effected-cf/AccountOperationFailed",
+            "ApiError",
+            (reason, error) => (notFound(reason) ? Effect.void : Effect.fail(error))
+          )
+        )
+      : Effect.void
+  }
+
+  /** A CORS failure leaves the bucket pending, so the next apply adopts it and tries again. */
   const createR2 = Effect.fnUntraced(function* (resource: R2Resource) {
     const name = resource.physicalName
     const { locationHint } = resource.props
@@ -124,7 +183,23 @@ const makeAccount = Effect.gen(function* () {
         options
       )
     )
-    return created.exists ? exists : createdWith(created.value.name ?? name)
+    if (created.exists) {
+      return exists
+    }
+    const bucket = created.value.name ?? name
+    yield* applyCors(bucket, resource, "create", false)
+    return createdWith(bucket)
+  })
+
+  const createVectorize = Effect.fnUntraced(function* (resource: VectorizeResource) {
+    const { dimensions, metric } = resource.props
+    const created = yield* attempt(resource, (options) =>
+      api.vectorize.indexes.create(
+        { ...account, name: resource.physicalName, config: { dimensions, metric } },
+        options
+      )
+    )
+    return created.exists ? exists : createdWith(created.value?.name ?? resource.physicalName)
   })
 
   const createKv = Effect.fnUntraced(function* (resource: KVResource) {
@@ -199,6 +274,8 @@ const makeAccount = Effect.gen(function* () {
         return yield* createQueue(resource)
       case "hyperdrive":
         return yield* createHyperdrive(resource)
+      case "vectorize":
+        return yield* createVectorize(resource)
     }
   })
 
@@ -224,18 +301,52 @@ const makeAccount = Effect.gen(function* () {
       )
     )
 
-  const adoptR2 = (resource: R2Resource) =>
-    call(resource, "list", (options) =>
+  /** Puts declared CORS rules, and leaves the bucket's own alone when none are declared. */
+  const adoptR2 = Effect.fnUntraced(function* (resource: R2Resource) {
+    const listed = yield* call(resource, "list", (options) =>
       api.r2.buckets.list({ ...account, name_contains: resource.physicalName }, options)
-    ).pipe(
-      Effect.map(
-        (listed) => listed.buckets?.find((bucket) => bucket.name === resource.physicalName)?.name
-      ),
-      Effect.filterOrFail(
-        (name): name is string => name !== undefined,
-        () => failed(resource, "adopt", new NotListed({ physicalName: resource.physicalName }))
-      )
     )
+    const name = listed.buckets?.find((bucket) => bucket.name === resource.physicalName)?.name
+    if (name === undefined) {
+      return yield* failed(
+        resource,
+        "adopt",
+        new NotListed({ physicalName: resource.physicalName })
+      )
+    }
+    yield* applyCors(name, resource, "adopt", false)
+    return name
+  })
+
+  /** Refuses an index whose dimensions or metric differ from the declared ones. */
+  const adoptVectorize = Effect.fnUntraced(function* (resource: VectorizeResource) {
+    const index = yield* Effect.tryPromise({
+      try: async (signal) => {
+        for await (const item of api.vectorize.indexes.list(account, { signal })) {
+          if (item.name === resource.physicalName) {
+            return item
+          }
+        }
+        return undefined
+      },
+      catch: (cause) => failed(resource, "list", apiError(cause))
+    })
+    if (index === undefined) {
+      return yield* failed(
+        resource,
+        "adopt",
+        new NotListed({ physicalName: resource.physicalName })
+      )
+    }
+    const { dimensions, metric } = resource.props
+    if (
+      index.config !== undefined &&
+      (index.config.dimensions !== dimensions || index.config.metric !== metric)
+    ) {
+      return yield* failed(resource, "adopt", new ImmutableProp({ prop: "indexConfig" }))
+    }
+    return resource.physicalName
+  })
 
   const adoptQueue = Effect.fnUntraced(function* (resource: QueueResource) {
     const id = yield* findListed(
@@ -280,6 +391,8 @@ const makeAccount = Effect.gen(function* () {
         return yield* adoptQueue(resource)
       case "hyperdrive":
         return yield* adoptHyperdrive(resource)
+      case "vectorize":
+        return yield* adoptVectorize(resource)
     }
   })
 
@@ -295,6 +408,8 @@ const makeAccount = Effect.gen(function* () {
       case "hyperdrive":
         return yield* updateHyperdrive(id, resource)
       case "r2":
+        return yield* applyCors(id, resource, "update", true)
+      case "vectorize":
       case "kv":
       case "d1":
         return
@@ -313,6 +428,8 @@ const makeAccount = Effect.gen(function* () {
         return fulfilled(api.hyperdrive.configs.delete(id, account, options))
       case "queue":
         return fulfilled(api.queues.delete(id, account, options))
+      case "vectorize":
+        return fulfilled(api.vectorize.indexes.delete(id, account, options))
     }
   }
 
