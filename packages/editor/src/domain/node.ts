@@ -3,9 +3,10 @@
  * All text offsets count Unicode code points rather than UTF-16 code units.
  */
 
-import { Option, Schema } from "effect"
+import { Option, Predicate, Schema } from "effect"
 import { HeadingLevelInputSchema } from "./schema.ts"
 import type {
+  AttrValue,
   Attrs,
   BlockType,
   ElementNode,
@@ -27,6 +28,7 @@ export type {
   ElementNode,
   HeadingLevel,
   JSONElementNode,
+  JSONHardBreakNode,
   JSONMark,
   JSONNode,
   JSONTextNode,
@@ -64,6 +66,37 @@ export interface Located {
 /** Validates that a link URL uses a safe scheme (http, https, mailto, tel, relative, or hash). */
 export const isSafeHref = (href: string): boolean =>
   /^(https?:\/\/|mailto:|tel:|\/(?!\/)|#)/i.test(href.trim())
+
+/** Validates that an image URL uses a safe scheme or base64 image data URI. */
+export const isSafeMediaSrc = (src: string): boolean =>
+  isSafeHref(src) || /^data:image\/(png|jpe?g|gif|webp|avif);base64,/i.test(src.trim())
+
+/** Extracts a safe YouTube embed URL from standard watch, short, embed, or shorts URLs. */
+export const extractYoutubeEmbedUrl = (raw: string): string | null => {
+  const trimmed = raw.trim()
+  const match =
+    /(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/.exec(trimmed)
+  return match?.[1] !== undefined ? `https://www.youtube.com/embed/${match[1]}` : null
+}
+
+/** Validates a CSS property value, rejecting injection vectors (`;`, `{`, `}`, `url(`, `expression(`, `\`). */
+export const isSafeCssValue = (value: string): boolean => {
+  const trimmed = value.trim()
+  return trimmed !== "" && !/[;{}<>\\]|url\s*\(|expression\s*\(|@import/i.test(trimmed)
+}
+
+const allowedAlignments: ReadonlySet<string> = new Set([
+  "left",
+  "center",
+  "right",
+  "justify",
+  "start",
+  "end"
+])
+
+/** Validates a CSS `text-align` value against the allowed alignment keywords. */
+export const isSafeTextAlign = (value: string): boolean =>
+  allowedAlignments.has(value.trim().toLowerCase())
 
 export const isText = (node: Node): node is TextNode => node.type === "text"
 
@@ -212,20 +245,69 @@ export const selectionsEqual = (left: Selection, right: Selection): boolean => {
   )
 }
 
-/** `expected` is a partial match: every listed attr must agree. */
-export const attrsMatch = (actual: Attrs, expected: Attrs): boolean =>
-  Object.entries(expected).every(([key, value]) => String(actual[key]) === String(value))
+/** Attribute query pattern: exact `AttrValue` or `RegExp` match per key. */
+export type AttrQuery = Readonly<Record<string, AttrValue | RegExp | undefined>>
 
-export const hasMark = (marks: ReadonlyArray<Mark>, type: string, attrs?: Attrs): boolean =>
+/** `expected` is a partial match: every listed attr must agree (supports RegExp values). */
+export const attrsMatch = (actual: Attrs, expected: AttrQuery): boolean =>
+  Object.entries(expected).every(([key, value]) => {
+    const current = actual[key]
+    if (Predicate.isRegExp(value)) {
+      return typeof current === "string" && value.test(current)
+    }
+    if (value === null || value === undefined) {
+      return current === value
+    }
+    if (typeof value === "boolean") {
+      return current === value
+    }
+    return current !== undefined && current !== null && String(current) === String(value)
+  })
+
+/** Merges multiple HTML attribute records, concatenating `class` and `style` values. */
+export const mergeAttributes = (
+  ...sources: ReadonlyArray<Readonly<Record<string, string | undefined>> | undefined>
+) => {
+  const entries = new Map<string, string>()
+  for (const source of sources) {
+    if (source === undefined) {
+      continue
+    }
+    for (const [key, value] of Object.entries(source)) {
+      if (value === undefined || value === "") {
+        continue
+      }
+      const existing = entries.get(key)
+      if (key === "class" && existing !== undefined) {
+        entries.set(key, `${existing} ${value}`)
+      } else if (key === "style" && existing !== undefined) {
+        const prefix = existing.endsWith(";") ? existing : `${existing};`
+        entries.set(key, `${prefix} ${value}`)
+      } else {
+        entries.set(key, value)
+      }
+    }
+  }
+  return Object.fromEntries(entries)
+}
+
+export const hasMark = (marks: ReadonlyArray<Mark>, type: string, attrs?: AttrQuery): boolean =>
   marks.some((item) => item.type === type && (attrs === undefined || attrsMatch(item.attrs, attrs)))
 
 /** Lower ranks wrap first, so a link wraps the other marks. */
 export const defaultMarkRank = (type: string): number => {
   switch (type) {
+    case "subscript":
+    case "superscript":
+      return -2
+    case "textStyle":
+      return -1
     case "underline":
       return 0
     case "strike":
       return 1
+    case "highlight":
+      return 1.5
     case "italic":
       return 2
     case "bold":
@@ -294,22 +376,68 @@ export const contentFromAtoms = (atoms: ReadonlyArray<Atom>): ReadonlyArray<Node
   return spans.map((span) => text(span.text, span.marks))
 }
 
-/** Marks that typed text inherits: the code point before the caret, or none at the start. */
-export const marksBefore = (content: ReadonlyArray<Node>, offset: number): ReadonlyArray<Mark> => {
+/**
+ * Marks that typed text inherits: the code point before the caret, or none at the start.
+ * When `markInclusive` is supplied, marks with `inclusive === false` (like `link`) are
+ * dropped when the caret sits at the end of their span (i.e. not followed by the same mark).
+ */
+export const marksBefore = (
+  content: ReadonlyArray<Node>,
+  offset: number,
+  markInclusive?: (type: string) => boolean
+): ReadonlyArray<Mark> => {
   if (offset <= 0) {
     return []
   }
+  const spans = spansOf(content)
   let cursor = 0
-  let marks: ReadonlyArray<Mark> = []
-  for (const span of spansOf(content)) {
+  let beforeMarks: ReadonlyArray<Mark> = []
+  let atSpanEnd = false
+  let afterMarks: ReadonlyArray<Mark> = []
+  for (let index = 0; index < spans.length; index++) {
+    const span = spans[index]
+    if (span === undefined) {
+      continue
+    }
     const next = cursor + charCount(span.text)
     if (offset <= next) {
-      return span.marks
+      beforeMarks = span.marks
+      atSpanEnd = offset === next
+      afterMarks = spans[index + 1]?.marks ?? []
+      break
     }
-    marks = span.marks
+    beforeMarks = span.marks
     cursor = next
   }
-  return marks
+  if (markInclusive === undefined || !atSpanEnd) {
+    return beforeMarks
+  }
+  return beforeMarks.filter(
+    (item) => markInclusive(item.type) || hasMark(afterMarks, item.type, item.attrs)
+  )
+}
+
+const buildWithInlines = (
+  atoms: ReadonlyArray<Atom>,
+  inlines: ReadonlyArray<{ readonly offset: number; readonly node: ElementNode }>
+): ReadonlyArray<Node> => {
+  if (inlines.length === 0) {
+    return contentFromAtoms(atoms)
+  }
+  const out: Array<Node> = []
+  let cursor = 0
+  for (const item of inlines) {
+    const pos = Math.max(cursor, Math.min(item.offset, atoms.length))
+    if (pos > cursor) {
+      out.push(...contentFromAtoms(atoms.slice(cursor, pos)))
+    }
+    out.push(item.node)
+    cursor = pos
+  }
+  if (cursor < atoms.length) {
+    out.push(...contentFromAtoms(atoms.slice(cursor)))
+  }
+  return out
 }
 
 export const replaceRange = (
@@ -321,10 +449,53 @@ export const replaceRange = (
 ): ReadonlyArray<Node> => {
   const start = Math.max(0, Math.min(from, to))
   const end = Math.max(from, to)
-  const atoms = atomsOf(content).filter((_, index) => index < start || index >= end)
   const inserted = codePoints(insert).map((char) => ({ char, marks }))
+  const atoms = atomsOf(content).filter((_, index) => index < start || index >= end)
   atoms.splice(start, 0, ...inserted)
-  return contentFromAtoms(atoms)
+  if (content.every(isText)) {
+    return contentFromAtoms(atoms)
+  }
+  const delta = inserted.length - (end - start)
+  const keptInlines: Array<{ readonly offset: number; readonly node: ElementNode }> = []
+  let cursor = 0
+  for (const node of content) {
+    if (isText(node)) {
+      cursor += charCount(node.text)
+    } else if (cursor <= start) {
+      keptInlines.push({ offset: cursor, node })
+    } else if (cursor >= end) {
+      keptInlines.push({ offset: cursor + delta, node })
+    }
+  }
+  return buildWithInlines(atoms, keptInlines)
+}
+
+/** Inserts an inline element node (e.g. `mention`) at code-point `offset`, preserving surrounding text and marks. */
+export const insertInlineNode = (
+  content: ReadonlyArray<Node>,
+  offset: number,
+  inlineNode: ElementNode
+): ReadonlyArray<Node> => {
+  const atoms = atomsOf(content)
+  const pos = Math.max(0, Math.min(offset, atoms.length))
+  const inlines: Array<{ readonly offset: number; readonly node: ElementNode }> = []
+  let cursor = 0
+  let placed = false
+  for (const node of content) {
+    if (isText(node)) {
+      cursor += charCount(node.text)
+    } else {
+      if (!placed && cursor >= pos) {
+        inlines.push({ offset: pos, node: inlineNode })
+        placed = true
+      }
+      inlines.push({ offset: cursor, node })
+    }
+  }
+  if (!placed) {
+    inlines.push({ offset: pos, node: inlineNode })
+  }
+  return buildWithInlines(atoms, inlines)
 }
 
 export const pathKey = (path: ReadonlyArray<number>): string => path.join(".")

@@ -7,7 +7,7 @@
  * attrs and children, and encode back to JSON without the empty ones.
  */
 
-import { Effect, Option, Schema, SchemaGetter } from "effect"
+import { Effect, Option, Schema, SchemaGetter, SchemaTransformation } from "effect"
 import type { Result } from "effect"
 
 export const builtInBlockTypes = [
@@ -30,7 +30,12 @@ export type BlockType = BuiltInBlockType | (string & {})
 /** Types an extension node can't take: the built-in ones and `text`. */
 const reservedTypes: ReadonlySet<string> = new Set<string>([...builtInBlockTypes, "text"])
 
-export const AttrValueSchema = Schema.Union([Schema.String, Schema.Finite])
+export const AttrValueSchema = Schema.Union([
+  Schema.String,
+  Schema.Finite,
+  Schema.Boolean,
+  Schema.Null
+])
 
 export type AttrValue = typeof AttrValueSchema.Type
 
@@ -87,6 +92,92 @@ export type TextNode = typeof TextNodeSchema.Type
 /** A text node as Tiptap JSON writes it, `marks` left out when empty. */
 export type JSONTextNode = typeof TextNodeSchema.Encoded
 
+/** Tiptap's inline line break. The document holds it as a `"\n"` in a paragraph's or heading's text. */
+export const HardBreakSchema = Schema.Struct({
+  type: Schema.Literal("hardBreak"),
+  marks: optionalArray(MarkSchema)
+})
+
+/** A hard break as Tiptap JSON writes it, `marks` left out when empty. */
+export type JSONHardBreakNode = typeof HardBreakSchema.Encoded
+
+const sameMarks = (left: ReadonlyArray<Mark>, right: ReadonlyArray<Mark>): boolean =>
+  left.length === right.length &&
+  left.every((mark, index) => {
+    const other = right[index]
+    return (
+      other !== undefined &&
+      mark.type === other.type &&
+      Object.keys(mark.attrs).length === Object.keys(other.attrs).length &&
+      Object.entries(mark.attrs).every(([key, value]) => other.attrs[key] === value)
+    )
+  })
+
+type HardBreakNode = typeof HardBreakSchema.Type
+type InlineInputNode = TextNode | HardBreakNode | ElementNode
+
+const isInlineText = (node: InlineInputNode | Node): node is TextNode =>
+  node.type === "text" && "text" in node
+
+const isHardBreak = (node: InlineInputNode): node is HardBreakNode =>
+  node.type === "hardBreak" && !("content" in node)
+
+const foldInline = (nodes: ReadonlyArray<InlineInputNode>): ReadonlyArray<Node> => {
+  const folded: Array<Node> = []
+  let joinNext = false
+  for (const node of nodes) {
+    if (!isInlineText(node) && !isHardBreak(node)) {
+      folded.push(node)
+      joinNext = false
+      continue
+    }
+    const isBreak = isHardBreak(node)
+    const piece: TextNode = {
+      type: "text",
+      text: isBreak ? "\n" : node.text,
+      marks: node.marks
+    }
+    const last = folded.at(-1)
+    if (
+      last !== undefined &&
+      isInlineText(last) &&
+      (isBreak || joinNext) &&
+      sameMarks(last.marks, piece.marks)
+    ) {
+      folded[folded.length - 1] = { ...last, text: last.text + piece.text }
+    } else {
+      folded.push(piece)
+    }
+    joinNext = isBreak
+  }
+  return folded
+}
+
+const unfoldInline = (nodes: ReadonlyArray<Node>): ReadonlyArray<InlineInputNode> =>
+  nodes.flatMap((node): ReadonlyArray<InlineInputNode> => {
+    if (!isInlineText(node)) {
+      return [node]
+    }
+    return node.text
+      .split("\n")
+      .flatMap((line, index): ReadonlyArray<InlineInputNode> => [
+        ...(index === 0 ? [] : [{ type: "hardBreak" as const, marks: node.marks }]),
+        ...(line === "" ? [] : [{ ...node, text: line }])
+      ])
+  })
+
+/**
+ * A paragraph's or heading's children: text, hard breaks (held as `"\n"`),
+ * and inline atom/extension element nodes (e.g. `mention`, inline `image`).
+ */
+const makeInlineContentSchema = (inlineElement: ElementCodec) =>
+  Schema.Array(Schema.Union([TextNodeSchema, HardBreakSchema, inlineElement])).pipe(
+    Schema.decodeTo(
+      Schema.Array(Schema.Union([Schema.toType(TextNodeSchema), Schema.toType(inlineElement)])),
+      SchemaTransformation.transform({ decode: foldInline, encode: unfoldInline })
+    )
+  )
+
 export const HeadingLevelSchema = Schema.Literals([1, 2, 3, 4, 5, 6])
 
 export type HeadingLevel = typeof HeadingLevelSchema.Type
@@ -138,7 +229,7 @@ export interface JSONElementNode {
   readonly content?: ReadonlyArray<JSONNode>
 }
 
-export type JSONNode = JSONTextNode | JSONElementNode
+export type JSONNode = JSONTextNode | JSONHardBreakNode | JSONElementNode
 
 type ElementCodec = Schema.Codec<ElementNode, JSONElementNode>
 
@@ -157,8 +248,22 @@ const elementOf = <
     content: optionalArray(child)
   })
 
-const ParagraphSchema = elementOf(Schema.Literal("paragraph"), AttrsSchema, TextNodeSchema)
-const HeadingSchema = elementOf(Schema.Literal("heading"), HeadingAttrsSchema, TextNodeSchema)
+/** A textblock whose children are text, hard breaks, and inline extension nodes. */
+const inlineBlockOf = <
+  T extends Schema.Top,
+  A extends Schema.Top & { readonly Encoded: object },
+  I extends Schema.Top & { readonly Encoded: ReadonlyArray<JSONNode> }
+>(
+  type: T,
+  attrs: A,
+  inlineContent: I
+) =>
+  Schema.Struct({
+    type,
+    attrs: optionalAttrs(attrs),
+    content: optionalWhenEmpty(inlineContent, [], (value) => value.length === 0)
+  })
+
 const CodeBlockSchema = elementOf(Schema.Literal("codeBlock"), AttrsSchema, TextNodeSchema)
 const HorizontalRuleSchema = elementOf(Schema.Literal("horizontalRule"), AttrsSchema, Schema.Never)
 
@@ -171,7 +276,7 @@ export interface DocumentSchemas {
 
 /**
  * Builds the document codecs. A built-in node has its own attrs Schema and children: a textblock holds
- * text, a list holds list items, and the document, a blockquote or a list
+ * text (and inline extension nodes), a list holds list items, and the document, a blockquote or a list
  * item holds blocks. Any other type is an extension's node, which takes any
  * attrs and children. With `nodeTypes`, only the extension types it lists
  * decode.
@@ -183,6 +288,20 @@ export const documentSchemas = (nodeTypes?: ReadonlySet<string>): DocumentSchema
         !reservedTypes.has(type) && (nodeTypes === undefined || nodeTypes.has(type)),
       { expected: nodeTypes === undefined ? "an extension node type" : "a registered node type" }
     )
+  )
+  const ExtensionNodeSchema: ElementCodec = Schema.suspend(() =>
+    elementOf(ExtensionType, AttrsSchema, node)
+  )
+  const InlineContentSchema = makeInlineContentSchema(ExtensionNodeSchema)
+  const ParagraphSchema = inlineBlockOf(
+    Schema.Literal("paragraph"),
+    AttrsSchema,
+    InlineContentSchema
+  )
+  const HeadingSchema = inlineBlockOf(
+    Schema.Literal("heading"),
+    HeadingAttrsSchema,
+    InlineContentSchema
   )
   const block: ElementCodec = Schema.suspend(() =>
     Schema.Union([
@@ -205,7 +324,6 @@ export const documentSchemas = (nodeTypes?: ReadonlySet<string>): DocumentSchema
     AttrsSchema,
     ListItemSchema
   )
-  const ExtensionNodeSchema = elementOf(ExtensionType, AttrsSchema, node)
   const doc: ElementCodec = elementOf(Schema.Literal("doc"), AttrsSchema, block)
   const element: ElementCodec = Schema.suspend(() => Schema.Union([doc, ListItemSchema, block]))
   return { node, element, doc }

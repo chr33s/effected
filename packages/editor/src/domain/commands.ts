@@ -43,6 +43,7 @@ import {
   selectedRanges
 } from "./node.ts"
 import type {
+  AttrValue,
   Attrs,
   BlockType,
   Edit,
@@ -177,10 +178,14 @@ export const insertContent = (
     ],
     container.attrs
   )
-  const nextDoc =
+  const nextDocRaw =
     containerPath.length === 0
       ? nextContainer
       : replaceAt(cleared.doc, containerPath, [nextContainer])
+  const nextDoc =
+    collectTextblocks(nextDocRaw, context.isTextblock).length > 0
+      ? nextDocRaw
+      : element(nextDocRaw.type, [...nextDocRaw.content, paragraph()], nextDocRaw.attrs)
   const nextBlocks = collectTextblocks(nextDoc, context.isTextblock)
   const insertedTextblocks = nodes.reduce(
     (count, node) => count + collectTextblocks(node, context.isTextblock).length,
@@ -401,7 +406,7 @@ export const resetAttributes = (
     state,
     type,
     (current) => {
-      const next: Record<string, string | number> = {}
+      const next: Record<string, AttrValue> = {}
       for (const [key, value] of Object.entries(current)) {
         if (!drop.has(key)) {
           next[key] = value

@@ -60,6 +60,12 @@ export const CustomEditor = createEditor({
 
 Pass `toolbar: false` (or `showToolbar: false` as a prop) to render only the editing surface.
 
+Limit headings to some levels with `heading: { levels }`, as Tiptap's `Heading.configure({ levels })` does: the heading commands refuse other levels, only those levels get a `Mod-Alt-<level>` shortcut and a `#` input rule, and pasted `<h4>`–`<h6>` become paragraphs. `createHeading({ levels })` builds the same extension for a custom list.
+
+```ts
+createStarterKit({ heading: { levels: [1, 2, 3] } })
+```
+
 ## Props & Events
 
 ### Props (`EditorProps`)
@@ -137,6 +143,8 @@ fromJSON(json, { allowedTypes: schema.nodeTypes }) // Accepts this editor's exte
 Result.getOrThrow(fromHTML("<h2>Title</h2>")) // The HTML parser's output is decoded too
 ```
 
+A hard break (`Shift-Enter`, or `<br>` in HTML) is a `"\n"` in a paragraph's or heading's text. Tiptap JSON holds it as a `hardBreak` node, marks included, and `DocSchema` decodes and encodes that node, so `{ type: "text", text: "a" }, { type: "hardBreak" }, { type: "text", text: "b" }` round-trips. In a code block, `"\n"` stays a newline in the text.
+
 Extension node types are open: any type that isn't built-in decodes with any attrs and children. `documentSchemas(nodeTypes)` builds codecs that accept only the listed extension types, and `buildSchema` puts the editor's own as `schema.documents`.
 
 ## Commands
@@ -185,11 +193,23 @@ Extensions apply by ascending `priority`, then by their position in the `extensi
 
 ## Keyboard Shortcuts & Input Rules
 
-- **Marks**: `Mod-B` (bold), `Mod-I` (italic), `Mod-U` (underline), `Mod-E` (code), `Mod-Shift-S` (strike)
-- **Headings**: `Mod-Alt-1` through `Mod-Alt-6`
+- **Marks**: `Mod-B` (bold), `Mod-I` (italic), `Mod-U` (underline), `Mod-E` (code), `Mod-Shift-S` (strike), `Mod-Shift-H` (highlight), `Mod-,` (subscript), `Mod-.` (superscript)
+- **Blocks & Headings**: `Mod-Alt-0` (paragraph), `Mod-Alt-1` through `Mod-Alt-6` (configured heading levels), `Mod-Shift-B` (blockquote), `Mod-Shift-7` (ordered list), `Mod-Shift-8` (bullet list), `Mod-Shift-9` (task list), `Mod-Alt-C` (code block)
+- **Alignment**: `Mod-Shift-L` (left), `Mod-Shift-E` (center), `Mod-Shift-R` (right), `Mod-Shift-J` (justify)
+- **Hard break**: `Shift-Enter`
 - **Lists**: `Tab` (sink item), `Shift-Tab` (lift item)
 - **History**: `Mod-Z` (undo), `Mod-Shift-Z` / `Mod-Y` (redo)
-- **Clipboard**: `Mod-C` (copy), `Mod-X` (cut)
+- **Clipboard**: `Mod-C` (copy plain text + rich HTML), `Mod-X` (cut)
 - **Navigation**: Arrows, `Home`/`End`, `Alt-ArrowLeft`/`Right` (word), `Mod-ArrowLeft`/`Right` (line), `Mod-ArrowUp`/`Down` (document), `Mod-A` (select all)
 - **Deletion**: `Backspace`, `Delete`, `Alt-Backspace` (word backward), `Alt-Delete` (word forward)
-- **Input rules**: `# `..`###### `, `- `, `* `, `1. `, `> `, `---`, `**bold**`, `*italic*`, `~~strike~~`, `` `code` ``
+- **Input rules**: `# `..`###### `, `- `, `* `, `+ `, `1. ` (preserves start number), `[ ] ` / `[x] `, `> `, ` ```lang `, `---`, `**bold**` / `__bold__`, `*italic*` / `_italic_`, `~~strike~~`, `` `code` ``, `==highlight==`, autolink (`https://... `), and `Typography` (`--`, `...`, `->`, `<-`, `(c)`, etc.)
+
+## Official Extensions & Helpers
+
+Beyond `StarterKit` (which includes `HardBreak`, `Gapcursor`, `Dropcursor`, and optional `TrailingNode`), `@chr33s/effected-editor/extensions` exports:
+
+- **Marks**: `Highlight` (`createHighlight`), `Subscript`, `Superscript`, `TextStyle`, `Color`, `BackgroundColor`, `FontFamily`, `FontSize`
+- **Nodes**: `TaskList`, `TaskItem`, `TableKit` (`Table`, `TableRow`, `TableHeader`, `TableCell`), `Image`, `YouTube`, `Details` (`DetailsSummary`, `DetailsContent`), `Mention` (`createMention`, `findSuggestionMatch`)
+- **Utilities & Plugins**: `TextAlign` (`createTextAlign`), `Typography`, `CharacterCount` (`createCharacterCount`), `Focus` (`createFocus`), `Placeholder` (`createPlaceholder`), `InvisibleCharacters`, `UniqueID` (`createUniqueID`), `TableOfContents` (`getTableOfContents`)
+- **HTML/JSON Helpers**: `generateHTML(doc, extensions)`, `generateJSON(html, extensions)`, `generateText(doc, extensions)`, `canChain`, `selectedHTML`, `mergeAttributes`
+- **UI Menus**: Pass `bubbleMenu` or `floatingMenu` to `createEditor` for contextual selection/empty-block toolbars.

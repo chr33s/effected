@@ -3,9 +3,13 @@ import type { Html } from "effect/ui/html"
 import {
   codePoints,
   collectTextblocks,
+  extractYoutubeEmbedUrl,
   headingLevel,
   isCollapsed,
+  isSafeCssValue,
   isSafeHref,
+  isSafeMediaSrc,
+  isSafeTextAlign,
   isText,
   lengthOf,
   pathEqual,
@@ -199,13 +203,56 @@ const wrapMarks = (
         if (!isSafeHref(href)) {
           break
         }
-        current = [
-          h.a
-            .class(cls)
-            .attr("href", href)
-            .on("click", () => point(path, offset, false), { preventDefault: true })
-            .children(current)
-        ]
+        let link = h.a
+          .class(cls)
+          .attr("href", href)
+          .on("click", () => point(path, offset, false), { preventDefault: true })
+        if (typeof item.attrs.target === "string" && item.attrs.target !== "") {
+          link = link.attr("target", item.attrs.target)
+        }
+        if (typeof item.attrs.rel === "string" && item.attrs.rel !== "") {
+          link = link.attr("rel", item.attrs.rel)
+        }
+        current = [link.children(current)]
+        break
+      }
+      case "highlight": {
+        const color = typeof item.attrs.color === "string" ? item.attrs.color : ""
+        let el = h.mark.class(cls, `${state.classPrefix}-highlight`)
+        if (isSafeCssValue(color)) {
+          el = el.attr("data-color", color).attr("style", `background-color: ${color}`)
+        }
+        current = [el.children(current)]
+        break
+      }
+      case "subscript":
+        current = [h.sub.class(cls).children(current)]
+        break
+      case "superscript":
+        current = [h.sup.class(cls).children(current)]
+        break
+      case "textStyle": {
+        const styles: Array<string> = []
+        if (typeof item.attrs.color === "string" && isSafeCssValue(item.attrs.color)) {
+          styles.push(`color: ${item.attrs.color}`)
+        }
+        if (
+          typeof item.attrs.backgroundColor === "string" &&
+          isSafeCssValue(item.attrs.backgroundColor)
+        ) {
+          styles.push(`background-color: ${item.attrs.backgroundColor}`)
+        }
+        if (typeof item.attrs.fontFamily === "string" && isSafeCssValue(item.attrs.fontFamily)) {
+          styles.push(`font-family: ${item.attrs.fontFamily}`)
+        }
+        if (typeof item.attrs.fontSize === "string" && isSafeCssValue(item.attrs.fontSize)) {
+          styles.push(`font-size: ${item.attrs.fontSize}`)
+        }
+        let el = h.span.class(cls)
+        if (styles.length > 0) {
+          el = el.attr("style", styles.join("; "))
+        }
+        current = [el.children(current)]
         break
       }
       default:
@@ -226,41 +273,83 @@ const renderInline = (
 ): ReadonlyArray<Piece> => {
   const p = state.classPrefix
   const decorations = state.decorations ?? []
-  const spans = spansOf(content)
   const pieces: Array<Piece> = []
   let offset = 0
 
-  for (const span of spans) {
-    const spanStart = offset
-    const spanPieces: Array<Piece> = []
-    for (const char of codePoints(span.text)) {
-      const charOffset = offset
-      if (showCaret(state, path, charOffset)) {
-        spanPieces.push(h.span.class(`${p}-caret`).attr("aria-hidden", "true"))
+  const flushTextRun = (run: ReadonlyArray<Node>) => {
+    for (const span of spansOf(run)) {
+      const spanStart = offset
+      const spanPieces: Array<Piece> = []
+      for (const char of codePoints(span.text)) {
+        const charOffset = offset
+        if (showCaret(state, path, charOffset)) {
+          spanPieces.push(h.span.class(`${p}-caret`).attr("aria-hidden", "true"))
+        }
+        spanPieces.push(...widgetDecorationsAt(h, decorations, path, charOffset))
+        const selected = selectedAt(bounds, blockIndex, charOffset)
+        const decoClasses = inlineDecorationClasses(decorations, path, charOffset)
+        const token =
+          char === "\n"
+            ? h.br
+                .key(`${pathKey(path)}:${charOffset}`)
+                .class(selected && "is-selected", ...decoClasses)
+                .on("pointerdown", ({ shift }) => point(path, charOffset, shift))
+                .on("pointerenter", () => entered(path, charOffset))
+            : h.span
+                .key(`${pathKey(path)}:${charOffset}`)
+                .class(`${p}-char`, selected && "is-selected", ...decoClasses)
+                .on("pointerdown", ({ shift }) => point(path, charOffset, shift))
+                .on("pointerenter", () => entered(path, charOffset))
+                .on("dblclick", () =>
+                  EditorMessage.DoubleClickedChar({ path: [...path], offset: charOffset })
+                )
+                .children(char)
+        spanPieces.push(token)
+        offset += 1
       }
-      spanPieces.push(...widgetDecorationsAt(h, decorations, path, charOffset))
-      const selected = selectedAt(bounds, blockIndex, charOffset)
-      const decoClasses = inlineDecorationClasses(decorations, path, charOffset)
-      const token =
-        char === "\n"
-          ? h.br
-              .key(`${pathKey(path)}:${charOffset}`)
-              .class(selected && "is-selected", ...decoClasses)
-              .on("pointerdown", ({ shift }) => point(path, charOffset, shift))
-              .on("pointerenter", () => entered(path, charOffset))
-          : h.span
-              .key(`${pathKey(path)}:${charOffset}`)
-              .class(`${p}-char`, selected && "is-selected", ...decoClasses)
-              .on("pointerdown", ({ shift }) => point(path, charOffset, shift))
-              .on("pointerenter", () => entered(path, charOffset))
-              .on("dblclick", () =>
-                EditorMessage.DoubleClickedChar({ path: [...path], offset: charOffset })
-              )
-              .children(char)
-      spanPieces.push(token)
-      offset += 1
+      pieces.push(...wrapMarks(h, spanPieces, span.marks, path, spanStart, state))
     }
-    pieces.push(...wrapMarks(h, spanPieces, span.marks, path, spanStart, state))
+  }
+
+  let textRun: Array<Node> = []
+  for (let childIdx = 0; childIdx < content.length; childIdx++) {
+    const child = content[childIdx]
+    if (child === undefined) {
+      continue
+    }
+    if (isText(child)) {
+      textRun.push(child)
+      continue
+    }
+    if (textRun.length > 0) {
+      flushTextRun(textRun)
+      textRun = []
+    }
+    const childPath = [...path, childIdx]
+    const customInline = state.nodeViews?.[child.type]
+    if (customInline !== undefined) {
+      pieces.push(
+        customInline(h, child, {
+          path: childPath,
+          children: [],
+          selected: false,
+          classPrefix: p
+        })
+      )
+    } else if (child.type === "mention") {
+      const label = String(child.attrs.label ?? child.attrs.id ?? "")
+      pieces.push(
+        h.span
+          .key(`${pathKey(childPath)}`)
+          .class(`${p}-mention`)
+          .attr("data-type", "mention")
+          .attr("data-id", String(child.attrs.id ?? ""))
+          .children(`@${label}`)
+      )
+    }
+  }
+  if (textRun.length > 0) {
+    flushTextRun(textRun)
   }
 
   if (showCaret(state, path, offset)) {
@@ -346,23 +435,81 @@ const renderNode = (
         preventDefault: true
       })
   }
+  if (node.type === "image") {
+    const src = typeof node.attrs.src === "string" ? node.attrs.src : ""
+    if (!isSafeMediaSrc(src)) {
+      return h.span.key(pathKey(path))
+    }
+    let img = h.img
+      .key(pathKey(path))
+      .class(`${p}-image`, ...blockStateClasses)
+      .attr("src", src)
+      .on("pointerdown", () => EditorMessage.PressedNode({ path: [...path] }), {
+        preventDefault: true
+      })
+    if (typeof node.attrs.alt === "string") {
+      img = img.attr("alt", node.attrs.alt)
+    }
+    if (typeof node.attrs.title === "string") {
+      img = img.attr("title", node.attrs.title)
+    }
+    return img
+  }
+  if (node.type === "youtube") {
+    const rawSrc = typeof node.attrs.src === "string" ? node.attrs.src : ""
+    const embed = extractYoutubeEmbedUrl(rawSrc)
+    if (embed === null) {
+      return h.span.key(pathKey(path))
+    }
+    return h.div
+      .key(pathKey(path))
+      .class(`${p}-youtube`, ...blockStateClasses)
+      .attr("data-youtube-video", "true")
+      .on("pointerdown", () => EditorMessage.PressedNode({ path: [...path] }), {
+        preventDefault: true
+      })
+      .children(
+        h.iframe
+          .attr("src", embed)
+          .attr("width", String(node.attrs.width ?? 640))
+          .attr("height", String(node.attrs.height ?? 480))
+      )
+  }
   if (state.schema.isTextblock(node.type)) {
     const blockIndex = cursor.index
     cursor.index += 1
     const inline = renderInline(h, node.content, path, blockIndex, bounds, state, onlyBlock)
     if (node.type === "codeBlock") {
+      const lang = typeof node.attrs.language === "string" ? node.attrs.language : ""
       return h.pre
         .key(pathKey(path))
         .class(`${p}-textblock`, `${p}-code`, ...blockStateClasses)
         .attr("data-path", pathKey(path))
-        .children(h.code.class(`${p}-codeblock`).children(inline))
+        .children(
+          h.code
+            .class(`${p}-codeblock`, lang !== "" ? `language-${lang}` : undefined)
+            .children(inline)
+        )
+    }
+    if (node.type === "detailsSummary") {
+      return h.summary
+        .key(pathKey(path))
+        .class(`${p}-textblock`, `${p}-details-summary`, ...blockStateClasses)
+        .attr("data-path", pathKey(path))
+        .children(inline)
     }
     const tag = node.type === "heading" ? headingTag(h, headingLevel(node)) : h.p
-    return tag
+    let el = tag
       .key(pathKey(path))
       .class(`${p}-textblock`, `${p}-${node.type}`, ...blockStateClasses)
       .attr("data-path", pathKey(path))
-      .children(inline)
+    if (typeof node.attrs.textAlign === "string" && isSafeTextAlign(node.attrs.textAlign)) {
+      el = el.attr("style", `text-align: ${node.attrs.textAlign.trim().toLowerCase()}`)
+    }
+    if (typeof node.attrs.id === "string" && node.attrs.id !== "") {
+      el = el.attr("id", node.attrs.id)
+    }
+    return el.children(inline)
   }
   const children = node.content.map((child, index) =>
     renderNode(h, child, [...path, index], state, bounds, cursor, onlyBlock)
@@ -380,15 +527,77 @@ const renderNode = (
       .children(children)
   }
   if (node.type === "orderedList") {
-    return h.ol
-      .key(pathKey(path))
-      .class(`${p}-list`, ...blockStateClasses)
-      .children(children)
+    let el = h.ol.key(pathKey(path)).class(`${p}-list`, ...blockStateClasses)
+    if (typeof node.attrs.start === "number" && node.attrs.start !== 1) {
+      el = el.attr("start", String(node.attrs.start))
+    }
+    return el.children(children)
   }
   if (node.type === "listItem") {
     return h.li
       .key(pathKey(path))
       .class(...blockStateClasses)
+      .children(children)
+  }
+  if (node.type === "taskList") {
+    return h.ul
+      .key(pathKey(path))
+      .class(`${p}-task-list`, ...blockStateClasses)
+      .attr("data-type", "taskList")
+      .children(children)
+  }
+  if (node.type === "taskItem") {
+    const checked = node.attrs.checked === true
+    return h.li
+      .key(pathKey(path))
+      .class(`${p}-task-item`, ...blockStateClasses)
+      .attr("data-type", "taskItem")
+      .attr("data-checked", checked ? "true" : "false")
+      .children(
+        h.label.children(
+          h.input
+            .attr("type", "checkbox")
+            .checked(checked)
+            .on("change", () => EditorMessage.ToggledTaskItem({ path: [...path] }))
+        ),
+        h.div.class(`${p}-task-content`).children(children)
+      )
+  }
+  if (node.type === "table") {
+    return h.table
+      .key(pathKey(path))
+      .class(`${p}-table`, ...blockStateClasses)
+      .children(h.tbody.children(children))
+  }
+  if (node.type === "tableRow") {
+    return h.tr
+      .key(pathKey(path))
+      .class(...blockStateClasses)
+      .children(children)
+  }
+  if (node.type === "tableHeader" || node.type === "tableCell") {
+    const cellTag = node.type === "tableHeader" ? h.th : h.td
+    let el = cellTag.key(pathKey(path)).class(...blockStateClasses)
+    if (typeof node.attrs.colspan === "number" && node.attrs.colspan > 1) {
+      el = el.attr("colspan", String(node.attrs.colspan))
+    }
+    if (typeof node.attrs.rowspan === "number" && node.attrs.rowspan > 1) {
+      el = el.attr("rowspan", String(node.attrs.rowspan))
+    }
+    return el.children(children)
+  }
+  if (node.type === "details") {
+    let el = h.details.key(pathKey(path)).class(`${p}-details`, ...blockStateClasses)
+    if (node.attrs.open === true) {
+      el = el.attr("open", "true")
+    }
+    return el.children(children)
+  }
+  if (node.type === "detailsContent") {
+    return h.div
+      .key(pathKey(path))
+      .class(`${p}-details-content`, ...blockStateClasses)
+      .attr("data-type", "detailsContent")
       .children(children)
   }
   const blocks = collectTextblocks(node, state.schema.isTextblock)

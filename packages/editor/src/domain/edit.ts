@@ -55,6 +55,7 @@ export interface EditContext {
   readonly inputRules: ReadonlyArray<InputRule>
   readonly pasteRules?: ReadonlyArray<InputRule>
   readonly markExcludes?: (type: string) => ReadonlySet<string>
+  readonly markInclusive?: (type: string) => boolean
 }
 
 export interface InputRule {
@@ -310,7 +311,9 @@ export const insertText = (
   }
   const typingMarks =
     state.storedMarks ??
-    (here === undefined ? [] : marksBefore(here.block.node.content, here.offset))
+    (here === undefined
+      ? []
+      : marksBefore(here.block.node.content, here.offset, context.markInclusive))
   let edit = deleteSelection(state, context)
   const lines = breaks ? normalized.split("\n") : [normalized]
   for (let index = 0; index < lines.length; index++) {
@@ -516,6 +519,9 @@ const exitListItem = (
 }
 
 export const splitBlock = (state: Edit, context: EditContext): Edit | null => {
+  if (isNodeSelection(state.selection)) {
+    return createParagraphNear(state, context)
+  }
   const cleared = deleteSelection(state, context)
   const blocks = blocksOf(cleared.doc, context)
   const here = locate(blocks, cleared.selection.head)
@@ -990,7 +996,7 @@ const unwrapAncestor = (
   )
 }
 
-export const setWrap = (state: Edit, type: "blockquote", context: EditContext): Edit | null => {
+export const setWrap = (state: Edit, type: BlockType, context: EditContext): Edit | null => {
   const selected = selectedBlocks(state, context)
   const here = locate(blocksOf(state.doc, context), state.selection.head)
   if (here === undefined) {
@@ -1012,7 +1018,12 @@ export const setWrap = (state: Edit, type: "blockquote", context: EditContext): 
     return null
   }
   const doc = replaceChildren(state.doc, parent, start, end, [
-    blockquote(...scope.map((block) => block.node))
+    type === "blockquote"
+      ? blockquote(...scope.map((block) => block.node))
+      : element(
+          type,
+          scope.map((block) => block.node)
+        )
   ])
   const headIndex = Math.max(
     0,
@@ -1033,7 +1044,7 @@ export const setWrap = (state: Edit, type: "blockquote", context: EditContext): 
   )
 }
 
-export const unsetWrap = (state: Edit, type: "blockquote", context: EditContext): Edit | null => {
+export const unsetWrap = (state: Edit, type: BlockType, context: EditContext): Edit | null => {
   const here = locate(blocksOf(state.doc, context), state.selection.head)
   if (here === undefined) {
     return null
@@ -1045,7 +1056,7 @@ export const unsetWrap = (state: Edit, type: "blockquote", context: EditContext)
   return unwrapAncestor(state, existing, context)
 }
 
-export const toggleWrap = (state: Edit, type: "blockquote", context: EditContext): Edit | null => {
+export const toggleWrap = (state: Edit, type: BlockType, context: EditContext): Edit | null => {
   const here = locate(blocksOf(state.doc, context), state.selection.head)
   if (here === undefined) {
     return null
@@ -1272,7 +1283,47 @@ export const bulletRule: InputRule = listMarkerRule(/^- $/, "bulletList")
 
 export const starRule: InputRule = listMarkerRule(/^\* $/, "bulletList")
 
-export const orderedRule: InputRule = listMarkerRule(/^\d+\. $/, "orderedList")
+export const plusRule: InputRule = listMarkerRule(/^\+ $/, "bulletList")
+
+export const orderedRule: InputRule = {
+  find: /^(\d+)\. $/,
+  apply: ({ edit, match, block, context }) => {
+    if (findAncestor(edit.doc, block.path, "orderedList") !== undefined) {
+      return null
+    }
+    const startNum = Number.parseInt(match[1] ?? "1", 10)
+    const cleared = consumeMarker(edit, block, match[0] ?? "", context)
+    const asParagraph = setTextblockType(cleared, "paragraph", {}, context)
+    if (asParagraph === null) {
+      return null
+    }
+    const wrapped = toggleList(asParagraph, "orderedList", context)
+    if (wrapped === null || !Number.isInteger(startNum) || startNum === 1) {
+      return wrapped
+    }
+    const listPath = findAncestor(wrapped.doc, wrapped.selection.head.path, "orderedList")
+    if (listPath === undefined) {
+      return wrapped
+    }
+    const listNode = asElement(getNode(wrapped.doc, listPath))
+    if (listNode === undefined) {
+      return wrapped
+    }
+    const nextDoc = replaceAt(wrapped.doc, listPath, [
+      element("orderedList", listNode.content, { ...listNode.attrs, start: startNum })
+    ])
+    return finish(nextDoc, wrapped.selection, wrapped.storedMarks, context)
+  }
+}
+
+export const codeBlockFenceRule: InputRule = {
+  find: /^(?:```|~~~)([a-zA-Z0-9_+-]*) $/,
+  apply: ({ edit, match, block, context }) => {
+    const language = match[1] ?? ""
+    const cleared = consumeMarker(edit, block, match[0] ?? "", context)
+    return setTextblockType(cleared, "codeBlock", language === "" ? {} : { language }, context)
+  }
+}
 
 export const quoteRule: InputRule = {
   find: /^> $/,
@@ -1312,6 +1363,8 @@ const markedRun = (type: string, find: RegExp): InputRule => ({
 
 export const boldRule: InputRule = markedRun("bold", /\*\*([^*]+)\*\*$/)
 
+export const boldUnderscoreRule: InputRule = markedRun("bold", /__([^_]+)__$/)
+
 export const italicRule: InputRule = {
   find: /\*([^*]+)\*$/,
   apply: (input) => {
@@ -1325,6 +1378,19 @@ export const italicRule: InputRule = {
   }
 }
 
+export const italicUnderscoreRule: InputRule = {
+  find: /_([^_]+)_$/,
+  apply: (input) => {
+    const startOffset =
+      input.match.index === undefined ? 0 : utf16ToCodePointOffset(input.before, input.match.index)
+    const previous =
+      startOffset === 0
+        ? ""
+        : sliceChars(textOf(input.block.node.content), startOffset - 1, startOffset)
+    return previous === "_" ? null : markedRun("italic", /_([^_]+)_$/).apply(input)
+  }
+}
+
 export const strikeRule: InputRule = markedRun("strike", /~~([^~]+)~~$/)
 
 export const codeRule: InputRule = markedRun("code", /`([^`]+)`$/)
@@ -1335,6 +1401,169 @@ export const horizontalRuleRule: InputRule = {
     const cleared = consumeMarker(edit, block, match[0] ?? "", context)
     return setHorizontalRule(cleared, context)
   }
+}
+
+export const autolinkRule: InputRule = {
+  find: /(https?:\/\/[^\s<>]+) $/,
+  apply: ({ edit, match, before, block, context }) => {
+    const url = match[1]
+    const full = match[0]
+    if (url === undefined || full === undefined || match.index === undefined) {
+      return null
+    }
+    const startOffset = utf16ToCodePointOffset(before, match.index)
+    const urlLen = charCount(url)
+    const atoms = atomsOf(block.node.content)
+    const alreadyLinked = atoms
+      .slice(startOffset, startOffset + urlLen)
+      .some((atom) => hasMark(atom.marks, "link"))
+    if (alreadyLinked) {
+      return null
+    }
+    const nextAtoms = atoms.map((atom, index) =>
+      index >= startOffset && index < startOffset + urlLen
+        ? { char: atom.char, marks: addMark(atom.marks, "link", { href: url }) }
+        : atom
+    )
+    const doc = setBlock(edit.doc, block, { ...block.node, content: contentFromAtoms(nextAtoms) })
+    return finish(doc, edit.selection, null, context)
+  }
+}
+
+/** Inserts a newline inside a codeBlock; returns `null` outside code blocks. */
+export const newlineInCode = (state: Edit, context: EditContext): Edit | null => {
+  const here = locate(blocksOf(state.doc, context), state.selection.head)
+  if (here === undefined || here.block.node.type !== "codeBlock") {
+    return null
+  }
+  return splitBlock(state, context)
+}
+
+/** Splits the current block while keeping the active marks as `storedMarks`. */
+export const splitBlockKeepMarks = (state: Edit, context: EditContext): Edit | null => {
+  const marks = activeMarks(state, context)
+  const split = splitBlock(state, context)
+  return split === null ? null : { ...split, storedMarks: marks }
+}
+
+/** Lifts an empty block out of its nearest list item or blockquote. */
+export const liftEmptyBlock = (state: Edit, context: EditContext): Edit | null => {
+  const here = locate(blocksOf(state.doc, context), state.selection.head)
+  if (here === undefined || !blockIsEmpty(here.block)) {
+    return null
+  }
+  const itemPath = findAncestor(state.doc, here.block.path, "listItem")
+  if (itemPath !== undefined) {
+    return liftListItem(state, itemPath, context)
+  }
+  const quotePath = findAncestor(state.doc, here.block.path, "blockquote")
+  if (quotePath !== undefined) {
+    return unwrapAncestor(state, quotePath, context)
+  }
+  return null
+}
+
+/** Inserts a new empty paragraph after the selected node or current block. */
+export const createParagraphNear = (state: Edit, context: EditContext): Edit | null => {
+  if (isNodeSelection(state.selection) && state.selection.nodePath !== undefined) {
+    const nodePath = state.selection.nodePath
+    const parent = parentPath(nodePath)
+    const index = nodePath.at(-1)
+    if (index === undefined) {
+      return null
+    }
+    const container = parent.length === 0 ? state.doc : asElement(getNode(state.doc, parent))
+    if (container === undefined) {
+      return null
+    }
+    const nextContainer = insertChild(container, index, paragraph())
+    const nextDoc =
+      parent.length === 0 ? nextContainer : replaceAt(state.doc, parent, [nextContainer])
+    return finish(nextDoc, caret([...parent, index + 1], 0), null, context)
+  }
+  const here = locate(blocksOf(state.doc, context), state.selection.head)
+  if (here === undefined) {
+    return null
+  }
+  const parent = parentPath(here.block.path)
+  const index = here.block.path.at(-1)
+  if (index === undefined) {
+    return null
+  }
+  const container = parent.length === 0 ? state.doc : asElement(getNode(state.doc, parent))
+  if (container === undefined) {
+    return null
+  }
+  const nextContainer = insertChild(container, index, paragraph())
+  const nextDoc =
+    parent.length === 0 ? nextContainer : replaceAt(state.doc, parent, [nextContainer])
+  return finish(nextDoc, caret([...parent, index + 1], 0), null, context)
+}
+
+/** Moves caret to the start of the current textblock. */
+export const selectTextblockStart = (state: Edit, context: EditContext): Edit | null =>
+  moveSelection(state, "home", false, context)
+
+/** Moves caret to the end of the current textblock. */
+export const selectTextblockEnd = (state: Edit, context: EditContext): Edit | null =>
+  moveSelection(state, "end", false, context)
+
+/** Selects the parent element node of the current selection. */
+export const selectParentNode = (state: Edit, context: EditContext): Edit | null => {
+  const currentPath =
+    isNodeSelection(state.selection) && state.selection.nodePath !== undefined
+      ? state.selection.nodePath
+      : state.selection.head.path
+  const parent = parentPath(currentPath)
+  if (parent.length === 0) {
+    return null
+  }
+  const node = getNode(state.doc, parent)
+  if (node === undefined || !isElement(node) || node.type === "doc") {
+    return null
+  }
+  return finish(state.doc, nodeSelection(parent, state.selection.head), null, context)
+}
+
+/** Joins the current wrapper/block with an identical preceding sibling container, or joins backward. */
+export const joinUp = (state: Edit, context: EditContext): Edit | null => {
+  const here = locate(blocksOf(state.doc, context), state.selection.head)
+  if (here === undefined) {
+    return null
+  }
+  const parent = parentPath(here.block.path)
+  const index = here.block.path.at(-1)
+  if (index !== undefined && index > 0) {
+    const container = parent.length === 0 ? state.doc : asElement(getNode(state.doc, parent))
+    const prev = container?.content[index - 1]
+    const curr = container?.content[index]
+    if (
+      container !== undefined &&
+      prev !== undefined &&
+      curr !== undefined &&
+      isElement(prev) &&
+      isElement(curr) &&
+      prev.type === curr.type &&
+      !context.isTextblock(curr.type)
+    ) {
+      const merged = element(prev.type, [...prev.content, ...curr.content], prev.attrs)
+      const nextDoc = replaceChildren(state.doc, parent, index - 1, index, [merged])
+      return finish(nextDoc, state.selection, state.storedMarks, context)
+    }
+  }
+  return deleteBackward({ ...state, selection: caret(here.block.path, 0) }, context)
+}
+
+/** Joins the current block with the following block or sibling container. */
+export const joinDown = (state: Edit, context: EditContext): Edit | null => {
+  const here = locate(blocksOf(state.doc, context), state.selection.head)
+  if (here === undefined) {
+    return null
+  }
+  return deleteForward(
+    { ...state, selection: caret(here.block.path, lengthOf(here.block.node.content)) },
+    context
+  )
 }
 
 export const plainContext = (inputRules: ReadonlyArray<InputRule> = []): EditContext => ({

@@ -1,6 +1,6 @@
 /** Built-in extensions mirroring `@tiptap/starter-kit`. */
 
-import { Effect, Result, Schema } from "effect"
+import { Effect, Option, Result, Schema } from "effect"
 import {
   clearContent,
   cutRange,
@@ -23,10 +23,14 @@ import {
   wrapInList
 } from "../domain/commands.ts"
 import {
+  autolinkRule,
   boldRule,
+  boldUnderscoreRule,
   bulletRule,
   clearNodes,
+  codeBlockFenceRule,
   codeRule,
+  createParagraphNear,
   deleteBackward,
   deleteForward,
   deleteSelection,
@@ -37,11 +41,20 @@ import {
   insertHardBreak,
   insertText,
   italicRule,
+  italicUnderscoreRule,
+  joinDown,
+  joinUp,
+  liftEmptyBlock,
   liftList,
   moveSelection,
+  newlineInCode,
   orderedRule,
+  plusRule,
   quoteRule,
   selectAll,
+  selectParentNode,
+  selectTextblockEnd,
+  selectTextblockStart,
   setContent,
   setHorizontalRule,
   setMark,
@@ -50,6 +63,7 @@ import {
   setWrap,
   sinkListItem,
   splitBlock,
+  splitBlockKeepMarks,
   starRule,
   strikeRule,
   toggleList,
@@ -62,9 +76,10 @@ import {
 import { DirectionSchema } from "../domain/edit.ts"
 import type { InputRule } from "../domain/edit.ts"
 import { fromHTML } from "../domain/html.ts"
-import { isCollapsed, isSafeHref } from "../domain/node.ts"
+import { element, isCollapsed, isElement, isSafeHref } from "../domain/node.ts"
 import type { ElementNode } from "../domain/node.ts"
 import {
+  Decoration,
   Extension,
   Mark,
   Node,
@@ -74,14 +89,16 @@ import {
   snapshot,
   withArgs
 } from "../domain/runtime.ts"
-import type { Command, Extension as ExtensionShape } from "../domain/runtime.ts"
+import type { Command, ExtensionOptions, Extension as ExtensionShape } from "../domain/runtime.ts"
 import {
   AttrsSchema,
   HeadingLevelInputSchema,
+  HeadingLevelSchema,
   NodeSchema,
   PathSchema,
   PositionSchema
 } from "../domain/schema.ts"
+import type { HeadingLevel } from "../domain/schema.ts"
 
 const capitalize = (value: string): string => value.slice(0, 1).toUpperCase() + value.slice(1)
 
@@ -125,22 +142,20 @@ const SetContentArgs = Schema.Union([
   Schema.Struct({ json: Schema.fromJsonString(Schema.Unknown) })
 ])
 
+/** The StarterKit's input rules besides the extension-owned heading, codeBlock, and link rules. */
 export const starterRules: ReadonlyArray<InputRule> = [
-  headingRule(6),
-  headingRule(5),
-  headingRule(4),
-  headingRule(3),
-  headingRule(2),
-  headingRule(1),
   bulletRule,
   starRule,
+  plusRule,
   orderedRule,
   quoteRule,
   horizontalRuleRule,
   boldRule,
+  boldUnderscoreRule,
   strikeRule,
   codeRule,
-  italicRule
+  italicRule,
+  italicUnderscoreRule
 ]
 
 export const Document: ExtensionShape = Node.define({ name: "doc" })
@@ -151,32 +166,68 @@ export const Paragraph: ExtensionShape = Node.define({
   commands: {
     setParagraph: ({ state, schema }) =>
       editOutcome(setTextblockType(state, "paragraph", {}, schema))
+  },
+  shortcuts: {
+    "Mod-Alt-0": "setParagraph"
   }
 })
 
-export const Heading: ExtensionShape = Node.define({
-  name: "heading",
-  group: "textblock",
-  commands: {
-    setHeading: withArgs(LevelArgs, ({ state, schema }, { level }) =>
-      editOutcome(setTextblockType(state, "heading", { level }, schema))
+const headingLevels: ReadonlyArray<HeadingLevel> = [1, 2, 3, 4, 5, 6]
+
+const decodeLevels = Schema.decodeUnknownOption(Schema.Array(HeadingLevelSchema))
+
+/** Whether the Heading extension's `levels` option allows `level`. */
+const allowsLevel = (options: ExtensionOptions, level: HeadingLevel): boolean =>
+  Option.match(decodeLevels(options.levels), {
+    onNone: () => true,
+    onSome: (levels) => levels.includes(level)
+  })
+
+export interface HeadingOptions {
+  /** The heading levels the editor writes. Defaults to 1 through 6. */
+  readonly levels?: ReadonlyArray<HeadingLevel>
+  /** Whether `# ` through `###### ` turn a paragraph into a heading. Defaults to `true`. */
+  readonly inputRules?: boolean
+}
+
+/**
+ * Builds the heading node for `levels`: its commands refuse other levels, it has a
+ * `Mod-Alt-<level>` shortcut and a `#` input rule for each level, and pasted HTML
+ * headings of other levels become paragraphs, as with Tiptap's `Heading.configure({ levels })`.
+ */
+export const createHeading = (options: HeadingOptions = {}): ExtensionShape => {
+  const levels = (options.levels ?? headingLevels).toSorted((left, right) => left - right)
+  return Node.define({
+    name: "heading",
+    group: "textblock",
+    options: { levels },
+    commands: {
+      setHeading: withArgs(LevelArgs, ({ state, schema, options }, { level }) =>
+        allowsLevel(options, level)
+          ? editOutcome(setTextblockType(state, "heading", { level }, schema))
+          : null
+      ),
+      toggleHeading: withArgs(LevelArgs, ({ state, schema, options }, { level }) => {
+        if (!allowsLevel(options, level)) {
+          return null
+        }
+        const active = isActive(schema, state, "heading", { level })
+        return editOutcome(
+          setTextblockType(state, active ? "paragraph" : "heading", active ? {} : { level }, schema)
+        )
+      })
+    },
+    shortcuts: Object.fromEntries(
+      levels.map((level) => [`Mod-Alt-${level}`, { command: "toggleHeading", args: { level } }])
     ),
-    toggleHeading: withArgs(LevelArgs, ({ state, schema }, { level }) => {
-      const active = isActive(schema, state, "heading", { level })
-      return editOutcome(
-        setTextblockType(state, active ? "paragraph" : "heading", active ? {} : { level }, schema)
-      )
-    })
-  },
-  shortcuts: {
-    "Mod-Alt-1": { command: "toggleHeading", args: { level: 1 } },
-    "Mod-Alt-2": { command: "toggleHeading", args: { level: 2 } },
-    "Mod-Alt-3": { command: "toggleHeading", args: { level: 3 } },
-    "Mod-Alt-4": { command: "toggleHeading", args: { level: 4 } },
-    "Mod-Alt-5": { command: "toggleHeading", args: { level: 5 } },
-    "Mod-Alt-6": { command: "toggleHeading", args: { level: 6 } }
-  }
-})
+    inputRules: options.inputRules === false ? [] : levels.toReversed().map(headingRule),
+    parseHTML: headingLevels.flatMap((level) =>
+      levels.includes(level) ? [] : [{ tag: `h${level}`, node: "paragraph" }]
+    )
+  })
+}
+
+export const Heading: ExtensionShape = createHeading()
 
 export const Blockquote: ExtensionShape = Node.define({
   name: "blockquote",
@@ -185,6 +236,9 @@ export const Blockquote: ExtensionShape = Node.define({
     setBlockquote: ({ state, schema }) => editOutcome(setWrap(state, "blockquote", schema)),
     unsetBlockquote: ({ state, schema }) => editOutcome(unsetWrap(state, "blockquote", schema)),
     toggleBlockquote: ({ state, schema }) => editOutcome(toggleWrap(state, "blockquote", schema))
+  },
+  shortcuts: {
+    "Mod-Shift-b": "toggleBlockquote"
   }
 })
 
@@ -199,14 +253,23 @@ export const BulletList: ExtensionShape = Node.define({
       }),
       ({ state, schema }, { type }) => editOutcome(wrapInList(state, type, schema))
     )
+  },
+  shortcuts: {
+    "Mod-Shift-8": "toggleBulletList"
   }
 })
 
 export const OrderedList: ExtensionShape = Node.define({
   name: "orderedList",
   group: "block",
+  attributes: {
+    start: { default: 1 }
+  },
   commands: {
     toggleOrderedList: ({ state, schema }) => editOutcome(toggleList(state, "orderedList", schema))
+  },
+  shortcuts: {
+    "Mod-Shift-7": "toggleOrderedList"
   }
 })
 
@@ -224,23 +287,45 @@ export const ListItem: ExtensionShape = Node.define({
   }
 })
 
+const CodeBlockArgs = Schema.Struct({
+  language: Schema.optionalKey(Schema.String)
+})
+
 export const CodeBlock: ExtensionShape = Node.define({
   name: "codeBlock",
   group: "textblock",
+  attributes: {
+    language: { default: null }
+  },
   commands: {
-    setCodeBlock: ({ state, schema }) =>
-      editOutcome(setTextblockType(state, "codeBlock", {}, schema)),
-    toggleCodeBlock: ({ state, schema }) =>
+    setCodeBlock: withArgs(CodeBlockArgs, ({ state, schema }, { language }) =>
+      editOutcome(
+        setTextblockType(
+          state,
+          "codeBlock",
+          language !== undefined && language !== "" ? { language } : {},
+          schema
+        )
+      )
+    ),
+    toggleCodeBlock: withArgs(CodeBlockArgs, ({ state, schema }, { language }) =>
       editOutcome(
         setTextblockType(
           state,
           isActive(schema, state, "codeBlock") ? "paragraph" : "codeBlock",
-          {},
+          !isActive(schema, state, "codeBlock") && language !== undefined && language !== ""
+            ? { language }
+            : {},
           schema
         )
-      ),
+      )
+    ),
     exitCode: ({ state, schema }) => editOutcome(exitCode(state, schema))
-  }
+  },
+  shortcuts: {
+    "Mod-Alt-c": "toggleCodeBlock"
+  },
+  inputRules: [codeBlockFenceRule]
 })
 
 export const HorizontalRule: ExtensionShape = Node.define({
@@ -248,6 +333,18 @@ export const HorizontalRule: ExtensionShape = Node.define({
   group: "block",
   commands: {
     setHorizontalRule: ({ state, schema }) => editOutcome(setHorizontalRule(state, schema))
+  }
+})
+
+export const HardBreak: ExtensionShape = Node.define({
+  name: "hardBreak",
+  group: "inline",
+  commands: {
+    setHardBreak: ({ state, schema }) => editOutcome(insertHardBreak(state, schema)),
+    insertHardBreak: ({ state, schema }) => editOutcome(insertHardBreak(state, schema))
+  },
+  shortcuts: {
+    "Shift-Enter": "setHardBreak"
   }
 })
 
@@ -289,13 +386,62 @@ export const Code: ExtensionShape = Mark.define({
   shortcuts: { "Mod-e": "toggleCode" }
 })
 
-export const Link: ExtensionShape = Mark.define({
-  name: "link",
-  rank: 5,
-  commands: {
-    setLink: withArgs(
-      Schema.Struct({ href: withDefault(Schema.String, "") }),
-      ({ state, schema }, args) => {
+const LinkArgs = Schema.Struct({
+  href: withDefault(Schema.String, ""),
+  target: Schema.optionalKey(Schema.String),
+  rel: Schema.optionalKey(Schema.String),
+  class: Schema.optionalKey(Schema.String)
+})
+
+export interface LinkOptions {
+  readonly openOnClick?: boolean
+  readonly autolink?: boolean
+  readonly defaultProtocol?: string
+  readonly target?: string
+  readonly rel?: string
+}
+
+const buildLinkAttrs = (
+  href: string,
+  args: {
+    readonly target?: string | undefined
+    readonly rel?: string | undefined
+    readonly class?: string | undefined
+  }
+) => {
+  const entries: Array<readonly [string, string]> = [["href", href]]
+  if (args.target !== undefined) {
+    entries.push(["target", args.target])
+  }
+  if (args.rel !== undefined) {
+    entries.push(["rel", args.rel])
+  }
+  if (args.class !== undefined) {
+    entries.push(["class", args.class])
+  }
+  return Object.fromEntries(entries)
+}
+
+export const createLink = (options: LinkOptions = {}): ExtensionShape => {
+  const autolink = options.autolink ?? true
+  const linkOptions: Record<string, string | boolean> = {}
+  linkOptions.openOnClick = options.openOnClick ?? false
+  linkOptions.autolink = autolink
+  linkOptions.defaultProtocol = options.defaultProtocol ?? "https"
+  if (options.target !== undefined) {
+    linkOptions.target = options.target
+  }
+  if (options.rel !== undefined) {
+    linkOptions.rel = options.rel
+  }
+  return Mark.define({
+    name: "link",
+    rank: 5,
+    inclusive: false,
+    options: linkOptions,
+    inputRules: autolink ? [autolinkRule] : [],
+    commands: {
+      setLink: withArgs(LinkArgs, ({ state, schema }, args) => {
         const href = args.href.trim()
         if (href === "") {
           return editOutcome(unsetMark(state, "link", schema))
@@ -303,12 +449,98 @@ export const Link: ExtensionShape = Mark.define({
         if (!isSafeHref(href)) {
           return null
         }
-        return editOutcome(setMark(state, "link", { href }, schema))
+        return editOutcome(setMark(state, "link", buildLinkAttrs(href, args), schema))
+      }),
+      toggleLink: withArgs(LinkArgs, ({ state, schema }, args) => {
+        if (isActive(schema, state, "link")) {
+          return editOutcome(unsetMark(state, "link", schema))
+        }
+        const href = args.href.trim()
+        if (href === "" || !isSafeHref(href)) {
+          return null
+        }
+        return editOutcome(setMark(state, "link", buildLinkAttrs(href, args), schema))
+      }),
+      unsetLink: ({ state, schema }) => editOutcome(unsetMark(state, "link", schema))
+    }
+  })
+}
+
+export const Link: ExtensionShape = createLink()
+
+export interface TrailingNodeOptions {
+  /** Block type to append at the end of the document. Defaults to `"paragraph"`. */
+  readonly node?: string
+  /** Block types that do not require a trailing node after them. Defaults to `["paragraph"]`. */
+  readonly notAfter?: ReadonlyArray<string>
+}
+
+/** Ensures a trailing paragraph exists when the document ends with a block outside `notAfter`. */
+export const createTrailingNode = (options: TrailingNodeOptions = {}): ExtensionShape => {
+  const nodeType = options.node ?? "paragraph"
+  const notAfter = new Set(options.notAfter ?? ["paragraph"])
+  return Extension.define({
+    name: "trailingNode",
+    options: { node: nodeType, notAfter: [...notAfter] },
+    plugins: [
+      {
+        name: "trailingNode",
+        appendTransaction: (tr, state) => {
+          if (!tr.docChanged) {
+            return null
+          }
+          const last = state.doc.content.at(-1)
+          if (last === undefined || (isElement(last) && notAfter.has(last.type))) {
+            return null
+          }
+          const nextDoc: ElementNode = {
+            ...state.doc,
+            content: [...state.doc.content, element(nodeType)]
+          }
+          return { doc: nextDoc, selection: state.selection, storedMarks: state.storedMarks }
+        }
       }
-    ),
-    unsetLink: ({ state, schema }) => editOutcome(unsetMark(state, "link", schema))
-  }
+    ]
+  })
+}
+
+export const TrailingNode: ExtensionShape = createTrailingNode()
+
+/** Provides gap-cursor navigation/insertion around non-textblock void nodes like `horizontalRule`. */
+export const Gapcursor: ExtensionShape = Extension.define({
+  name: "gapcursor",
+  commands: {
+    insertGapParagraph: ({ state, schema }) => editOutcome(createParagraphNear(state, schema))
+  },
+  plugins: [
+    {
+      name: "gapcursor",
+      decorations: (state) =>
+        state.selection.nodePath !== undefined
+          ? [Decoration.Node({ path: state.selection.nodePath, className: "is-gapcursor" })]
+          : []
+    }
+  ]
 })
+
+export interface DropcursorOptions {
+  readonly class?: string
+  readonly color?: string
+  readonly width?: number
+}
+
+/** Adds visual dropcursor configuration and decoration hook for drag-and-drop. */
+export const createDropcursor = (options: DropcursorOptions = {}): ExtensionShape =>
+  Extension.define({
+    name: "dropcursor",
+    options: {
+      class: options.class ?? "effected-editor-dropcursor",
+      color: options.color ?? "currentColor",
+      width: options.width ?? 2
+    }
+  })
+
+export const Dropcursor: ExtensionShape = createDropcursor()
 
 export const History: ExtensionShape = Extension.define({
   name: "history",
@@ -423,7 +655,24 @@ export const Keymap: ExtensionShape = Extension.define({
     ),
     joinBackward: ({ state, schema }) => editOutcome(joinBackward(state, schema)),
     joinForward: ({ state, schema }) => editOutcome(joinForward(state, schema)),
+    joinUp: ({ state, schema }) => editOutcome(joinUp(state, schema)),
+    joinDown: ({ state, schema }) => editOutcome(joinDown(state, schema)),
     lift: ({ state, schema }) => editOutcome(lift(state, schema)),
+    liftEmptyBlock: ({ state, schema }) => editOutcome(liftEmptyBlock(state, schema)),
+    newlineInCode: ({ state, schema }) => editOutcome(newlineInCode(state, schema)),
+    splitBlockKeepMarks: ({ state, schema }) => editOutcome(splitBlockKeepMarks(state, schema)),
+    createParagraphNear: ({ state, schema }) => editOutcome(createParagraphNear(state, schema)),
+    selectTextblockStart: ({ state, schema }) =>
+      editOutcome(selectTextblockStart(state, schema), "skip"),
+    selectTextblockEnd: ({ state, schema }) =>
+      editOutcome(selectTextblockEnd(state, schema), "skip"),
+    selectParentNode: ({ state, schema }) => editOutcome(selectParentNode(state, schema), "skip"),
+    setNode: withArgs(TypedAttrsArgs, ({ state, schema }, { type, attrs }) =>
+      editOutcome(setTextblockType(state, type, attrs, schema))
+    ),
+    toggleWrap: withArgs(Schema.Struct({ type: Schema.String }), ({ state, schema }, { type }) =>
+      editOutcome(toggleWrap(state, type, schema))
+    ),
     wrapIn: withArgs(TypedAttrsArgs, ({ state, schema }, { type, attrs }) =>
       editOutcome(wrapIn(state, type, attrs, schema))
     ),
@@ -469,29 +718,39 @@ export const Keymap: ExtensionShape = Extension.define({
 })
 
 export interface StarterKitOptions {
-  readonly heading?: boolean
+  /** `false` leaves headings out; `{ levels }` limits them, as `createHeading` does. */
+  readonly heading?: boolean | Omit<HeadingOptions, "inputRules">
   readonly blockquote?: boolean
   readonly bulletList?: boolean
   readonly orderedList?: boolean
   readonly codeBlock?: boolean
   readonly horizontalRule?: boolean
+  readonly hardBreak?: boolean
   readonly bold?: boolean
   readonly italic?: boolean
   readonly underline?: boolean
   readonly strike?: boolean
   readonly code?: boolean
-  readonly link?: boolean
+  readonly link?: boolean | LinkOptions
   readonly history?: boolean
+  readonly trailingNode?: boolean | TrailingNodeOptions
+  readonly gapcursor?: boolean
+  readonly dropcursor?: boolean | DropcursorOptions
   readonly inputRules?: boolean
 }
 
-/** Builds the StarterKit extensions, with individual features disableable. */
+/** Builds the StarterKit extensions, with individual features disableable or configurable. */
 export const createStarterKit = (
   options: StarterKitOptions = {}
 ): ReadonlyArray<ExtensionShape> => {
   const extensions: Array<ExtensionShape> = [Document, Paragraph, Text]
   if (options.heading !== false) {
-    extensions.push(Heading)
+    const heading = options.heading === true ? {} : (options.heading ?? {})
+    extensions.push(
+      options.inputRules === false || heading.levels !== undefined
+        ? createHeading({ ...heading, inputRules: options.inputRules !== false })
+        : Heading
+    )
   }
   if (options.blockquote !== false) {
     extensions.push(Blockquote)
@@ -507,10 +766,23 @@ export const createStarterKit = (
     extensions.push(ListItem)
   }
   if (options.codeBlock !== false) {
-    extensions.push(CodeBlock)
+    extensions.push(
+      options.inputRules === false
+        ? Node.define({
+            name: CodeBlock.name,
+            group: "textblock",
+            attributes: CodeBlock.attributes ?? {},
+            commands: CodeBlock.commands,
+            shortcuts: { "Mod-Alt-c": "toggleCodeBlock" }
+          })
+        : CodeBlock
+    )
   }
   if (options.horizontalRule !== false) {
     extensions.push(HorizontalRule)
+  }
+  if (options.hardBreak !== false) {
+    extensions.push(HardBreak)
   }
   if (options.bold !== false) {
     extensions.push(Bold)
@@ -528,10 +800,32 @@ export const createStarterKit = (
     extensions.push(Code)
   }
   if (options.link !== false) {
-    extensions.push(Link)
+    const linkOpts = typeof options.link === "object" ? options.link : {}
+    extensions.push(
+      options.inputRules === false
+        ? createLink({ ...linkOpts, autolink: false })
+        : typeof options.link === "object"
+          ? createLink(linkOpts)
+          : Link
+    )
   }
   if (options.history !== false) {
     extensions.push(History)
+  }
+  if (options.trailingNode !== undefined && options.trailingNode !== false) {
+    extensions.push(
+      typeof options.trailingNode === "object"
+        ? createTrailingNode(options.trailingNode)
+        : TrailingNode
+    )
+  }
+  if (options.gapcursor !== false) {
+    extensions.push(Gapcursor)
+  }
+  if (options.dropcursor !== false) {
+    extensions.push(
+      typeof options.dropcursor === "object" ? createDropcursor(options.dropcursor) : Dropcursor
+    )
   }
   extensions.push(
     options.inputRules === false
@@ -547,3 +841,57 @@ export const createStarterKit = (
 }
 
 export const StarterKit: ReadonlyArray<ExtensionShape> = createStarterKit()
+
+export {
+  BackgroundColor,
+  CharacterCount,
+  Color,
+  Details,
+  DetailsContent,
+  DetailsSummary,
+  Focus,
+  FontFamily,
+  FontSize,
+  Highlight,
+  Image,
+  InvisibleCharacters,
+  Mention,
+  Placeholder,
+  Subscript,
+  Superscript,
+  Table,
+  TableCell,
+  TableHeader,
+  TableKit,
+  TableOfContents,
+  TableRow,
+  TaskItem,
+  TaskList,
+  TextAlign,
+  TextStyle,
+  Typography,
+  UniqueID,
+  YouTube,
+  createCharacterCount,
+  createFocus,
+  createHighlight,
+  createMention,
+  createPlaceholder,
+  createTextAlign,
+  createUniqueID,
+  extractYoutubeEmbedUrl,
+  findSuggestionMatch,
+  getTableOfContents
+} from "./official.ts"
+export type {
+  Alignment,
+  CharacterCountOptions,
+  FocusOptions,
+  HighlightOptions,
+  MentionOptions,
+  PlaceholderOptions,
+  SuggestionMatch,
+  TableOfContentsItem,
+  TextAlignOptions,
+  UniqueIDOptions
+} from "./official.ts"

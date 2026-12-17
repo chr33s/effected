@@ -13,7 +13,9 @@ import {
   emptyDoc,
   headingLevel,
   horizontalRule,
+  isSafeCssValue,
   isSafeHref,
+  isSafeTextAlign,
   isText,
   paragraph,
   text
@@ -46,9 +48,16 @@ export interface ToHTMLOptions {
 }
 
 export interface ParseHTMLRule {
-  readonly tag: string
+  /** Tag name or simple CSS selector, e.g. `"mark"`, `'ul[data-type="taskList"]'`, `'span[data-id]'`. */
+  readonly tag?: string
+  /** Matches an inline CSS property in the element's `style` attribute, e.g. `"color"`. */
+  readonly style?: string
+  /** Higher priority rules match first. Defaults to 50. */
+  readonly priority?: number
   readonly getAttrs?: (attrs: ReadonlyMap<string, string>) => Attrs | false
   readonly node?: BlockType
+  /** When true, allows a `node` rule to match inside inline content (e.g. `mention`, inline `image`). */
+  readonly inline?: boolean
   readonly mark?: string
 }
 
@@ -83,7 +92,48 @@ const wrapMark = (mark: Mark, html: string, options?: ToHTMLOptions): string => 
       if (!isSafeHref(href)) {
         return html
       }
-      return `<a href="${escapeHTMLAttr(href)}">${html}</a>`
+      const extra: Array<string> = [`href="${escapeHTMLAttr(href)}"`]
+      if (typeof mark.attrs.target === "string" && mark.attrs.target !== "") {
+        extra.push(`target="${escapeHTMLAttr(mark.attrs.target)}"`)
+      }
+      if (typeof mark.attrs.rel === "string" && mark.attrs.rel !== "") {
+        extra.push(`rel="${escapeHTMLAttr(mark.attrs.rel)}"`)
+      }
+      if (typeof mark.attrs.class === "string" && mark.attrs.class !== "") {
+        extra.push(`class="${escapeHTMLAttr(mark.attrs.class)}"`)
+      }
+      return `<a ${extra.join(" ")}>${html}</a>`
+    }
+    case "highlight": {
+      const color = typeof mark.attrs.color === "string" ? mark.attrs.color : ""
+      return isSafeCssValue(color)
+        ? `<mark data-color="${escapeHTMLAttr(color)}" style="background-color: ${escapeHTMLAttr(color)}">${html}</mark>`
+        : `<mark>${html}</mark>`
+    }
+    case "subscript":
+      return `<sub>${html}</sub>`
+    case "superscript":
+      return `<sup>${html}</sup>`
+    case "textStyle": {
+      const styles: Array<string> = []
+      if (typeof mark.attrs.color === "string" && isSafeCssValue(mark.attrs.color)) {
+        styles.push(`color: ${mark.attrs.color}`)
+      }
+      if (
+        typeof mark.attrs.backgroundColor === "string" &&
+        isSafeCssValue(mark.attrs.backgroundColor)
+      ) {
+        styles.push(`background-color: ${mark.attrs.backgroundColor}`)
+      }
+      if (typeof mark.attrs.fontFamily === "string" && isSafeCssValue(mark.attrs.fontFamily)) {
+        styles.push(`font-family: ${mark.attrs.fontFamily}`)
+      }
+      if (typeof mark.attrs.fontSize === "string" && isSafeCssValue(mark.attrs.fontSize)) {
+        styles.push(`font-size: ${mark.attrs.fontSize}`)
+      }
+      return styles.length > 0
+        ? `<span style="${escapeHTMLAttr(styles.join("; "))}">${html}</span>`
+        : `<span>${html}</span>`
     }
     default:
       return html
@@ -99,7 +149,7 @@ const renderInline = (
   return content
     .map((node) => {
       if (!isText(node)) {
-        return ""
+        return toHTML(node, options)
       }
       const value = breaks
         ? escapeHTMLText(node.text).replaceAll("\n", "<br>")
@@ -109,6 +159,21 @@ const renderInline = (
         .reduce((html, mark) => wrapMark(mark, html, options), value)
     })
     .join("")
+}
+
+const blockStyleAttr = (attrs: Attrs): string => {
+  const styles: Array<string> = []
+  if (typeof attrs.textAlign === "string" && isSafeTextAlign(attrs.textAlign)) {
+    styles.push(`text-align: ${attrs.textAlign.trim().toLowerCase()}`)
+  }
+  const extra: Array<string> = []
+  if (typeof attrs.id === "string" && attrs.id !== "") {
+    extra.push(`id="${escapeHTMLAttr(attrs.id)}"`)
+  }
+  if (styles.length > 0) {
+    extra.push(`style="${escapeHTMLAttr(styles.join("; "))}"`)
+  }
+  return extra.length > 0 ? ` ${extra.join(" ")}` : ""
 }
 
 export const toHTML = (node: Node, options?: ToHTMLOptions): string => {
@@ -130,21 +195,29 @@ export const toHTML = (node: Node, options?: ToHTMLOptions): string => {
     case "doc":
       return renderChildren()
     case "paragraph":
-      return `<p>${renderInline(node.content, true, options)}</p>`
+      return `<p${blockStyleAttr(node.attrs)}>${renderInline(node.content, true, options)}</p>`
     case "heading": {
       const level = headingLevel(node)
-      return `<h${level}>${renderInline(node.content, true, options)}</h${level}>`
+      return `<h${level}${blockStyleAttr(node.attrs)}>${renderInline(node.content, true, options)}</h${level}>`
     }
     case "blockquote":
       return `<blockquote>${renderChildren()}</blockquote>`
     case "bulletList":
       return `<ul>${renderChildren()}</ul>`
-    case "orderedList":
-      return `<ol>${renderChildren()}</ol>`
+    case "orderedList": {
+      const start =
+        typeof node.attrs.start === "number" && node.attrs.start !== 1 ? node.attrs.start : null
+      return start !== null
+        ? `<ol start="${start}">${renderChildren()}</ol>`
+        : `<ol>${renderChildren()}</ol>`
+    }
     case "listItem":
       return `<li>${renderChildren()}</li>`
-    case "codeBlock":
-      return `<pre><code>${renderInline(node.content, false, options)}</code></pre>`
+    case "codeBlock": {
+      const lang = typeof node.attrs.language === "string" ? node.attrs.language : ""
+      const codeOpen = lang !== "" ? `<code class="language-${escapeHTMLAttr(lang)}">` : "<code>"
+      return `<pre>${codeOpen}${renderInline(node.content, false, options)}</code></pre>`
+    }
     case "horizontalRule":
       return "<hr>"
     default:
@@ -158,7 +231,38 @@ const namedEntities = new Map<string, string>([
   ["apos", "'"],
   ["lt", "<"],
   ["gt", ">"],
-  ["amp", "&"]
+  ["amp", "&"],
+  ["mdash", "\u2014"],
+  ["ndash", "\u2013"],
+  ["hellip", "\u2026"],
+  ["lsquo", "\u2018"],
+  ["rsquo", "\u2019"],
+  ["ldquo", "\u201C"],
+  ["rdquo", "\u201D"],
+  ["copy", "\u00A9"],
+  ["reg", "\u00AE"],
+  ["trade", "\u2122"],
+  ["bull", "\u2022"],
+  ["middot", "\u00B7"],
+  ["times", "\u00D7"],
+  ["divide", "\u00F7"],
+  ["plusmn", "\u00B1"],
+  ["laquo", "\u00AB"],
+  ["raquo", "\u00BB"],
+  ["sect", "\u00A7"],
+  ["para", "\u00B6"],
+  ["deg", "\u00B0"],
+  ["euro", "\u20AC"],
+  ["pound", "\u00A3"],
+  ["yen", "\u00A5"],
+  ["cent", "\u00A2"],
+  ["larr", "\u2190"],
+  ["rarr", "\u2192"],
+  ["uarr", "\u2191"],
+  ["darr", "\u2193"],
+  ["frac12", "\u00BD"],
+  ["frac14", "\u00BC"],
+  ["frac34", "\u00BE"]
 ])
 
 const decodeEntities = (value: string): string =>
@@ -277,6 +381,99 @@ const parseHtmlTree = (html: string): ReadonlyArray<HtmlNode> => {
   return root
 }
 
+/** Parses an inline CSS `style` string into a lowercase property map. */
+export const parseStyleAttr = (style: string | undefined): Map<string, string> => {
+  const map = new Map<string, string>()
+  if (style === undefined || style.trim() === "") {
+    return map
+  }
+  for (const part of style.split(";")) {
+    const colon = part.indexOf(":")
+    if (colon <= 0) {
+      continue
+    }
+    const prop = part.slice(0, colon).trim().toLowerCase()
+    const val = part.slice(colon + 1).trim()
+    if (prop !== "" && val !== "") {
+      map.set(prop, val)
+    }
+  }
+  return map
+}
+
+const matchesRule = (
+  rule: ParseHTMLRule,
+  tag: string,
+  attrs: ReadonlyMap<string, string>
+): boolean => {
+  if (rule.style !== undefined) {
+    const styles = parseStyleAttr(attrs.get("style"))
+    if (!styles.has(rule.style.toLowerCase())) {
+      return false
+    }
+    if (rule.tag === undefined) {
+      return true
+    }
+  }
+  if (rule.tag === undefined) {
+    return false
+  }
+  const selector = rule.tag.trim()
+  const bracket = selector.indexOf("[")
+  if (bracket === -1) {
+    return selector.toLowerCase() === tag
+  }
+  const tagPart = selector.slice(0, bracket).trim().toLowerCase()
+  if (tagPart !== "" && tagPart !== tag) {
+    return false
+  }
+  const attrPattern = /\[\s*([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\s*\]/g
+  for (const match of selector.slice(bracket).matchAll(attrPattern)) {
+    const attrName = match[1]?.toLowerCase()
+    if (attrName === undefined) {
+      continue
+    }
+    if (!attrs.has(attrName)) {
+      return false
+    }
+    const expected = match[2] ?? match[3] ?? match[4]
+    if (expected !== undefined && attrs.get(attrName) !== expected) {
+      return false
+    }
+  }
+  return true
+}
+
+const findMatchingRule = (
+  rules: ReadonlyArray<ParseHTMLRule> | undefined,
+  kind: "mark" | "node" | "inlineNode",
+  tag: string,
+  attrs: ReadonlyMap<string, string>
+): { readonly rule: ParseHTMLRule; readonly attrs: Attrs } | undefined => {
+  if (rules === undefined || rules.length === 0) {
+    return undefined
+  }
+  for (const rule of rules) {
+    if (kind === "mark" && rule.mark === undefined) {
+      continue
+    }
+    if (kind === "node" && (rule.node === undefined || rule.inline === true)) {
+      continue
+    }
+    if (kind === "inlineNode" && (rule.node === undefined || rule.inline !== true)) {
+      continue
+    }
+    if (!matchesRule(rule, tag, attrs)) {
+      continue
+    }
+    const ruleAttrs = rule.getAttrs ? rule.getAttrs(attrs) : {}
+    if (ruleAttrs !== false) {
+      return { rule, attrs: ruleAttrs }
+    }
+  }
+  return undefined
+}
+
 const collectInline = (
   nodes: ReadonlyArray<HtmlNode>,
   marks: ReadonlyArray<Mark>,
@@ -295,13 +492,21 @@ const collectInline = (
       result.push(text("\n", marks))
       continue
     }
-    const customRule = options?.rules?.find((rule) => rule.mark !== undefined && rule.tag === tag)
-    if (customRule !== undefined && customRule.mark !== undefined) {
-      const ruleAttrs = customRule.getAttrs ? customRule.getAttrs(attrs) : {}
-      if (ruleAttrs !== false) {
-        result.push(...collectInline(children, addMark(marks, customRule.mark, ruleAttrs), options))
-        continue
-      }
+    const inlineNodeMatch = findMatchingRule(options?.rules, "inlineNode", tag, attrs)
+    if (inlineNodeMatch !== undefined && inlineNodeMatch.rule.node !== undefined) {
+      result.push(element(inlineNodeMatch.rule.node, [], inlineNodeMatch.attrs))
+      continue
+    }
+    const customMarkMatch = findMatchingRule(options?.rules, "mark", tag, attrs)
+    if (customMarkMatch !== undefined && customMarkMatch.rule.mark !== undefined) {
+      result.push(
+        ...collectInline(
+          children,
+          addMark(marks, customMarkMatch.rule.mark, customMarkMatch.attrs),
+          options
+        )
+      )
+      continue
     }
     let nextMarks = marks
     if (tag === "strong" || tag === "b") {
@@ -317,7 +522,17 @@ const collectInline = (
     } else if (tag === "a") {
       const href = attrs.get("href") ?? ""
       if (isSafeHref(href)) {
-        nextMarks = addMark(marks, "link", { href })
+        const linkAttrs: Record<string, string> = {}
+        linkAttrs.href = href
+        const target = attrs.get("target")
+        if (target !== undefined && target !== "") {
+          linkAttrs.target = target
+        }
+        const rel = attrs.get("rel")
+        if (rel !== undefined && rel !== "") {
+          linkAttrs.rel = rel
+        }
+        nextMarks = addMark(marks, "link", linkAttrs)
       }
     }
     result.push(...collectInline(children, nextMarks, options))
@@ -337,6 +552,8 @@ const plainCodeText = (nodes: ReadonlyArray<HtmlNode>): string =>
       return plainCodeText(node.el.children)
     })
     .join("")
+
+const inlineBlockTypes: ReadonlySet<string> = new Set(["paragraph", "heading", "codeBlock"])
 
 const convertBlocks = (
   nodes: ReadonlyArray<HtmlNode>,
@@ -363,25 +580,36 @@ const convertBlocks = (
       continue
     }
     const { tag, attrs, children } = node.el
-    const customRule = options?.rules?.find((rule) => rule.node !== undefined && rule.tag === tag)
-    if (customRule !== undefined && customRule.node !== undefined) {
-      const ruleAttrs = customRule.getAttrs ? customRule.getAttrs(attrs) : {}
-      if (ruleAttrs !== false) {
-        flushInline()
-        const inner = convertBlocks(children, options)
-        const content: ReadonlyArray<Node> =
-          inner.length > 0 ? inner : collectInline(children, [], options)
-        blocks.push(element(customRule.node, content, ruleAttrs))
-        continue
-      }
+    const customMatch = findMatchingRule(options?.rules, "node", tag, attrs)
+    if (customMatch !== undefined && customMatch.rule.node !== undefined) {
+      flushInline()
+      const inner = convertBlocks(children, options)
+      // A built-in textblock takes the inline content of its one paragraph, such as `<h5>`
+      // read as a paragraph; more blocks stay blocks, and the document Schema refuses them.
+      const only = inner.length === 1 ? inner[0] : undefined
+      const content: ReadonlyArray<Node> =
+        inlineBlockTypes.has(customMatch.rule.node) && only?.type === "paragraph"
+          ? only.content
+          : inner.length > 0
+            ? inner
+            : collectInline(children, [], options)
+      blocks.push(element(customMatch.rule.node, content, customMatch.attrs))
+      continue
     }
+    const textAlign = parseStyleAttr(attrs.get("style")).get("text-align")
+    const blockAttrs: Record<string, string | number> =
+      textAlign !== undefined && isSafeTextAlign(textAlign)
+        ? { textAlign: textAlign.trim().toLowerCase() }
+        : {}
     if (tag === "p") {
       flushInline()
-      blocks.push(paragraph(...collectInline(children, [], options)))
+      blocks.push(element("paragraph", collectInline(children, [], options), blockAttrs))
     } else if (/^h[1-6]$/.test(tag)) {
       flushInline()
       const level = Number(tag.slice(1))
-      blocks.push(element("heading", collectInline(children, [], options), { level }))
+      blocks.push(
+        element("heading", collectInline(children, [], options), { ...blockAttrs, level })
+      )
     } else if (tag === "blockquote") {
       flushInline()
       const inner = convertBlocks(children, options)
@@ -389,6 +617,16 @@ const convertBlocks = (
     } else if (tag === "ul" || tag === "ol") {
       flushInline()
       const listType = tag === "ul" ? "bulletList" : "orderedList"
+      const listAttrs: Record<string, number> = {}
+      if (tag === "ol") {
+        const startRaw = attrs.get("start")
+        if (startRaw !== undefined) {
+          const parsed = Number.parseInt(startRaw, 10)
+          if (Number.isInteger(parsed) && parsed !== 1) {
+            listAttrs.start = parsed
+          }
+        }
+      }
       const items: Array<ElementNode> = []
       for (const child of children) {
         if (child.kind === "el" && child.el.tag === "li") {
@@ -397,16 +635,29 @@ const convertBlocks = (
         }
       }
       if (items.length > 0) {
-        blocks.push(element(listType, items))
+        blocks.push(element(listType, items, listAttrs))
       }
     } else if (tag === "pre") {
       flushInline()
       const code = plainCodeText(children)
-      blocks.push(element("codeBlock", code === "" ? [] : [text(code)]))
+      const codeEl = children.find((c) => c.kind === "el" && c.el.tag === "code")
+      const cls = codeEl?.kind === "el" ? (codeEl.el.attrs.get("class") ?? "") : ""
+      const langMatch = /(?:^|\s)language-([^\s]+)/.exec(cls)
+      const codeAttrs: Record<string, string> =
+        langMatch?.[1] !== undefined ? { language: langMatch[1] } : {}
+      blocks.push(element("codeBlock", code === "" ? [] : [text(code)], codeAttrs))
     } else if (tag === "hr") {
       flushInline()
       blocks.push(horizontalRule())
-    } else if (tag === "div" || tag === "section" || tag === "article" || tag === "main") {
+    } else if (
+      tag === "div" ||
+      tag === "section" ||
+      tag === "article" ||
+      tag === "main" ||
+      tag === "tbody" ||
+      tag === "thead" ||
+      tag === "tfoot"
+    ) {
       flushInline()
       blocks.push(...convertBlocks(children, options))
     } else {
@@ -426,6 +677,15 @@ export const fromHTML = (
   html: string,
   options?: FromHTMLOptions
 ): Result.Result<ElementNode, Schema.SchemaError> => {
-  const blocks = convertBlocks(parseHtmlTree(html), options)
+  const sortedOptions: FromHTMLOptions | undefined =
+    options?.rules !== undefined && options.rules.length > 1
+      ? {
+          ...options,
+          rules: options.rules.toSorted(
+            (left, right) => (right.priority ?? 50) - (left.priority ?? 50)
+          )
+        }
+      : options
+  const blocks = convertBlocks(parseHtmlTree(html), sortedOptions)
   return decodeDoc(blocks.length === 0 ? emptyDoc() : doc(...blocks))
 }

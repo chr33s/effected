@@ -1,14 +1,18 @@
 import { Command, Component, UiStruct } from "effect/ui"
 import { Html, HtmlCommand, HtmlSubscription } from "effect/ui/html"
 import { Effect, Predicate, Schema } from "effect"
-import { ensureDoc, setPoint, wordBounds } from "../domain/edit.ts"
+import { ensureDoc, finishEdit, setPoint, wordBounds } from "../domain/edit.ts"
 import {
   collectTextblocks,
+  element,
   emptyDoc,
+  getNode,
   isCollapsed,
+  isElement,
   lengthOf,
   locate,
   nodesEqual,
+  replaceAt,
   selectionsEqual,
   textOf
 } from "../domain/node.ts"
@@ -22,6 +26,7 @@ import {
   getAttributes,
   isActive,
   keyAction,
+  selectedHTML,
   selectedText
 } from "../domain/runtime.ts"
 import type { Args, EditorSchema, EditorState, Extension } from "../domain/runtime.ts"
@@ -63,9 +68,24 @@ export type EditorProps = typeof EditorProps.Type
  */
 export const WriteClipboard = Command.make(
   "WriteClipboard",
-  { args: { text: Schema.String } },
-  ({ text }) =>
-    Effect.tryPromise(() => navigator.clipboard.writeText(text)).pipe(
+  { args: { text: Schema.String, html: Schema.optional(Schema.String) } },
+  ({ text, html }) =>
+    Effect.tryPromise(async () => {
+      if (
+        html !== undefined &&
+        typeof ClipboardItem !== "undefined" &&
+        typeof navigator.clipboard.write === "function"
+      ) {
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            "text/plain": new Blob([text], { type: "text/plain" }),
+            "text/html": new Blob([html], { type: "text/html" })
+          })
+        ])
+        return
+      }
+      await navigator.clipboard.writeText(text)
+    }).pipe(
       Effect.match({
         onSuccess: () => EditorMessage.SucceededWriteClipboard({ text }),
         onFailure: (error) => EditorMessage.FailedWriteClipboard({ reason: error.message })
@@ -159,6 +179,10 @@ export interface CreateEditorOptions {
   readonly nodeViews?: Readonly<Record<string, NodeViewRenderer>>
   /** Custom `effect/ui` renderers keyed by mark type (MarkViews). */
   readonly markViews?: Readonly<Record<string, MarkViewRenderer>>
+  /** Optional contextual bubble menu items shown when text is selected. */
+  readonly bubbleMenu?: ReadonlyArray<ToolbarItem>
+  /** Optional floating menu items shown when the caret is in an empty paragraph. */
+  readonly floatingMenu?: ReadonlyArray<ToolbarItem>
 }
 
 const browsing = new Set([
@@ -316,12 +340,42 @@ export const createEditor = (options: CreateEditorOptions = {}) => {
         }
         return commitEdit($, next, { dragging: false })
       },
-      PastedText: ($, { text }) => {
-        const next = attempt($.model, $.props.editable !== false, "insertText", {
-          text,
-          paste: true
-        })
+      CommittedComposition: ($, { text }) => {
+        if (text === "") {
+          return $.model
+        }
+        const next = attempt($.model, $.props.editable !== false, "insertText", { text })
         return next === null ? $.model : commitEdit($, next)
+      },
+      PastedText: ($, { text }) => {
+        const looksLikeHtml = /<[a-zA-Z][\w:-]*[\s/>]/.test(text)
+        const next = looksLikeHtml
+          ? attempt($.model, $.props.editable !== false, "insertContent", { content: text })
+          : attempt($.model, $.props.editable !== false, "insertText", { text, paste: true })
+        return next === null ? $.model : commitEdit($, next)
+      },
+      ToggledTaskItem: ($, { path }) => {
+        if ($.props.editable === false) {
+          return $.model
+        }
+        const item = getNode($.model.doc, path)
+        if (item === undefined || !isElement(item) || item.type !== "taskItem") {
+          return $.model
+        }
+        const checked = item.attrs.checked === true
+        const nextDoc = replaceAt($.model.doc, path, [
+          element("taskItem", item.content, { ...item.attrs, checked: !checked })
+        ])
+        const edit = finishEdit(nextDoc, $.model.selection, $.model.storedMarks, schema)
+        const nextState: EditorState = {
+          ...edit,
+          undo: [
+            ...$.model.undo,
+            { doc: $.model.doc, selection: $.model.selection, storedMarks: $.model.storedMarks }
+          ].slice(-schema.historyLimit),
+          redo: []
+        }
+        return commitEdit($, nextState)
       },
       PressedPoint: ($, { path, offset, shift }) =>
         commitSelection($, setPoint(editorState($.model), path, offset, shift, schema), {
@@ -388,19 +442,30 @@ export const createEditor = (options: CreateEditorOptions = {}) => {
           : commitEdit($, next).run(HtmlCommand.focus(Surface, () => Component.noop))
       },
       RequestedCopy: ($) => {
-        const text = selectedText(schema, editorState($.model))
-        return text === "" ? $.model : $.run(WriteClipboard.make({ text }))
-      },
-      RequestedCut: ($) => {
-        const text = selectedText(schema, editorState($.model))
+        const state = editorState($.model)
+        const text = selectedText(schema, state)
         if (text === "") {
           return $.model
         }
+        const html = selectedHTML(schema, state)
+        return $.run(
+          html !== undefined ? WriteClipboard.make({ text, html }) : WriteClipboard.make({ text })
+        )
+      },
+      RequestedCut: ($) => {
+        const state = editorState($.model)
+        const text = selectedText(schema, state)
+        if (text === "") {
+          return $.model
+        }
+        const html = selectedHTML(schema, state)
+        const cmd =
+          html !== undefined ? WriteClipboard.make({ text, html }) : WriteClipboard.make({ text })
         // Read-only: a cut copies. Otherwise the selection goes once the
         // clipboard holds it, so a failed write loses nothing.
         return $.props.editable === false
-          ? $.run(WriteClipboard.make({ text }))
-          : $.evolve({ pendingCut: $.model.selection }).run(WriteClipboard.make({ text }))
+          ? $.run(cmd)
+          : $.evolve({ pendingCut: $.model.selection }).run(cmd)
       },
       SucceededWriteClipboard: ($, { text }) => {
         const copied = $.emit(EditorEvents.Copied({ text }))
@@ -430,6 +495,25 @@ export const createEditor = (options: CreateEditorOptions = {}) => {
       const placeholder = h.props.placeholder ?? ""
       const ariaLabel = h.props.ariaLabel ?? "Editor"
       const renderToolbar = toolbarGroups !== false && h.props.showToolbar !== false
+      const showBubble =
+        options.bubbleMenu !== undefined &&
+        options.bubbleMenu.length > 0 &&
+        editable &&
+        model.focused &&
+        !isCollapsed(state.selection)
+      const headBlock = locate(
+        collectTextblocks(model.doc, schema.isTextblock),
+        model.selection.head
+      )
+      const showFloating =
+        options.floatingMenu !== undefined &&
+        options.floatingMenu.length > 0 &&
+        editable &&
+        model.focused &&
+        isCollapsed(state.selection) &&
+        headBlock !== undefined &&
+        headBlock.block.node.type === "paragraph" &&
+        lengthOf(headBlock.block.node.content) === 0
 
       return h.div
         .class(classPrefix, model.focused && "is-focused", !editable && "is-readonly")
@@ -439,6 +523,7 @@ export const createEditor = (options: CreateEditorOptions = {}) => {
                 .class(`${classPrefix}-toolbar`)
                 .attr("role", "toolbar")
                 .attr("aria-label", "Formatting")
+                .attr("aria-orientation", "horizontal")
                 .children(
                   ...toolbarGroups.map((group, index) =>
                     h.div
@@ -551,7 +636,39 @@ export const createEditor = (options: CreateEditorOptions = {}) => {
                 nodeViews: options.nodeViews,
                 markViews: options.markViews
               })
-            )
+            ),
+          editable
+            ? h.textarea
+                .class(`${classPrefix}-ime-bridge`)
+                .attr("aria-hidden", "true")
+                .attr("tabindex", "-1")
+                .value("")
+                .on("compositionend", ({ value }) =>
+                  value === "" ? undefined : EditorMessage.CommittedComposition({ text: value })
+                )
+            : undefined,
+          showBubble
+            ? h.div
+                .class(`${classPrefix}-bubble-menu`)
+                .attr("role", "toolbar")
+                .attr("aria-label", "Selection formatting")
+                .children(
+                  ...(options.bubbleMenu ?? []).map((tool) =>
+                    toolButton(h, schema, state, editable, tool, classPrefix)
+                  )
+                )
+            : undefined,
+          showFloating
+            ? h.div
+                .class(`${classPrefix}-floating-menu`)
+                .attr("role", "toolbar")
+                .attr("aria-label", "Insert block")
+                .children(
+                  ...(options.floatingMenu ?? []).map((tool) =>
+                    toolButton(h, schema, state, editable, tool, classPrefix)
+                  )
+                )
+            : undefined
         )
     }
   })

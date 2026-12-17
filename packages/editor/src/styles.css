@@ -249,3 +249,109 @@ code.effected-editor-mark {
     animation: none;
   }
 }
+
+.effected-editor-highlight {
+  background: #fef08a;
+  border-radius: 2px;
+  padding: 0 2px;
+}
+
+.effected-editor-mention {
+  display: inline-block;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--editor-selection-bg);
+  color: var(--editor-accent);
+  font-weight: 500;
+}
+
+.effected-editor-task-list {
+  list-style: none;
+  padding-left: 0.25rem;
+}
+
+.effected-editor-task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.effected-editor-task-item[data-checked="true"] > .effected-editor-task-content {
+  text-decoration: line-through;
+  opacity: 0.7;
+}
+
+.effected-editor-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+}
+
+.effected-editor-table th,
+.effected-editor-table td {
+  border: 1px solid var(--editor-border);
+  padding: 0.4rem 0.6rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.effected-editor-table th {
+  font-weight: 600;
+  background: var(--editor-toolbar-bg);
+}
+
+.effected-editor-image {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 0.5rem 0;
+  border-radius: 4px;
+}
+
+.effected-editor-details {
+  border: 1px solid var(--editor-border);
+  border-radius: 6px;
+  padding: 0.5rem 0.75rem;
+  margin: 0.5rem 0;
+}
+
+.effected-editor-details-summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.effected-editor-bubble-menu,
+.effected-editor-floating-menu {
+  display: flex;
+  gap: 0.25rem;
+  padding: 0.25rem 0.5rem;
+  border-top: 1px solid var(--editor-border);
+  background: var(--editor-toolbar-bg);
+}
+
+.effected-editor .has-focus {
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px var(--editor-accent);
+}
+
+.effected-editor .is-invisible-space::after {
+  content: "·";
+  opacity: 0.35;
+}
+
+.effected-editor .is-invisible-break {
+  opacity: 0.35;
+  user-select: none;
+}
+
+.effected-editor-ime-bridge {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

@@ -13,6 +13,7 @@ const KeyFields = {
 
 export const EditorMessage = UiSchema.TaggedEnum({
   PressedKey: KeyFields,
+  CommittedComposition: { text: Schema.String },
   PastedText: { text: Schema.String },
   // Pointer events on a character, a block's tail or the space below the
   // last block, at the text position they stand for.
@@ -21,6 +22,7 @@ export const EditorMessage = UiSchema.TaggedEnum({
   DoubleClickedChar: PositionSchema.fields,
   DoubleClickedBlockTail: { path: PathSchema },
   PressedNode: { path: PathSchema },
+  ToggledTaskItem: { path: PathSchema },
   // The document's `pointerup` and `pointercancel`, heard while dragging.
   ReleasedPointer: {},
   CancelledPointer: {},

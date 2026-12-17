@@ -6,16 +6,19 @@ import {
   Node,
   StarterKit,
   buildSchema,
+  createStarterKit,
   createState,
   decodeDoc,
   dispatch,
   doc,
   editOutcome,
   element,
+  encodeDoc,
   fromHTML,
   fromJSON,
   heading,
   headingLevel,
+  mark,
   paragraph,
   plainText,
   text,
@@ -259,5 +262,127 @@ describe("extension options and order", () => {
     // Configuring an extension later doesn't move it.
     const Reconfigured = First.configure({})
     assert.equal(written([Reconfigured, Second]), "2")
+  })
+})
+
+describe("hard break", () => {
+  const json = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "a" },
+          { type: "hardBreak" },
+          { type: "text", text: "b", marks: [{ type: "bold" }] },
+          { type: "hardBreak", marks: [{ type: "bold" }] },
+          { type: "text", text: "c", marks: [{ type: "bold" }] },
+          { type: "hardBreak" }
+        ]
+      },
+      { type: "heading", attrs: { level: 2 }, content: [{ type: "hardBreak" }] },
+      { type: "codeBlock", content: [{ type: "text", text: "x\ny" }] }
+    ]
+  }
+
+  it("decodes Tiptap hardBreak nodes as line breaks in the text around them", () => {
+    const bold = [mark("bold")]
+    assert.deepEqual(
+      decoded(json),
+      doc(
+        paragraph(text("a\n"), text("b\nc", bold), text("\n")),
+        heading(2, text("\n")),
+        element("codeBlock", [text("x\ny")])
+      )
+    )
+  })
+
+  it("encodes line breaks back to the same Tiptap JSON", () => {
+    assert.deepEqual(Result.getOrThrow(encodeDoc(decoded(json))), json)
+    assert.deepEqual(Result.getOrThrow(fromJSON(json)), decoded(json))
+  })
+
+  it("reads and writes <br> in HTML", () => {
+    const parsed = Result.getOrThrow(fromHTML("<p>a<br>b</p>"))
+    assert.deepEqual(Result.getOrThrow(encodeDoc(parsed)), {
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [{ type: "text", text: "a" }, { type: "hardBreak" }, { type: "text", text: "b" }]
+        }
+      ]
+    })
+    assert.equal(toHTML(decoded(json)).split("\n")[0], "<p>a<br><strong>b<br>c</strong><br></p>")
+  })
+
+  it("inserts one with Shift-Enter", () => {
+    const state = createState(doc(paragraph(text("ab"))), {
+      selection: { anchor: { path: [0], offset: 1 }, head: { path: [0], offset: 1 } },
+      schema
+    })
+    const next = dispatch(schema, state, "insertHardBreak")
+    assert.ok(next !== null)
+    assert.deepEqual(Result.getOrThrow(encodeDoc(next.doc)).content?.[0], {
+      type: "paragraph",
+      content: [{ type: "text", text: "a" }, { type: "hardBreak" }, { type: "text", text: "b" }]
+    })
+  })
+})
+
+describe("heading levels", () => {
+  const limited = buildSchema(createStarterKit({ heading: { levels: [1, 2, 3] } }))
+  const at = (block: ElementNode, offset: number) =>
+    createState(doc(block), {
+      selection: { anchor: { path: [0], offset }, head: { path: [0], offset } },
+      schema: limited
+    })
+  const typed = (context: typeof limited, marker: string) =>
+    dispatch(
+      context,
+      createState(doc(paragraph(text(marker))), {
+        selection: {
+          anchor: { path: [0], offset: marker.length },
+          head: { path: [0], offset: marker.length }
+        },
+        schema: context
+      }),
+      "insertText",
+      { text: " " }
+    )?.doc
+
+  it("refuses the commands of other levels", () => {
+    const state = at(paragraph(text("x")), 0)
+    assert.equal(dispatch(limited, state, "toggleHeading", { level: 4 }), null)
+    assert.equal(dispatch(limited, state, "setHeading", { level: "5" }), null)
+    assert.deepEqual(
+      dispatch(limited, state, "toggleHeading", { level: 3 })?.doc,
+      doc(heading(3, text("x")))
+    )
+  })
+
+  it("has a shortcut and an input rule for each level only", () => {
+    const levels = limited.shortcuts
+      .filter((shortcut) => shortcut.command === "toggleHeading")
+      .map((shortcut) => shortcut.args.level)
+    assert.deepEqual(
+      levels.toSorted((left, right) => Number(left) - Number(right)),
+      [1, 2, 3]
+    )
+    assert.deepEqual(typed(limited, "##"), doc(heading(2)))
+    assert.deepEqual(typed(limited, "####"), doc(paragraph(text("#### "))))
+  })
+
+  it("parses pasted headings of other levels as paragraphs", () => {
+    const parsed = Result.getOrThrow(fromHTML("<h2>a</h2><h5>b</h5>", limited.parseHTMLOptions))
+    assert.deepEqual(parsed, doc(heading(2, text("a")), paragraph(text("b"))))
+  })
+
+  it("leaves the # rules out with headings, and with input rules", () => {
+    const headless = buildSchema(createStarterKit({ heading: false }))
+    assert.deepEqual(typed(headless, "#"), doc(paragraph(text("# "))))
+    const ruleless = buildSchema(createStarterKit({ inputRules: false }))
+    assert.deepEqual(typed(ruleless, "#"), doc(paragraph(text("# "))))
+    assert.deepEqual(typed(schema, "###"), doc(heading(3)))
   })
 })
