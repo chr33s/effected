@@ -22,7 +22,7 @@ const fields = {
  * @category errors
  * @since 0.1.0
  */
-export class BadRequest extends Schema.TaggedError<BadRequest>(
+export class BadRequest extends Schema.TaggedError<BadRequest, { readonly brand: unique symbol }>(
   "@chr33s/effected-graphql/GraphQLApiError/BadRequest"
 )("BadRequest", fields, { httpApiStatus: 400 }) {}
 
@@ -33,9 +33,12 @@ export class BadRequest extends Schema.TaggedError<BadRequest>(
  * @category errors
  * @since 0.1.0
  */
-export class Unauthenticated extends Schema.TaggedError<Unauthenticated>(
-  "@chr33s/effected-graphql/GraphQLApiError/Unauthenticated"
-)("Unauthenticated", fields, { httpApiStatus: 401 }) {}
+export class Unauthenticated extends Schema.TaggedError<
+  Unauthenticated,
+  { readonly brand: unique symbol }
+>("@chr33s/effected-graphql/GraphQLApiError/Unauthenticated")("Unauthenticated", fields, {
+  httpApiStatus: 401
+}) {}
 
 /**
  * The request is not allowed. `extensions.code` is `FORBIDDEN`, status `403`.
@@ -43,7 +46,7 @@ export class Unauthenticated extends Schema.TaggedError<Unauthenticated>(
  * @category errors
  * @since 0.1.0
  */
-export class Forbidden extends Schema.TaggedError<Forbidden>(
+export class Forbidden extends Schema.TaggedError<Forbidden, { readonly brand: unique symbol }>(
   "@chr33s/effected-graphql/GraphQLApiError/Forbidden"
 )("Forbidden", fields, { httpApiStatus: 403 }) {}
 
@@ -53,7 +56,7 @@ export class Forbidden extends Schema.TaggedError<Forbidden>(
  * @category errors
  * @since 0.1.0
  */
-export class NotFound extends Schema.TaggedError<NotFound>(
+export class NotFound extends Schema.TaggedError<NotFound, { readonly brand: unique symbol }>(
   "@chr33s/effected-graphql/GraphQLApiError/NotFound"
 )("NotFound", fields, { httpApiStatus: 404 }) {}
 
@@ -64,9 +67,12 @@ export class NotFound extends Schema.TaggedError<NotFound>(
  * @category errors
  * @since 0.1.0
  */
-export class InternalServerError extends Schema.TaggedError<InternalServerError>(
-  "@chr33s/effected-graphql/GraphQLApiError/InternalServerError"
-)("InternalServerError", fields, { httpApiStatus: 500 }) {}
+export class InternalServerError extends Schema.TaggedError<
+  InternalServerError,
+  { readonly brand: unique symbol }
+>("@chr33s/effected-graphql/GraphQLApiError/InternalServerError")("InternalServerError", fields, {
+  httpApiStatus: 500
+}) {}
 
 /**
  * Any built-in error.

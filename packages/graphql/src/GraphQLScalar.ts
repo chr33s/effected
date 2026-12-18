@@ -66,7 +66,7 @@ export const make = <S extends Schema.Top>(
  * @category schemas
  * @since 0.1.0
  */
-export const Int = make("Int", Schema.Number.check(Schema.isInt32()))
+export const Int = make("Int", Schema.Finite.check(Schema.isInt32()))
 
 /**
  * The built-in `ID` scalar, decoded as a string.

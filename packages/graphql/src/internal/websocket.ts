@@ -121,15 +121,15 @@ const runOperation = (
     })
     yield* updateState(connection, (state) => withoutOperation(state, id))
   }).pipe(
-    Effect.catchCause((cause) =>
-      Cause.hasInterruptsOnly(cause)
-        ? Effect.failCause(cause)
-        : Effect.logError("GraphQL operation failed", cause).pipe(
-            Effect.andThen(
-              connection.send({ id, type: "error", payload: [{ message: "Unexpected error." }] })
-            ),
-            Effect.andThen(updateState(connection, (state) => withoutOperation(state, id)))
-          )
+    Effect.catchCauseIf(
+      (cause) => !Cause.hasInterruptsOnly(cause),
+      (cause) =>
+        Effect.logError("GraphQL operation failed", cause).pipe(
+          Effect.andThen(
+            connection.send({ id, type: "error", payload: [{ message: "Unexpected error." }] })
+          ),
+          Effect.andThen(updateState(connection, (state) => withoutOperation(state, id)))
+        )
     )
   )
 

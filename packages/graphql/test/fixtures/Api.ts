@@ -32,13 +32,13 @@ export const DateTime = GraphQLScalar.make("DateTime", Schema.DateTimeUtcFromStr
 
 export const Role = Schema.Literals(["ADMIN", "MEMBER"]).annotate({ identifier: "Role" })
 
-export class Post extends Schema.Class<Post>("Post")({
+export class Post extends Schema.Class<Post, { readonly brand: unique symbol }>("Post")({
   id: GraphQLScalar.ID,
   authorId: Schema.String,
   title: Schema.String
 }) {}
 
-export class User extends Schema.Class<User>("User")({
+export class User extends Schema.Class<User, { readonly brand: unique symbol }>("User")({
   id: GraphQLScalar.ID,
   name: Schema.String.annotate({ description: "Display name" }),
   role: Role,
@@ -54,7 +54,10 @@ export const CreateUserInput = Schema.Struct({
   age: Schema.optional(GraphQLScalar.Int)
 }).annotate({ identifier: "CreateUserInput" })
 
-export class UserNotFound extends Schema.TaggedError<UserNotFound>()("UserNotFound", {
+export class UserNotFound extends Schema.TaggedError<
+  UserNotFound,
+  { readonly brand: unique symbol }
+>()("UserNotFound", {
   id: Schema.String,
   message: Schema.String
 }) {}
@@ -212,7 +215,7 @@ export class Users extends Context.Service<
       )
 
       return Users.of({
-        all: Effect.sync(() => users),
+        all: Effect.succeed(users),
         create: (input) =>
           Effect.gen(function* () {
             const user = new User({

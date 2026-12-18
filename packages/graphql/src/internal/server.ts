@@ -118,7 +118,7 @@ const isArgumentsError = (u: unknown): u is ArgumentsError =>
 const isBuiltIn = Schema.is(AnyError)
 const isJsonObject = Schema.is(Schema.Record(Schema.String, Schema.Json))
 const isJson = Schema.is(Schema.Json)
-const isHttpApiStatus = Schema.is(Schema.Struct({ httpApiStatus: Schema.Number }))
+const isHttpApiStatus = Schema.is(Schema.Struct({ httpApiStatus: Schema.Int }))
 
 /** The HTTP status of an exposed error, for responses without data. */
 const statuses = new WeakMap<Error, number>()
@@ -753,6 +753,7 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
         const context = yield* Effect.context<never>()
         // Event streams outlive this effect, so they are aborted when the
         // stream ends rather than with the fiber.
+        // @effect-diagnostics-next-line abortControllerInEffect:off -- event streams outlive the fiber
         const controller = new AbortController()
         const stream = (
           first: ReadonlyArray<unknown>,
@@ -809,17 +810,17 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
     }).pipe(
       // `run` never fails: a defect, such as a failing persisted document
       // store, is a masked error response.
-      Effect.catchCause((cause) =>
-        Cause.hasInterruptsOnly(cause)
-          ? Effect.failCause(cause)
-          : Effect.map(mapError(cause, []), (error) =>
-              Response.Result({
-                result: { errors: [error.toJSON()] },
-                status: 500,
-                wellFormed: true,
-                executed: false
-              })
-            )
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterruptsOnly(cause),
+        (cause) =>
+          Effect.map(mapError(cause, []), (error) =>
+            Response.Result({
+              result: { errors: [error.toJSON()] },
+              status: 500,
+              wellFormed: true,
+              executed: false
+            })
+          )
       )
     )
 

@@ -121,7 +121,7 @@ const isBetweenCheck = Schema.is(
     annotations: Schema.Struct({
       representation: Schema.Struct({
         id: Schema.Literal("effect/schema/isBetween"),
-        payload: Schema.Struct({ minimum: Schema.Number, maximum: Schema.Number })
+        payload: Schema.Struct({ minimum: Schema.Finite, maximum: Schema.Finite })
       })
     })
   })
