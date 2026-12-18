@@ -1,6 +1,6 @@
 /** Tiptap-compatible document transforms built on the core edit primitives. */
 
-import { Result } from "effect"
+import { Number, Result } from "effect"
 import {
   deleteBackward,
   deleteForward,
@@ -254,7 +254,8 @@ export const deleteNode = (state: Edit, type: BlockType, context: EditContext): 
   }
   const nextDoc = removeBranch(state.doc, targetPath, context)
   const nextBlocks = collectTextblocks(nextDoc, context.isTextblock)
-  const fallback = nextBlocks[Math.max(0, Math.min(here.index, nextBlocks.length - 1))]
+  const fallback =
+    nextBlocks[Number.clamp(here.index, { minimum: 0, maximum: nextBlocks.length - 1 })]
   return finishEdit(
     nextDoc,
     fallback === undefined ? caret([0], 0) : caret(fallback.path, 0),

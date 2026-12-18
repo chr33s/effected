@@ -12,7 +12,7 @@ SQL is analyzed during typechecking, bundling, or Node module loading and emitte
 - Effect and your SQL client on **4.2.1**. Keep one copy of `effect` so service tags match.
 - Your Effect SQL adapter and database driver, installed by your application: `@effect/sql-sqlite-node`, `@effect/sql-pg` (with `pg`), `@effect/sql-mysql2` (with `mysql2`), or `@effect/sql-d1`. Since 0.5.0 `@chr33s/effected-reylo` no longer installs them.
 - Vite **8.x** if using the Vite plugin.
-- Where `.sql` is compiled (development, CI, builds, and `register` deployments): `@chr33s/effected-reylo-tooling` **0.11.0**, which installs Reylo's native engine (`@reylosql/engine-<platform>@0.12.0`) automatically via optional dependencies.
+- Where `.sql` is compiled (development, CI, builds, and `register` deployments): `@chr33s/effected-reylo-tooling` **0.11.1**, which installs Reylo's native engine (`@reylosql/engine-<platform>@0.12.0`) automatically via optional dependencies.
 
 `@chr33s/effected-reylo` itself depends only on `effect`. The compiler host — the Node loader, the Vite and esbuild plugins, the content mapper, PGlite, and YAML — is the separate `@chr33s/effected-reylo-tooling` package; `@chr33s/effected-reylo/register`, `@chr33s/effected-reylo/vite`, `@chr33s/effected-reylo/esbuild`, and the `@chr33s/effected-reylo` content mapper forward to it, and name it when it is missing. Generated queries never load it. Generated queries also run on [Cloudflare Workers](#cloudflare-workers). See [SPEC.md](SPEC.md) for the full contract.
 
@@ -22,7 +22,7 @@ Install the package and the matching Effect client in a Node.js 24+ project:
 
 ```sh
 npm install @chr33s/effected-reylo effect@4.2.0 @effect/platform-node@4.2.0 @effect/sql-sqlite-node@4.2.0
-npm install -D @chr33s/effected-reylo-tooling@0.11.0
+npm install -D @chr33s/effected-reylo-tooling@0.11.1
 ```
 
 A deployment that only runs bundled output needs the first line alone; `node --import @chr33s/effected-reylo/register` in production also needs the tooling and engine at runtime, so install them as dependencies there.

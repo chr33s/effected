@@ -101,17 +101,27 @@ export const HardBreakSchema = Schema.Struct({
 /** A hard break as Tiptap JSON writes it, `marks` left out when empty. */
 export type JSONHardBreakNode = typeof HardBreakSchema.Encoded
 
-const sameMarks = (left: ReadonlyArray<Mark>, right: ReadonlyArray<Mark>): boolean =>
-  left.length === right.length &&
-  left.every((mark, index) => {
-    const other = right[index]
-    return (
-      other !== undefined &&
-      mark.type === other.type &&
-      Object.keys(mark.attrs).length === Object.keys(other.attrs).length &&
-      Object.entries(mark.attrs).every(([key, value]) => other.attrs[key] === value)
-    )
-  })
+export const attrsEqual = (left: Attrs, right: Attrs): boolean => {
+  if (left === right) {
+    return true
+  }
+  const leftKeys = Object.keys(left)
+  const rightKeys = Object.keys(right)
+  return leftKeys.length === rightKeys.length && leftKeys.every((key) => left[key] === right[key])
+}
+
+export const marksEqual = (left: ReadonlyArray<Mark>, right: ReadonlyArray<Mark>): boolean => {
+  if (left === right) {
+    return true
+  }
+  return (
+    left.length === right.length &&
+    left.every((item, index) => {
+      const other = right[index]
+      return other !== undefined && item.type === other.type && attrsEqual(item.attrs, other.attrs)
+    })
+  )
+}
 
 type HardBreakNode = typeof HardBreakSchema.Type
 type InlineInputNode = TextNode | HardBreakNode | ElementNode
@@ -142,7 +152,7 @@ const foldInline = (nodes: ReadonlyArray<InlineInputNode>): ReadonlyArray<Node> 
       last !== undefined &&
       isInlineText(last) &&
       (isBreak || joinNext) &&
-      sameMarks(last.marks, piece.marks)
+      marksEqual(last.marks, piece.marks)
     ) {
       folded[folded.length - 1] = { ...last, text: last.text + piece.text }
     } else {

@@ -1,4 +1,4 @@
-import { Data, Match } from "effect"
+import { Data, Match, Number as Num } from "effect"
 import { closestCenter } from "./collision.ts"
 import type { CollisionDetection, DroppableContainer } from "./collision.ts"
 import {
@@ -230,7 +230,7 @@ export function reorderMultiple<T>(
     return reorder(items, unique[0] ?? fromIndex, overIndex)
   }
 
-  const clampedOver = Math.min(items.length - 1, Math.max(0, overIndex))
+  const clampedOver = Num.clamp(overIndex, { minimum: 0, maximum: items.length - 1 })
   const selectedSet = new Set(unique)
   const selected: Array<T> = []
   const remaining: Array<T> = []
@@ -274,7 +274,7 @@ export function overFromDelta(
     return 0
   }
   if (stride <= 0) {
-    return Math.min(count - 1, Math.max(0, from))
+    return Num.clamp(from, { minimum: 0, maximum: count - 1 })
   }
   const over = from + Math.round(delta / stride)
   if (over < 0) {
@@ -628,7 +628,7 @@ export function step<T>(
       return hold(items, drag)
     }
     const maxIndex = Math.max(0, items.length - 1)
-    const over = Math.min(maxIndex, Math.max(0, rawOver))
+    const over = Num.clamp(rawOver, { minimum: 0, maximum: maxIndex })
     if (over === drag.over) {
       return hold(items, drag)
     }

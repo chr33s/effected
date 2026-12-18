@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/effected-i18n",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Native i18n for Effect and effect/ui: fbtee-compatible strings, catalogs and tooling, no React",
   "license": "MIT",
   "repository": {

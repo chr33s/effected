@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/effected-dnd",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Sortable drag-and-drop built on Effect and effect/ui",
   "license": "MIT",
   "repository": {

@@ -1,3 +1,4 @@
+import { Order } from "effect"
 import {
   containsPoint,
   distanceBetween,
@@ -63,8 +64,11 @@ export function filterAccepting(
   )
 }
 
-const sortAscending = (a: Collision, b: Collision): number => a.value - b.value
-const sortDescending = (a: Collision, b: Collision): number => b.value - a.value
+const sortAscending: Order.Order<Collision> = Order.mapInput(
+  Order.Number,
+  (c: Collision) => c.value
+)
+const sortDescending: Order.Order<Collision> = Order.flip(sortAscending)
 
 /** Matches containers by shortest Euclidean distance between centers. */
 export const closestCenter: CollisionDetection = ({

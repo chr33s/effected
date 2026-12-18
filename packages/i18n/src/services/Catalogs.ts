@@ -1,4 +1,4 @@
-import { Context, Deferred, Effect, Exit, Layer, Option, Schema } from "effect"
+import { Cache, Context, Duration, Effect, Exit, Layer, Option, Schema } from "effect"
 import {
   Catalog,
   CatalogError,
@@ -67,7 +67,6 @@ const make = (
   fetch: (spelling: string, locale: LocaleTag) => Effect.Effect<Schema.Json, CatalogError>
 ) =>
   Effect.gen(function* () {
-    const scope = yield* Effect.scope
     // Each locale and the spelling the source uses for it (a file name, a key).
     const spellings = new Map<LocaleTag, string>()
     for (const spelling of offered) {
@@ -76,36 +75,22 @@ const make = (
         spellings.set(locale, spelling)
       }
     }
-    // Loads in flight or done, so concurrent callers share one fetch. A failed
-    // load is dropped so the next call retries. Forked into the Layer's scope,
-    // so an interrupted caller doesn't cancel it for the others.
-    const loads = new Map<LocaleTag, Deferred.Deferred<Catalog, CatalogError>>()
-    const start = (locale: LocaleTag, spelling: string) => {
-      const deferred = Deferred.makeUnsafe<Catalog, CatalogError>()
-      loads.set(locale, deferred)
-      return fetch(spelling, locale).pipe(
-        Effect.flatMap((input) => decodeCatalogFile(locale, input)),
-        Effect.onExit((exit) => {
-          if (Exit.isFailure(exit)) {
-            loads.delete(locale)
-          }
-          return Deferred.done(deferred, exit)
-        }),
-        Effect.forkIn(scope, { startImmediately: true }),
-        Effect.andThen(Deferred.await(deferred))
-      )
-    }
+    // Concurrent callers share one fetch per locale; a failed load isn't kept,
+    // so the next call retries. If every caller is interrupted, the load is too.
+    const cache = yield* Cache.makeWith(
+      (locale: LocaleTag) =>
+        fetch(spellings.get(locale) ?? locale, locale).pipe(
+          Effect.flatMap((input) => decodeCatalogFile(locale, input))
+        ),
+      {
+        capacity: Math.max(1, spellings.size),
+        timeToLive: (exit) => (Exit.isFailure(exit) ? Duration.zero : Duration.infinity)
+      }
+    )
     const load = (locale: LocaleTag): Effect.Effect<Catalog, CatalogError> =>
-      Effect.suspend(() => {
-        const inFlight = loads.get(locale)
-        if (inFlight !== undefined) {
-          return Deferred.await(inFlight)
-        }
-        const spelling = spellings.get(locale)
-        return spelling === undefined
-          ? Effect.fail(new CatalogError({ locale, reason: new NotFound() }))
-          : start(locale, spelling)
-      })
+      spellings.has(locale)
+        ? Cache.get(cache, locale)
+        : Effect.fail(new CatalogError({ locale, reason: new NotFound() }))
     return Catalogs.of({ available: [...spellings.keys()], load })
   })
 

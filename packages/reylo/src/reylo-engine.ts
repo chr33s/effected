@@ -9,8 +9,9 @@ import { createRequire } from "node:module"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import type { SQLInputValue } from "node:sqlite"
 import { fileURLToPath } from "node:url"
-import { Predicate } from "effect"
+import { Option, Predicate, Schema } from "effect"
 import type { Capabilities, EngineType, JsonSchema, SortKey } from "./reylo-types.ts"
+import { sqlLocation } from "./sql-request.ts"
 
 export type { Capabilities, EngineType, JsonSchema, JsonValue, SortKey } from "./reylo-types.ts"
 
@@ -275,6 +276,15 @@ type Failure =
     }
 
 type Reply = (Replies[Op] | Failure | { readonly status: string }) & { readonly id?: number }
+
+/** A JSON line with a string `status`; other fields are kept and checked by `complete()` per op. */
+const decodeReply = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.StructWithRest(Schema.Struct({ status: Schema.String }), [
+      Schema.Record(Schema.String, Schema.Unknown)
+    ])
+  )
+)
 
 const UNREACHABLE = Symbol.for("reylo.unreachable")
 const NOT_MYSQL = Symbol.for("reylo.not-mysql")
@@ -782,27 +792,10 @@ class Channel {
   }
 
   #answer(line: string): void {
-    let reply: Reply
-
-    try {
-      const parsed: unknown = JSON.parse(line)
-
-      if (
-        !Predicate.isObject(parsed) ||
-        !Predicate.hasProperty(parsed, "status") ||
-        !Predicate.isString(parsed.status)
-      ) {
-        throw new Error()
-      }
-
-      // SAFETY: `parsed` is an object with a string `status`, validated by `complete()` per op.
-      reply = parsed as Reply
-    } catch {
-      reply = {
-        status: "error",
-        message: `the engine wrote a line that is no answer: ${quoted(line, 120)}`
-      }
-    }
+    const reply: Reply = Option.getOrElse(decodeReply(line), () => ({
+      status: "error",
+      message: `the engine wrote a line that is no answer: ${quoted(line, 120)}`
+    }))
 
     const id = reply.id ?? this.#pending.keys().next().value
     const done = id === undefined ? undefined : this.#pending.get(id)
@@ -856,19 +849,10 @@ function callSync(binary: string, dialect: Dialect, request: string): Reply {
 
   const line = (run.stdout ?? "").trim().split("\n").at(-1) ?? ""
 
-  try {
-    const parsed: unknown = JSON.parse(line)
+  const reply = decodeReply(line)
 
-    if (
-      Predicate.isObject(parsed) &&
-      Predicate.hasProperty(parsed, "status") &&
-      Predicate.isString(parsed.status)
-    ) {
-      // SAFETY: `parsed` is an object with a string `status`, validated by `complete()` per op.
-      return parsed as Reply
-    }
-  } catch {
-    // Fall through to stderr error message.
+  if (Option.isSome(reply)) {
+    return reply.value
   }
 
   const said = (run.stderr ?? "").trim().split("\n").slice(-3).join("\n")
@@ -1301,11 +1285,11 @@ export function readEnvFile(path: string): Map<string, string> {
   return out
 }
 
-/** `line:column` of a UTF-8 byte offset into `text`. */
+/** `line:column`, from 1, of a UTF-8 byte offset into `text`. */
 function place(text: string, offset: number): string {
-  const lines = Buffer.from(text, "utf8").subarray(0, offset).toString("utf8").split("\n")
+  const { line, column } = sqlLocation(text, offset)
 
-  return `${lines.length}:${(lines.at(-1)?.length ?? 0) + 1}`
+  return `${line}:${column + 1}`
 }
 
 const TYPES_KEY = /^types[ \t]*:/mu

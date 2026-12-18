@@ -3,8 +3,8 @@
  * All text offsets count Unicode code points rather than UTF-16 code units.
  */
 
-import { Option, Predicate, Schema } from "effect"
-import { HeadingLevelInputSchema } from "./schema.ts"
+import { Number, Option, Predicate, Schema } from "effect"
+import { HeadingLevelInputSchema, attrsEqual, marksEqual } from "./schema.ts"
 import type {
   AttrValue,
   Attrs,
@@ -162,28 +162,6 @@ export const codeBlock = (...content: ReadonlyArray<Node>): ElementNode =>
   element("codeBlock", content)
 
 export const horizontalRule = (): ElementNode => element("horizontalRule")
-
-export const attrsEqual = (left: Attrs, right: Attrs): boolean => {
-  if (left === right) {
-    return true
-  }
-  const leftKeys = Object.keys(left)
-  const rightKeys = Object.keys(right)
-  return leftKeys.length === rightKeys.length && leftKeys.every((key) => left[key] === right[key])
-}
-
-export const marksEqual = (left: ReadonlyArray<Mark>, right: ReadonlyArray<Mark>): boolean => {
-  if (left === right) {
-    return true
-  }
-  return (
-    left.length === right.length &&
-    left.every((item, index) => {
-      const other = right[index]
-      return other !== undefined && item.type === other.type && attrsEqual(item.attrs, other.attrs)
-    })
-  )
-}
 
 export const storedMarksEqual = (
   left: ReadonlyArray<Mark> | null,
@@ -477,7 +455,7 @@ export const insertInlineNode = (
   inlineNode: ElementNode
 ): ReadonlyArray<Node> => {
   const atoms = atomsOf(content)
-  const pos = Math.max(0, Math.min(offset, atoms.length))
+  const pos = Number.clamp(offset, { minimum: 0, maximum: atoms.length })
   const inlines: Array<{ readonly offset: number; readonly node: ElementNode }> = []
   let cursor = 0
   let placed = false
@@ -612,7 +590,7 @@ export const locate = (
     return undefined
   }
   const length = lengthOf(block.node.content)
-  return { index, block, offset: Math.max(0, Math.min(position.offset, length)) }
+  return { index, block, offset: Number.clamp(position.offset, { minimum: 0, maximum: length }) }
 }
 
 export const selectionBounds = (

@@ -1,3 +1,4 @@
+import { Number as Num } from "effect"
 import { reorder } from "./drag.ts"
 import type { DataMap, TreeItem } from "./schema.ts"
 
@@ -183,7 +184,7 @@ export function getProjection(
   const minDepth = nextItem !== undefined ? nextItem.depth : 0
   const dragDepth = indentationWidth > 0 ? Math.round(dragOffsetX / indentationWidth) : 0
   const projectedDepth = activeItem.depth + dragDepth
-  const depth = Math.min(maxDepth, Math.max(minDepth, projectedDepth))
+  const depth = Num.clamp(projectedDepth, { minimum: minDepth, maximum: maxDepth })
 
   let parentId: string | null = null
   if (depth > 0 && previousItem !== undefined) {

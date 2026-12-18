@@ -6,7 +6,7 @@
  * `LocaleTag`s are valid, so `Intl.Locale` never throws on them; raw strings
  * are decoded only in `canonicalLocale` and `negotiateLocale`.
  */
-import { Option, Schema } from "effect"
+import { Array as Arr, Option, Order, Schema } from "effect"
 import { DefaultSourceLocale, LocaleTag } from "../domain/schema.ts"
 import { BoundedCache } from "./cache.ts"
 
@@ -141,14 +141,15 @@ export function negotiateLocale<const Fallback>(
     const likelyRegion = new Intl.Locale(wanted.language).maximize().region
     const score = (region: string | undefined) =>
       region === wanted.region ? 2 : region === likelyRegion ? 1 : 0
-    const [sibling] = options
-      .flatMap((name) => {
+    const [sibling] = Arr.sort(
+      options.flatMap((name) => {
         const locale = new Intl.Locale(name).maximize()
         return locale.language === wanted.language && locale.script === wanted.script
           ? [{ name, rank: score(locale.region) }]
           : []
-      })
-      .sort((a, b) => b.rank - a.rank || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      }),
+      bySiblingRank
+    )
     if (sibling !== undefined) {
       return sibling.name
     }
@@ -161,7 +162,7 @@ export function parseAcceptLanguage(header: string | null | undefined): Readonly
   if (!header) {
     return []
   }
-  return header
+  const weighted = header
     .split(",")
     .slice(0, 32)
     .map((part) => {
@@ -170,6 +171,17 @@ export function parseAcceptLanguage(header: string | null | undefined): Readonly
       return { tag: tag.trim(), q: q === undefined ? 1 : Number(q.slice(2)) || 0 }
     })
     .filter(({ tag, q }) => tag !== "" && tag !== "*" && q > 0)
-    .sort((a, b) => b.q - a.q)
-    .map(({ tag }) => tag)
+  return Arr.sort(weighted, byQuality).map(({ tag }) => tag)
 }
+
+/** Highest rank first, then by name in code-unit order. */
+type Sibling = { readonly name: string; readonly rank: number }
+const bySiblingRank: Order.Order<Sibling> = Order.combine(
+  Order.flip(Order.mapInput(Order.Number, (x: Sibling) => x.rank)),
+  Order.mapInput(Order.String, (x: Sibling) => x.name)
+)
+
+/** Highest quality first; equal weights keep header order (the sort is stable). */
+const byQuality: Order.Order<{ readonly q: number }> = Order.flip(
+  Order.mapInput(Order.Number, (x: { readonly q: number }) => x.q)
+)

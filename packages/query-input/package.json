@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/effected-query-input",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Structured search input with typed query parsing, built on Effect and effect/ui",
   "license": "MIT",
   "repository": {

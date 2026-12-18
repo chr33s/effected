@@ -3,7 +3,7 @@
  *
  * @since 0.1.0
  */
-import { Schema } from "effect"
+import { Array, Number, Schema } from "effect"
 import { defaultSyntax, fieldsByKey } from "./syntax.ts"
 import type { QueryField, QuerySyntax } from "./syntax.ts"
 import { isKeyword, quote, tokenize, unquote } from "./tokens.ts"
@@ -158,18 +158,6 @@ const contextAt = (tokens: ReadonlyArray<QueryToken>, text: string, caret: numbe
   }
 }
 
-const uniqueBy = <A>(items: ReadonlyArray<A>, key: (item: A) => string): ReadonlyArray<A> => {
-  const seen = new Set<string>()
-  return items.filter((item) => {
-    const k = key(item)
-    if (seen.has(k)) {
-      return false
-    }
-    seen.add(k)
-    return true
-  })
-}
-
 const rank = (partial: string, ...candidates: ReadonlyArray<string | undefined>): number => {
   const needle = partial.toLowerCase()
   if (needle === "") {
@@ -212,7 +200,7 @@ const byRank = <A extends { readonly rank: number }>(items: ReadonlyArray<A>): R
 export const suggest = (input: SuggestInput): ReadonlyArray<QuerySuggestion> => {
   const syntax = input.syntax ?? defaultSyntax
   const { text } = input
-  const caret = Math.max(0, Math.min(input.caret, text.length))
+  const caret = Number.clamp(input.caret, { minimum: 0, maximum: text.length })
   const context = contextAt(input.tokens ?? tokenize(text, syntax), text, caret)
 
   const make = (
@@ -290,7 +278,7 @@ export const suggest = (input: SuggestInput): ReadonlyArray<QuerySuggestion> => 
       }
       const { partial, from, to } = context
       return byRank(
-        uniqueBy(field.options ?? [], (option) => option.value).map((option) => ({
+        Array.dedupeWith(field.options ?? [], (a, b) => a.value === b.value).map((option) => ({
           option,
           rank: rank(partial, option.label, option.value)
         }))

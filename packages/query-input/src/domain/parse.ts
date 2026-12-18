@@ -296,7 +296,7 @@ const shape = (node: QueryNode | null): string =>
       })
 
 const fail = (message: string): never => {
-  throw new QueryPrintError(message)
+  throw new QueryPrintError({ message })
 }
 
 const isGroup = (node: QueryNode): boolean =>
@@ -309,9 +309,15 @@ const isGroup = (node: QueryNode): boolean =>
  * @since 0.1.0
  * @category errors
  */
-export class QueryPrintError extends Error {
-  override readonly name = "QueryPrintError"
-}
+export class QueryPrintError extends Schema.TaggedError<
+  QueryPrintError,
+  { readonly brand: unique symbol }
+>()("@chr33s/effected-query-input/QueryPrintError", {
+  message: Schema.String
+}) {}
+
+const isQueryPrintError = (error: unknown): error is QueryPrintError =>
+  Predicate.isTagged(error, "@chr33s/effected-query-input/QueryPrintError")
 
 /**
  * Prints a tree as query text that parses back to the same tree, spans
@@ -335,7 +341,9 @@ export const printQuery = (node: QueryNode | null, syntax: QuerySyntax = default
   const delimiters = delimitersOf(syntax)
   const group = (inner: string) => {
     if (delimiters === null) {
-      throw new QueryPrintError("The tree needs a group, and the syntax has no delimiters")
+      throw new QueryPrintError({
+        message: "The tree needs a group, and the syntax has no delimiters"
+      })
     }
     return `${delimiters.open}${inner}${delimiters.close}`
   }
@@ -411,21 +419,27 @@ export const QueryFromString = (options: QueryOptions = {}) =>
       encode: SchemaGetter.transformEffect((node: QueryNode | null, parseOptions) => {
         const invalid = (message: string) =>
           Effect.fail(new SchemaIssue.InvalidValue({ message }, node, parseOptions))
-        let text: string
-        try {
-          text = printQuery(node, options.syntax)
-        } catch (error) {
-          return invalid(error instanceof QueryPrintError ? error.message : String(error))
-        }
-        // Encoding must decode back: a value of the wrong type for its
-        // field, or an unknown keyword, would not.
-        const reparsed = parseQuery(text, options)
-        if (reparsed.issues.length > 0) {
-          return invalid(reparsed.issues.map(formatIssue).join("; "))
-        }
-        return shape(reparsed.ast) === shape(node)
-          ? Effect.succeed(text)
-          : invalid(`"${text}" doesn't decode to the same query`)
+        return Effect.try({
+          try: () => printQuery(node, options.syntax),
+          catch: (error) =>
+            new SchemaIssue.InvalidValue(
+              { message: isQueryPrintError(error) ? error.message : String(error) },
+              node,
+              parseOptions
+            )
+        }).pipe(
+          Effect.flatMap((text) => {
+            // Encoding must decode back: a value of the wrong type for its
+            // field, or an unknown keyword, would not.
+            const reparsed = parseQuery(text, options)
+            if (reparsed.issues.length > 0) {
+              return invalid(reparsed.issues.map(formatIssue).join("; "))
+            }
+            return shape(reparsed.ast) === shape(node)
+              ? Effect.succeed(text)
+              : invalid(`"${text}" doesn't decode to the same query`)
+          })
+        )
       })
     })
   )

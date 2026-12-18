@@ -453,7 +453,7 @@ const renderWorker = (
     body: `${comments.join("\n")}\n${code}`,
     code,
     durableObjects: classes.map(([className]) => className),
-    dependsOn: [...dependsOn].sort()
+    dependsOn: Arr.sort(dependsOn, Order.String)
   }
   return rendered
 }
@@ -665,7 +665,7 @@ export const lockDirectories = Effect.fn("effected-cf/lockDirectories")(function
         })
       }
     })
-  for (const directory of [...new Set(directories)].sort()) {
+  for (const directory of Arr.sort(new Set(directories), Order.String)) {
     const folder = path.join(resolveIn(path, cwd, directory), ".cloudflare")
     const file = path.join(folder, "effected-cf.lock")
     // Folders the lock creates, deepest first, to remove again if they are left empty.

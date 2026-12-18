@@ -1,4 +1,16 @@
-import { Clock, Context, DateTime, Duration, Effect, Option, Random, Schema } from "effect"
+import {
+  Array as Arr,
+  Clock,
+  Context,
+  DateTime,
+  Duration,
+  Effect,
+  Option,
+  Order,
+  Random,
+  Schema
+} from "effect"
+import { Hex } from "effect/encoding"
 import { apiError } from "./client.ts"
 import { InvalidInput, Io, Malformed, StateError, StateLocked } from "./errors.ts"
 import type { StateConflict } from "./errors.ts"
@@ -111,10 +123,7 @@ export const emptySnapshot: StateSnapshot = { resources: [], version: undefined 
 
 export const sortResources = (
   resources: ReadonlyArray<StateResource>
-): ReadonlyArray<StateResource> =>
-  [...resources].sort((left, right) =>
-    `${left.kind}:${left.logicalName}`.localeCompare(`${right.kind}:${right.logicalName}`)
-  )
+): ReadonlyArray<StateResource> => Arr.sort(resources, Order.mapInput(Order.String, resourceKey))
 
 const formatTime = (millis: number): string =>
   Option.match(DateTime.make(millis), {
@@ -161,7 +170,7 @@ export const checkTtl = (ttlMs: number): Effect.Effect<void, InvalidInput> =>
 /** From `Random`, so a seed makes it repeatable. */
 export const randomId = Effect.forEach(Array.from({ length: 16 }), () =>
   Random.nextIntBetween(0, 255)
-).pipe(Effect.map((bytes) => bytes.map((byte) => byte.toString(16).padStart(2, "0")).join("")))
+).pipe(Effect.map((bytes) => Hex.encode(Uint8Array.from(bytes))))
 
 export const now = Clock.currentTimeMillis
 

@@ -1,4 +1,16 @@
-import { Context, Duration, Effect, FileSystem, Layer, Option, Path, Schema, Stream } from "effect"
+import {
+  Array as Arr,
+  Context,
+  Duration,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Order,
+  Path,
+  Schema,
+  Stream
+} from "effect"
 import type { Redacted } from "effect"
 import { Digest } from "effect/crypto"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
@@ -169,9 +181,14 @@ const makeCli = Effect.fnUntraced(function* (options?: DeployerCliOptions) {
 
   /** Every file under the Build Output, as `<worker>/...`, sorted. */
   const listOutput = (root: string) =>
-    fs
-      .readDirectory(root, { recursive: true })
-      .pipe(Effect.map((names) => names.map((name) => name.split(path.sep).join("/")).sort()))
+    fs.readDirectory(root, { recursive: true }).pipe(
+      Effect.map((names) =>
+        Arr.sort(
+          names.map((name) => name.split(path.sep).join("/")),
+          Order.String
+        )
+      )
+    )
 
   /**
    * Hashes each file's path and contents under `.cloudflare/output/v1/workers`, where each

@@ -1,3 +1,4 @@
+import { Number as Num } from "effect"
 import type { Axis, Point, Rect } from "./schema.ts"
 
 export interface AutoScrollOptions {
@@ -88,7 +89,10 @@ export function computeAutoScroll(
         maxSpeed,
         acceleration
       ) * frameScale
-    const nextLeft = Math.min(maxScrollLeft, Math.max(0, container.scrollLeft + rawX))
+    const nextLeft = Num.clamp(container.scrollLeft + rawX, {
+      minimum: 0,
+      maximum: maxScrollLeft
+    })
     dx = nextLeft - container.scrollLeft
   }
 
@@ -103,7 +107,7 @@ export function computeAutoScroll(
         maxSpeed,
         acceleration
       ) * frameScale
-    const nextTop = Math.min(maxScrollTop, Math.max(0, container.scrollTop + rawY))
+    const nextTop = Num.clamp(container.scrollTop + rawY, { minimum: 0, maximum: maxScrollTop })
     dy = nextTop - container.scrollTop
   }
 
@@ -121,7 +125,10 @@ export function computeVirtualWindow(
     return { startIndex: 0, endIndex: 0, offsetTop: 0, totalHeight: 0 }
   }
   const totalHeight = totalCount * itemHeight
-  const clampedScroll = Math.max(0, Math.min(scrollTop, Math.max(0, totalHeight - viewportHeight)))
+  const clampedScroll = Num.clamp(scrollTop, {
+    minimum: 0,
+    maximum: Math.max(0, totalHeight - viewportHeight)
+  })
   const rawStart = Math.floor(clampedScroll / itemHeight)
   const visibleCount = Math.ceil(viewportHeight / itemHeight)
   const startIndex = Math.max(0, rawStart - overscan)

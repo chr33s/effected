@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.11.1 — 2026-12-18
+
+### Changed
+
+- The runtime's cell and cache-key encoding uses `Hex` and `Base64` from `effect/encoding` instead of hand-written helpers. Output is unchanged.
+- Engine replies are decoded with one shared `Schema` decoder instead of two hand-written `JSON.parse` checks.
+- esbuild and engine diagnostics share the `sqlLocation` helper for line and column.
+
 ## 0.11.0 — 2026-12-15
 
 ### Breaking

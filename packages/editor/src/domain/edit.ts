@@ -3,7 +3,7 @@
  * document and selection, or `null` when the command does not apply.
  */
 
-import { Match, Result, Schema } from "effect"
+import { Match, Number as Num, Result, Schema } from "effect"
 import {
   addMark,
   atomsOf,
@@ -94,7 +94,7 @@ const isWordChar = (char: string | undefined): boolean =>
 /** Returns the `[start, end]` code point offsets of the word at `offset`. */
 export const wordBounds = (value: string, offset: number): readonly [number, number] => {
   const chars = codePoints(value)
-  const index = Math.max(0, Math.min(offset, Math.max(0, chars.length - 1)))
+  const index = Num.clamp(offset, { minimum: 0, maximum: Math.max(0, chars.length - 1) })
   if (!isWordChar(chars[index])) {
     return [offset, offset]
   }
@@ -111,7 +111,7 @@ export const wordBounds = (value: string, offset: number): readonly [number, num
 
 const prevWordOffset = (value: string, offset: number): number => {
   const chars = codePoints(value)
-  let index = Math.max(0, Math.min(offset, chars.length))
+  let index = Num.clamp(offset, { minimum: 0, maximum: chars.length })
   while (index > 0 && !isWordChar(chars[index - 1])) {
     index -= 1
   }
@@ -123,7 +123,7 @@ const prevWordOffset = (value: string, offset: number): number => {
 
 const nextWordOffset = (value: string, offset: number): number => {
   const chars = codePoints(value)
-  let index = Math.max(0, Math.min(offset, chars.length))
+  let index = Num.clamp(offset, { minimum: 0, maximum: chars.length })
   while (index < chars.length && !isWordChar(chars[index])) {
     index += 1
   }

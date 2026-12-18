@@ -2,15 +2,13 @@ import type { Plugin } from "esbuild"
 import { Effect, FileSystem } from "effect"
 import { emitModule, releaseAnalysis } from "./emit.ts"
 import { host } from "./host.ts"
-import { redactSecrets } from "./sql-request.ts"
+import { redactSecrets, sqlLocation } from "./sql-request.ts"
 
 /** Line and column, from 1, of a UTF-8 byte offset. */
 function place(text: string, bytes: number): string {
-  const before = Buffer.from(text, "utf8").subarray(0, Math.max(0, bytes)).toString("utf8")
-  const line = before.split("\n").length
-  const column = before.length - before.lastIndexOf("\n")
+  const { line, column } = sqlLocation(text, bytes)
 
-  return `${line}:${column}`
+  return `${line}:${column + 1}`
 }
 
 const load = Effect.fn("Esbuild.load")(function* (path: string) {

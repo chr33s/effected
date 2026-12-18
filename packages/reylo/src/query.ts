@@ -13,6 +13,7 @@ import {
   Schema,
   Stream
 } from "effect"
+import { Base64, Hex } from "effect/encoding"
 import * as SqlClient from "effect/sql/SqlClient"
 import type { SqlError } from "effect/sql/SqlError"
 import type * as Statement from "effect/sql/Statement"
@@ -855,11 +856,11 @@ function cellText(value: DriverValue): string {
   }
 
   if (Predicate.isUint8Array(value)) {
-    return hex(value)
+    return Hex.encode(value)
   }
 
   if (value instanceof ArrayBuffer) {
-    return hex(new Uint8Array(value))
+    return Hex.encode(new Uint8Array(value))
   }
 
   return JSON.stringify(value)
@@ -956,11 +957,11 @@ function cacheValue(value: DriverValue): CacheValue {
   }
 
   if (Predicate.isUint8Array(value)) {
-    return { tag: "bytes", value: base64(value) }
+    return { tag: "bytes", value: Base64.encode(value) }
   }
 
   if (value instanceof ArrayBuffer) {
-    return { tag: "bytes", value: base64(new Uint8Array(value)) }
+    return { tag: "bytes", value: Base64.encode(new Uint8Array(value)) }
   }
 
   if (Predicate.isDate(value)) {
@@ -980,22 +981,4 @@ function cacheValue(value: DriverValue): CacheValue {
   }
 
   return value
-}
-
-// Byte text without `Buffer`, so the runtime loads on Workers without `nodejs_compat`.
-const HEX = Array.from({ length: 256 }, (_, byte) => byte.toString(16).padStart(2, "0"))
-
-function hex(bytes: Uint8Array): string {
-  return Array.from(bytes, (byte) => HEX[byte] ?? "").join("")
-}
-
-function base64(bytes: Uint8Array): string {
-  let binary = ""
-
-  // Chunked so a large blob does not overflow the argument limit.
-  for (let index = 0; index < bytes.length; index += 0x80_00) {
-    binary += String.fromCharCode(...bytes.subarray(index, index + 0x80_00))
-  }
-
-  return btoa(binary)
 }

@@ -1,4 +1,4 @@
-import { Data } from "effect"
+import { Data, Number as Num } from "effect"
 import { acceptsPayload, closestCenter } from "./collision.ts"
 import type { ActiveDescriptor, CollisionDetection, DroppableContainer } from "./collision.ts"
 import { translateRect } from "./geometry.ts"
@@ -176,7 +176,10 @@ export function moveBetweenContainers(
   }
 
   if (fromContainerId === toContainerId) {
-    const clampedTo = Math.min(sourceContainer.items.length - 1, Math.max(0, toIndex))
+    const clampedTo = Num.clamp(toIndex, {
+      minimum: 0,
+      maximum: sourceContainer.items.length - 1
+    })
     if (clampedTo === fromIndex) {
       return containers
     }
@@ -189,7 +192,7 @@ export function moveBetweenContainers(
   const nextSourceItems = sourceContainer.items.slice()
   nextSourceItems.splice(fromIndex, 1)
   const nextTargetItems = targetContainer.items.slice()
-  const clampedTarget = Math.min(nextTargetItems.length, Math.max(0, toIndex))
+  const clampedTarget = Num.clamp(toIndex, { minimum: 0, maximum: nextTargetItems.length })
   nextTargetItems.splice(clampedTarget, 0, item)
 
   return containers.map((c) => {
@@ -659,7 +662,7 @@ export function stepContainers(
               target.id === drag.sourceContainerId
                 ? Math.max(0, target.items.length - 1)
                 : target.items.length
-            nextIndex = Math.min(maxIdx, Math.max(0, nextIndex))
+            nextIndex = Num.clamp(nextIndex, { minimum: 0, maximum: maxIdx })
           }
         }
       } else if (event.deltaY !== 0) {
@@ -669,7 +672,7 @@ export function stepContainers(
             currentContainer.id === drag.sourceContainerId
               ? Math.max(0, currentContainer.items.length - 1)
               : currentContainer.items.length
-          nextIndex = Math.min(maxIdx, Math.max(0, nextIndex + event.deltaY))
+          nextIndex = Num.clamp(nextIndex + event.deltaY, { minimum: 0, maximum: maxIdx })
         }
       }
 

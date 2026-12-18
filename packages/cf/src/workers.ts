@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Option, Schema } from "effect"
+import { Array as Arr, Context, Effect, Layer, Option, Order, Schema } from "effect"
 import { CloudflareClient, notFound, request } from "./client.ts"
 import type { RequestOptions } from "./client.ts"
 import { UnexpectedResponse, workerFailed } from "./errors.ts"
@@ -125,7 +125,9 @@ const makeWorkerScripts = Effect.gen(function* () {
       }
       return byScript
     })
-    return new Map([...found].map(([script, names]) => [script, [...names].sort()] as const))
+    return new Map(
+      [...found].map(([script, names]) => [script, Arr.sort(names, Order.String)] as const)
+    )
   })
 
   const service: WorkerScriptsApi = { live, remove, classes }

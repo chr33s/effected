@@ -7,7 +7,7 @@
  * TableOfContents, Placeholder, and InvisibleCharacters.
  */
 
-import { Effect, Schema } from "effect"
+import { Effect, RegExp as Re, Schema } from "effect"
 import { insertContent, updateAttributes, resetAttributes, deleteNode } from "../domain/commands.ts"
 import { consumeMarker, finishEdit, setMark, toggleMark, unsetMark } from "../domain/edit.ts"
 import type { InputRule } from "../domain/edit.ts"
@@ -1188,7 +1188,7 @@ export const findSuggestionMatch = (
     return null
   }
   const before = sliceChars(textOf(here.block.node.content), 0, here.offset)
-  const escaped = options.char.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)
+  const escaped = Re.escape(options.char)
   const pattern =
     options.allowSpaces === true
       ? new RegExp(`(?:^|\\s)(${escaped}([^${escaped}]*))$`)
