@@ -1,0 +1,40 @@
+{
+  "name": "@chr33s/effected-aws",
+  "version": "0.1.0",
+  "description": "AWS Signature Version 4 for Effect's HttpClient: sign and presign requests, or wrap a client that signs every request. An Effect port of aws4fetch.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chr33s/effected.git",
+    "directory": "packages/aws"
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./src/*": "./src/*"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/**/*.test.ts"
+  },
+  "devDependencies": {
+    "effect": "^4.2.1"
+  },
+  "peerDependencies": {
+    "effect": "^4.2.1"
+  }
+}
