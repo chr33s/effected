@@ -12,6 +12,7 @@ A collection of [Effect](https://effect.website) packages and tools.
 | [`@chr33s/effected-editor`](packages/editor/README.md)               | Rich text editor for `effect/ui` with Schema-validated documents          |
 | [`@chr33s/effected-graphql`](packages/graphql/README.md)             | Schema-first GraphQL server for Effect over HTTP, SSE, and WebSockets     |
 | [`@chr33s/effected-i18n`](packages/i18n/README.md)                   | Native fbtee-compatible i18n for Effect and `effect/ui`                   |
+| [`@chr33s/effected-jsonc`](packages/jsonc/README.md)                 | JSONC scanner, parser, AST, formatter, editor, and Effect Schema codecs   |
 | [`@chr33s/effected-query-input`](packages/query-input/README.md)     | Structured search input and typed query parser/SQL compiler               |
 | [`@chr33s/effected-reylo`](packages/reylo/README.md)                 | Import `.sql` files as typed Effect queries (SQLite, Postgres, MySQL)     |
 | [`@chr33s/effected-reylo-tooling`](packages/reylo/tooling/README.md) | Compiler host and bundler plugins for `@chr33s/effected-reylo`            |
