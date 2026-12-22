@@ -252,7 +252,7 @@ describe("codegen and schema mapping", () => {
     assert.equal(mysqlUnsigned.ok, true)
     assert.equal(printSchema(mysqlUnsigned.schema), "MysqlUnsignedBigInt")
 
-    const decoded = Schema.decodeUnknownSync(MysqlUnsignedBigInt)("10000000000000000000")
+    const decoded = Schema.decodeSync(MysqlUnsignedBigInt)("10000000000000000000")
     assert.equal(decoded, 10_000_000_000_000_000_000n)
   })
 

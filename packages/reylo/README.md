@@ -7,11 +7,11 @@ SQL is analyzed during typechecking, bundling, or Node module loading and emitte
 ## Requirements & install
 
 - Node.js 24+, `effect` 4.2.x, your Effect SQL adapter (`@effect/sql-sqlite-node`, `@effect/sql-pg`, `@effect/sql-mysql2`, or `@effect/sql-d1`), and Vite 8.x (if used).
-- `@chr33s/effected-reylo-tooling` **0.11.1** wherever `.sql` files are compiled (dev, CI, builds, or `register` deployments). It installs the native Reylo engine (`@reylosql/engine-<platform>@0.12.0`) via optional dependencies.
+- `@chr33s/effected-reylo-tooling` **0.12.0** wherever `.sql` files are compiled (dev, CI, builds, or `register` deployments). It installs the native Reylo engine (`@reylosql/engine-<platform>@0.13.0`) via optional dependencies.
 
 ```sh
 npm install @chr33s/effected-reylo effect @effect/platform-node @effect/sql-sqlite-node
-npm install -D @chr33s/effected-reylo-tooling@0.11.1
+npm install -D @chr33s/effected-reylo-tooling@0.12.0
 ```
 
 ## Quick start (SQLite)

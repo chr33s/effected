@@ -263,7 +263,7 @@ function schemaDdl(database: DatabaseSync): Array<string> {
 /** What the D1 proxy child process sends: `ready`, then one `explain` answer per request. */
 const ProxyMessage = Schema.Struct({
   kind: Schema.optionalKey(Schema.String),
-  id: Schema.optionalKey(Schema.Number),
+  id: Schema.optionalKey(Schema.Finite),
   d1: Schema.optionalKey(Schema.Boolean),
   error: Schema.optionalKey(Schema.String)
 })

@@ -1,3 +1,5 @@
+// REAL storage deliberately admits infinities and NaN.
+// @effect-diagnostics schemaNumber:off
 import { Predicate, Schema, SchemaGetter } from "effect"
 
 /** Signed 64-bit bounds; values outside are rejected before a statement runs. */

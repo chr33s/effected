@@ -703,7 +703,7 @@ const StoredEntry = Schema.fromJsonString(
     dialect: Schema.Literals(["postgres", "sqlite", "mysql"]),
     schema: Schema.String,
     analysis: Schema.Record(Schema.String, Schema.Unknown),
-    at: Schema.optionalKey(Schema.Number)
+    at: Schema.optionalKey(Schema.Finite)
   })
 )
 

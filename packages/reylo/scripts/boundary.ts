@@ -62,6 +62,8 @@ export const HOST = [
   "rpc.ts",
   "host.ts",
   "loader.ts",
+  "loader-protocol.ts",
+  "loader-worker.ts",
   "register.ts",
   "esbuild.ts",
   "rolldown.ts",
@@ -83,7 +85,7 @@ const neutral = new Set<string>([...NEUTRAL, ...ADAPTERS])
 export const internal: esbuild.Plugin = {
   name: "external-internal",
   setup(build) {
-    build.onResolve({ filter: /^\.\/(?:host|runtime|vite-owner)\.ts$/ }, (args) => ({
+    build.onResolve({ filter: /^\.\/(?:host|loader|runtime|vite-owner)\.ts$/ }, (args) => ({
       path: args.path.replace(/\.ts$/, ".js"),
       external: true
     }))

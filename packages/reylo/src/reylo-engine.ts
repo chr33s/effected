@@ -27,7 +27,7 @@ export {
 export type Dialect = "postgres" | "sqlite" | "mysql"
 
 /** The native engine release; @chr33s/effected-reylo-tooling pins every `@reylosql/engine-*` package to it. */
-export const ENGINE_VERSION = "0.12.0"
+export const ENGINE_VERSION = "0.13.0"
 
 /** The platform packages, by `<platform>-<arch>`, with `-musl` on musl Linux. */
 export const PLATFORM_PACKAGES = {

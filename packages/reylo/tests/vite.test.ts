@@ -210,7 +210,8 @@ describe("vite integration", { concurrency: 1 }, () => {
         "dist/vite.d.ts",
         "dist/host.js",
         "dist/vite-owner.js",
-        "dist/loader.js"
+        "dist/loader.js",
+        "dist/loader-worker.js"
       ]) {
         assert.equal(toolingPaths.has(path), true, `${path} missing from the tooling pack`)
       }
@@ -1520,7 +1521,7 @@ plugin.default()
 function locationOf(error: Error): { line: number; column: number } | undefined {
   const parsed = Schema.decodeUnknownOption(
     Schema.Struct({
-      loc: Schema.Struct({ line: Schema.Number, column: Schema.Number })
+      loc: Schema.Struct({ line: Schema.Finite, column: Schema.Finite })
     })
   )(error)
 

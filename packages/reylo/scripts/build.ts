@@ -50,6 +50,7 @@ await esbuild.build({
     mapper: "src/mapper.ts",
     register: "src/register.ts",
     loader: "src/loader.ts",
+    "loader-worker": "src/loader-worker.ts",
     rolldown: "src/rolldown.ts",
     rollup: "src/rollup.ts",
     vite: "src/vite.ts"

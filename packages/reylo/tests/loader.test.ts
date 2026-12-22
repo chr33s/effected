@@ -32,6 +32,13 @@ it("uses Node resolution for escaped SQL URLs, package exports, and extensionles
       "sql-fixture/read.sql"
     ]
 
+    // A preload that imports `.sql` itself must not run again in the compiler's worker.
+    writeFileSync(
+      join(project.dir, "preload.mjs"),
+      `await import(${JSON.stringify(pathToFileURL(query).href)})`
+    )
+    writeFileSync(join(project.dir, "broken.sql"), "select missing from numbers")
+
     writeFileSync(
       join(project.dir, "entry"),
       `
@@ -42,12 +49,21 @@ it("uses Node resolution for escaped SQL URLs, package exports, and extensionles
         assert.ok(module.Input)
         assert.ok(module.Row)
       }
+      await assert.rejects(import("./broken.sql"), /broken\\.sql[^]*missing/)
+      assert.ok((await import("./broken.sql").catch(() => import(${JSON.stringify(imports[0])}))).Row)
     `
     )
 
     const result = spawnSync(
       process.execPath,
-      ["--import", "@chr33s/effected-reylo/register", "entry"],
+      [
+        "--throw-deprecation",
+        "--import",
+        "@chr33s/effected-reylo/register",
+        "--import",
+        "./preload.mjs",
+        "entry"
+      ],
       {
         cwd: project.dir,
         encoding: "utf8",
@@ -56,6 +72,7 @@ it("uses Node resolution for escaped SQL URLs, package exports, and extensionles
     )
 
     assert.equal(result.status, 0, result.stderr)
+    assert.doesNotMatch(result.stderr, /DEP0205/)
   } finally {
     await project.cleanup()
   }
@@ -84,7 +101,7 @@ it("names @chr33s/effected-reylo-tooling when the compiler is not installed", as
     )
 
     assert.notEqual(result.status, 0)
-    assert.match(result.stderr, /npm install -D @chr33s\/effected-reylo-tooling@0\.11\.1/)
+    assert.match(result.stderr, /npm install -D @chr33s\/effected-reylo-tooling@0\.12\.0/)
   } finally {
     await project.cleanup()
   }

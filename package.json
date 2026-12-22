@@ -20,14 +20,14 @@
   },
   "devDependencies": {
     "@chr33s/effected-anti-slop": "*",
-    "@cloudflare/oxlint-config": "0.2.0",
-    "@effect/tsgo": "0.76.2",
-    "@types/node": "^26.6.11",
-    "oxfmt": "^0.82.0",
-    "oxlint": "1.97.0",
-    "oxlint-tsgolint": "7.0.2009",
-    "tsrs": "^7.1.0-rc.2",
-    "typescript": "^7.0.2"
+    "@cloudflare/oxlint-config": "0.3.0",
+    "@effect/tsgo": "0.79.0",
+    "@types/node": "^26.6.12",
+    "oxfmt": "^0.84.0",
+    "oxlint": "1.98.0",
+    "oxlint-tsgolint": "7.1.2000",
+    "tsrs": "^7.1.0",
+    "typescript": "^7.1.2"
   },
   "overrides": {
     "vite-8-0-0": {
@@ -36,7 +36,7 @@
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
-    "workerd@1.20261208.1": true,
+    "workerd@1.20261217.1": true,
     "fsevents@2.3.3": true
   }
 }

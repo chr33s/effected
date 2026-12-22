@@ -660,7 +660,7 @@ it("pages tuple cursors through checked text parameters without accepting raw ti
     await database.exec(
       "create table items (id integer primary key); insert into items values (1), (2)"
     )
-    const Page = Schema.Struct({ cursor: Schema.String, id: Schema.Number })
+    const Page = Schema.Struct({ cursor: Schema.String, id: Schema.Finite })
 
     const run = async (cursor: string) => {
       const output = await Effect.runPromise(

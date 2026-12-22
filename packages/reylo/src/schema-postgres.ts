@@ -3,7 +3,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { messages as pgMessages, PGlite } from "@electric-sql/pglite"
 import type { Extension, Extensions } from "@electric-sql/pglite"
-import { Effect, Exit, Option, Predicate, Schema } from "effect"
+import { Effect, Option, Predicate, Schema } from "effect"
 import type { Scope } from "effect"
 import { splitSql } from "./split-sql.ts"
 import { sqlTokens } from "./sql-tokens.ts"
@@ -108,9 +108,7 @@ const openWithRoles = (
       const close = Effect.promise(() => database.close()).pipe(Effect.ignore)
 
       // A failed or interrupted attempt closes at once; a populated database closes with the caller's scope.
-      yield* restore(populate(database, texts, roles)).pipe(
-        Effect.onExit((exit) => (Exit.isFailure(exit) ? close : Effect.void))
-      )
+      yield* restore(populate(database, texts, roles)).pipe(Effect.onError(() => close))
       yield* Effect.addFinalizer(() => close)
 
       return database

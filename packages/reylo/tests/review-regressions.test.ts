@@ -1,3 +1,5 @@
+// `Real` deliberately admits infinities and NaN.
+// @effect-diagnostics schemaNumber:off
 import assert from "node:assert/strict"
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"

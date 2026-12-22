@@ -7,7 +7,7 @@ type Handler = (params: Schema.Json | undefined) => object | Promise<object>
 
 /** A JSON-RPC request (with an `id`) or notification. */
 const Message = Schema.Struct({
-  id: Schema.optionalKey(Schema.Union([Schema.Number, Schema.String, Schema.Null])),
+  id: Schema.optionalKey(Schema.Union([Schema.Finite, Schema.String, Schema.Null])),
   method: Schema.String,
   params: Schema.optionalKey(Schema.Json)
 })

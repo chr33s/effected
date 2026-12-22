@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.0 — 2026-12-22
+
+### Breaking
+
+- Reylo's native engine moves from 0.12.0 to 0.13.0 (`@reylosql/engine-<platform>@0.13.0`); an engine of another version is refused.
+
+### Changed
+
+- Postgres schema files load with `@electric-sql/pglite@0.6.4`.
+- `register` installs its `.sql` loader with `module.registerHooks()` instead of the deprecated `module.register()` (`DEP0205`). Analysis runs on a worker thread, and a `.sql` import blocks its thread until the analysis is done.
+
 ## 0.11.1 — 2026-12-18
 
 ### Changed

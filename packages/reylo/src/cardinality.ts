@@ -6,7 +6,7 @@ export class CardinalityError extends Schema.TaggedError<
   { readonly brand: unique symbol }
 >("@chr33s/effected-reylo/CardinalityError")("CardinalityError", {
   expected: Schema.Literals(["one", "maybeOne", "many", "none"]),
-  received: Schema.Number,
+  received: Schema.Finite,
   identity: Schema.String
 }) {}
 

@@ -1,3 +1,5 @@
+// `Real` deliberately admits infinities and NaN.
+// @effect-diagnostics schemaNumber:off
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import { Effect, Exit, Schema } from "effect"
