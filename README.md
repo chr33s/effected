@@ -6,6 +6,7 @@ A collection of [Effect](https://effect.website) packages and tools.
 
 | Package                                                              | Description                                                               |
 | -------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| [`@chr33s/effected-ai-gemini`](packages/ai-gemini/README.md)         | Google Gemini provider for Effect AI, over `HttpClient`                   |
 | [`@chr33s/effected-aws`](packages/aws/README.md)                     | AWS Signature Version 4 signing, presigning, and signed `HttpClient`      |
 | [`@chr33s/effected-cf`](packages/cf/README.md)                       | Effect declarations and deployer for Cloudflare Worker-platform resources |
 | [`@chr33s/effected-dnd`](packages/dnd/README.md)                     | Headless drag-and-drop and sortable components for `effect/ui`            |
