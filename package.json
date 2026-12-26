@@ -8,7 +8,7 @@
   ],
   "type": "module",
   "scripts": {
-    "build": "npm run build --workspaces --if-present",
+    "build": "node .github/scripts/build.ts",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "lint": "npm run build -w tools/anti-slop && oxlint --disable-nested-config",

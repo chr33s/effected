@@ -24,6 +24,29 @@ export interface CorsRuleParam {
   maxAgeSeconds?: number
 }
 
+export type LifecycleConditionParam =
+  | { type: "Age"; maxAge: number }
+  | { type: "Date"; date: string }
+
+/** One R2 lifecycle rule as the API takes it. Mutable, as the `cloudflare` client types it. */
+export interface LifecycleRuleParam {
+  id: string
+  enabled: boolean
+  conditions: { prefix: string }
+  abortMultipartUploadsTransition?: { condition?: { type: "Age"; maxAge: number } }
+  deleteObjectsTransition?: { condition?: LifecycleConditionParam }
+  storageClassTransitions?: Array<{
+    condition: LifecycleConditionParam
+    storageClass: "InfrequentAccess"
+  }>
+}
+
+export interface HyperdriveCachingParam {
+  readonly disabled?: boolean
+  readonly max_age?: number
+  readonly stale_while_revalidate?: number
+}
+
 export type VectorizeMetric = "cosine" | "euclidean" | "dot-product"
 
 interface VectorizeIndex {
@@ -58,6 +81,13 @@ export interface CloudflareApi {
         readonly delete: (
           bucketName: string,
           params: AccountParams,
+          options?: RequestOptions
+        ) => Settled
+      }
+      readonly lifecycle: {
+        readonly update: (
+          bucketName: string,
+          params: AccountParams & { rules?: Array<LifecycleRuleParam> },
           options?: RequestOptions
         ) => Settled
       }
@@ -146,7 +176,11 @@ export interface CloudflareApi {
   readonly hyperdrive: {
     readonly configs: {
       readonly create: (
-        params: AccountParams & { readonly name: string; readonly origin: DatabaseOrigin },
+        params: AccountParams & {
+          readonly name: string
+          readonly origin: DatabaseOrigin
+          readonly caching?: HyperdriveCachingParam
+        },
         options?: RequestOptions
       ) => Promise<{ readonly id?: string }>
       readonly list: (
@@ -155,7 +189,11 @@ export interface CloudflareApi {
       ) => AsyncIterable<{ readonly id?: string; readonly name?: string }>
       readonly update: (
         configId: string,
-        params: AccountParams & { readonly name: string; readonly origin: DatabaseOrigin },
+        params: AccountParams & {
+          readonly name: string
+          readonly origin: DatabaseOrigin
+          readonly caching?: HyperdriveCachingParam
+        },
         options?: RequestOptions
       ) => Settled
       readonly delete: (

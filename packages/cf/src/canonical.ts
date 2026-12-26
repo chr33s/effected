@@ -101,13 +101,19 @@ export const apiPropsHash = Effect.fnUntraced(function* (
   switch (resource.kind) {
     case "r2": {
       const cors = resource.props.cors ?? []
+      const lifecycle = resource.props.lifecycle ?? []
       // Without rules, the hash 0.3 wrote, so existing buckets plan no change.
-      return cors.length === 0
-        ? createdPropsHash(resource)
-        : JSON.stringify({
-            locationHint: resource.props.locationHint ?? null,
-            cors: canonicalize(cors)
-          })
+      if (cors.length === 0 && lifecycle.length === 0) {
+        return createdPropsHash(resource)
+      }
+      const hashed: MutablePropMap = { locationHint: resource.props.locationHint ?? null }
+      if (cors.length > 0) {
+        hashed["cors"] = canonicalize(cors)
+      }
+      if (lifecycle.length > 0) {
+        hashed["lifecycle"] = canonicalize(lifecycle)
+      }
+      return JSON.stringify(hashed)
     }
     case "vectorize":
       return JSON.stringify({
@@ -120,7 +126,13 @@ export const apiPropsHash = Effect.fnUntraced(function* (
       })
     case "hyperdrive": {
       const origin = declaredOrigin(declaration)
-      return JSON.stringify({ origin: origin === undefined ? null : yield* sha256(origin) })
+      const hashed: MutablePropMap = {
+        origin: origin === undefined ? null : yield* sha256(origin)
+      }
+      if (resource.props.caching !== undefined) {
+        hashed["caching"] = canonicalize(resource.props.caching)
+      }
+      return JSON.stringify(hashed)
     }
     case "d1":
     case "kv":

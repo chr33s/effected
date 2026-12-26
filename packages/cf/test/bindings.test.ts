@@ -5,7 +5,7 @@ import path from "node:path"
 import { describe, it } from "node:test"
 import { Effect, Layer, Predicate } from "effect"
 import { Cloudflare } from "../src/cloudflare.ts"
-import type { CorsRule } from "../src/cloudflare.ts"
+import type { CorsRule, LifecycleRule } from "../src/cloudflare.ts"
 import type { CloudflareApi } from "../src/client.ts"
 import { ConfigMismatch, ImmutableProp } from "../src/errors.ts"
 import { runStack } from "../src/stack.ts"
@@ -438,5 +438,347 @@ describe("config bindings", () => {
     })
     const third = await Effect.runPromise(apply(twice, "plan").pipe(Effect.flip))
     assert.equal(third._tag, "@chr33s/effected-cf/InvalidInput")
+  })
+})
+
+const retentionRule = (days: number): LifecycleRule => ({
+  id: "retention",
+  enabled: true,
+  conditions: { prefix: "" },
+  deleteObjectsTransition: { condition: { type: "Age", maxAge: days * 86_400 } }
+})
+
+describe("R2 lifecycle", () => {
+  it("puts rules on create, replaces them on change, and clears them once removed", async () => {
+    const { api, apply } = await setup()
+    const first = retentionRule(365)
+    const created = await Effect.runPromise(
+      apply(Cloudflare.R2.bucket("Evidence", { lifecycle: [first] }))
+    )
+    assert.equal(created.report.created, 1)
+    assert.deepEqual(api.lifecycle.get("shop-evidence-staging"), [first])
+
+    const again = await Effect.runPromise(
+      apply(Cloudflare.R2.bucket("Evidence", { lifecycle: [first] }))
+    )
+    assert.equal(again.report.updated, 0)
+
+    const second = retentionRule(90)
+    const updated = await Effect.runPromise(
+      apply(Cloudflare.R2.bucket("Evidence", { lifecycle: [second] }))
+    )
+    assert.equal(updated.report.updated, 1)
+    assert.deepEqual(api.lifecycle.get("shop-evidence-staging"), [second])
+
+    const cleared = await Effect.runPromise(apply(Cloudflare.R2.bucket("Evidence")))
+    assert.equal(cleared.report.updated, 1)
+    assert.equal(api.lifecycle.has("shop-evidence-staging"), false)
+
+    const quiet = await Effect.runPromise(
+      apply(Cloudflare.R2.bucket("Evidence", { lifecycle: [] }))
+    )
+    assert.equal(quiet.report.updated, 0)
+  })
+
+  it("records a created bucket whose lifecycle update failed, then puts the rules on retry", async () => {
+    let fail = true
+    const { api, apply } = await setup((client) => ({
+      ...client,
+      r2: {
+        buckets: {
+          ...client.r2.buckets,
+          lifecycle: {
+            update: (name, params, options) =>
+              fail
+                ? Promise.reject(httpError(500))
+                : client.r2.buckets.lifecycle.update(name, params, options)
+          }
+        }
+      }
+    }))
+    const declared = retentionRule(30)
+    const error = await Effect.runPromise(
+      apply(Cloudflare.R2.bucket("Evidence", { lifecycle: [declared] })).pipe(Effect.flip)
+    )
+    assert.equal(error._tag, "@chr33s/effected-cf/AccountOperationFailed")
+    assert.equal(api.buckets.has("shop-evidence-staging"), true)
+    assert.equal(api.lifecycle.has("shop-evidence-staging"), false)
+
+    fail = false
+    const repaired = await Effect.runPromise(
+      apply(Cloudflare.R2.bucket("Evidence", { lifecycle: [declared] }))
+    )
+    assert.equal(repaired.report.updated, 1)
+    assert.deepEqual(api.lifecycle.get("shop-evidence-staging"), [declared])
+  })
+
+  it("applies declared lifecycle rules when adopting a bucket and rejects invalid maxAge", async () => {
+    const { api, apply } = await setup()
+    await api.client.r2.buckets.create({ account_id: "account", name: "shop-evidence-staging" })
+    const declared = retentionRule(365)
+    await Effect.runPromise(
+      apply(Cloudflare.R2.bucket("Evidence", { adopt: true, lifecycle: [declared] }))
+    )
+    assert.deepEqual(api.lifecycle.get("shop-evidence-staging"), [declared])
+
+    const invalid = await Effect.runPromise(
+      apply(Cloudflare.R2.bucket("Bad", { lifecycle: [retentionRule(0)] }), "plan").pipe(
+        Effect.flip
+      )
+    )
+    assert.equal(invalid._tag, "@chr33s/effected-cf/ResourceRejected")
+  })
+})
+
+describe("Hyperdrive caching", () => {
+  const origin = "postgres://app:secret@db.example.com:5432/shop"
+
+  it("creates with caching settings, updates them in place, and keeps existing hashes stable", async () => {
+    const { api, apply } = await setup()
+    const created = await Effect.runPromise(
+      apply(Cloudflare.Hyperdrive.of("Db", { origin, caching: { disabled: true } }))
+    )
+    assert.equal(created.report.created, 1)
+    assert.deepEqual(api.configs.get("hyperdrive-shop-db-staging")?.caching, { disabled: true })
+
+    const again = await Effect.runPromise(
+      apply(Cloudflare.Hyperdrive.of("Db", { origin, caching: { disabled: true } }))
+    )
+    assert.equal(again.report.updated, 0)
+
+    const updated = await Effect.runPromise(
+      apply(
+        Cloudflare.Hyperdrive.of("Db", {
+          origin,
+          caching: { disabled: false, maxAge: 120, staleWhileRevalidate: 30 }
+        })
+      )
+    )
+    assert.equal(updated.report.updated, 1)
+    assert.deepEqual(api.configs.get("hyperdrive-shop-db-staging")?.caching, {
+      disabled: false,
+      max_age: 120,
+      stale_while_revalidate: 30
+    })
+
+    const reset = await Effect.runPromise(apply(Cloudflare.Hyperdrive.of("Db", { origin })))
+    assert.equal(reset.report.updated, 1)
+    assert.equal(api.configs.get("hyperdrive-shop-db-staging")?.caching, undefined)
+
+    const stable = await Effect.runPromise(
+      apply(Cloudflare.Hyperdrive.of("Db", { origin }), "plan")
+    )
+    assert.equal(stable.report.updated, 0)
+
+    const invalid = await Effect.runPromise(
+      apply(Cloudflare.Hyperdrive.of("Bad", { origin, caching: { maxAge: -1 } }), "plan").pipe(
+        Effect.flip
+      )
+    )
+    assert.equal(invalid._tag, "@chr33s/effected-cf/ResourceRejected")
+  })
+})
+
+describe("worker settings and containers", () => {
+  it("emits vars, versionMetadata, compatibilityFlags, workersDev, previewUrls, and domains", async () => {
+    const { cwd, apply } = await setup()
+    const stack = Effect.gen(function* () {
+      const version = yield* Cloudflare.VersionMetadata.of("Version")
+      const token = yield* Cloudflare.Secret.of("API_TOKEN")
+      yield* Cloudflare.Worker.of("Api", {
+        entrypoint: "./src/index.ts",
+        compatibilityFlags: ["nodejs_compat"],
+        workersDev: false,
+        previewUrls: true,
+        domains: [
+          "shop.example",
+          { hostname: "www.shop.example", production: true, previews: false }
+        ],
+        bindings: { CF_VERSION_METADATA: version },
+        vars: { ENVIRONMENT: "staging", ORIGIN: "https://staging.shop.example" },
+        secrets: [token]
+      })
+    })
+    await Effect.runPromise(apply(stack))
+    const config = await readFile(path.join(cwd, "cloudflare.config.ts"), "utf8")
+    for (const line of [
+      '    compatibilityFlags: ["nodejs_compat"],',
+      "    workersDev: false,",
+      "    previewUrls: true,",
+      '    domains: ["shop.example",{"hostname":"www.shop.example","production":true,"previews":false}],',
+      "      CF_VERSION_METADATA: bindings.versionMetadata(),",
+      '      ENVIRONMENT: bindings.text("staging"),',
+      '      ORIGIN: bindings.text("https://staging.shop.example"),',
+      "      API_TOKEN: bindings.secret(),"
+    ]) {
+      assert.equal(config.includes(`${line}\n`), true, line)
+    }
+  })
+
+  it("rejects duplicate env keys across bindings, vars, and secrets, and invalid custom domains", async () => {
+    const { apply } = await setup()
+    const varClash = Effect.gen(function* () {
+      const version = yield* Cloudflare.VersionMetadata.of("Version")
+      yield* Cloudflare.Worker.of("Api", {
+        entrypoint: "./src/index.ts",
+        bindings: { ENV: version },
+        vars: { ENV: "staging" }
+      })
+    })
+    const first = await Effect.runPromise(apply(varClash, "plan").pipe(Effect.flip))
+    assert.equal(first._tag, "@chr33s/effected-cf/InvalidInput")
+
+    const secretClash = Effect.gen(function* () {
+      const secret = yield* Cloudflare.Secret.of("ENV")
+      yield* Cloudflare.Worker.of("Api", {
+        entrypoint: "./src/index.ts",
+        vars: { ENV: "staging" },
+        secrets: [secret]
+      })
+    })
+    const second = await Effect.runPromise(apply(secretClash, "plan").pipe(Effect.flip))
+    assert.equal(second._tag, "@chr33s/effected-cf/InvalidInput")
+
+    const badDomain = Cloudflare.Worker.of("Api", {
+      entrypoint: "./src/index.ts",
+      domains: [{ hostname: "shop.example", production: false, previews: false }]
+    })
+    const third = await Effect.runPromise(apply(badDomain, "plan").pipe(Effect.flip))
+    assert.equal(third._tag, "@chr33s/effected-cf/ResourceRejected")
+  })
+
+  it("links containers to their durable object export and emits top-level containers", async () => {
+    const { cwd, apply } = await setup()
+    const stack = Effect.gen(function* () {
+      const sandbox = yield* Cloudflare.DurableObject.of("Sandbox", {
+        className: "OperatorSandbox",
+        sqlite: true
+      })
+      yield* Cloudflare.Container.of("SandboxContainer", {
+        className: "OperatorSandbox",
+        image: "./sandbox.Dockerfile",
+        maxInstances: 5,
+        instanceType: "standard-2"
+      })
+      yield* Cloudflare.Worker.of("Sandbox", {
+        entrypoint: "./src/worker.ts",
+        bindings: { SANDBOX: sandbox }
+      })
+    })
+    await Effect.runPromise(apply(stack))
+    const config = await readFile(path.join(cwd, "cloudflare.config.ts"), "utf8")
+    assert.equal(
+      config.includes(
+        '      OperatorSandbox: exports.durableObject({ storage: "sqlite", container: "shop-sandboxcontainer-staging" }),\n'
+      ),
+      true
+    )
+    assert.equal(
+      config.includes(
+        '    { name: "shop-sandboxcontainer-staging", image: {"dockerfile":"./sandbox.Dockerfile"}, maxInstances: 5, instanceType: "standard-2" },\n'
+      ),
+      true
+    )
+  })
+
+  it("supports image references, custom instanceType, worker disambiguation, and rejects conflicts", async () => {
+    const { cwd, apply } = await setup()
+    const stack = Effect.gen(function* () {
+      const a = yield* Cloudflare.DurableObject.of("RunnerA", {
+        className: "Runner",
+        sqlite: true,
+        worker: "A"
+      })
+      const b = yield* Cloudflare.DurableObject.of("RunnerB", {
+        className: "Runner",
+        sqlite: true,
+        worker: "B"
+      })
+      yield* Cloudflare.Container.of("ContainerA", {
+        className: "Runner",
+        worker: "A",
+        image: { reference: "registry.example/runner@sha256:abc" },
+        instanceType: { vcpu: 2, memoryMib: 4096 }
+      })
+      yield* Cloudflare.Worker.of("A", {
+        entrypoint: "./src/a.ts",
+        directory: "a",
+        bindings: { RUNNER: a }
+      })
+      yield* Cloudflare.Worker.of("B", {
+        entrypoint: "./src/b.ts",
+        directory: "b",
+        bindings: { RUNNER: b }
+      })
+    })
+    await Effect.runPromise(apply(stack))
+    const configA = await readFile(path.join(cwd, "a", "cloudflare.config.ts"), "utf8")
+    const configB = await readFile(path.join(cwd, "b", "cloudflare.config.ts"), "utf8")
+    assert.equal(
+      configA.includes(
+        '    { name: "shop-containera-staging", image: {"reference":"registry.example/runner@sha256:abc"}, instanceType: {"vcpu":2,"memoryMib":4096} },\n'
+      ),
+      true
+    )
+    assert.doesNotMatch(configB, /containers:/)
+
+    const ambiguous = Effect.gen(function* () {
+      const a = yield* Cloudflare.DurableObject.of("RunnerA", {
+        className: "Runner",
+        worker: "A"
+      })
+      const b = yield* Cloudflare.DurableObject.of("RunnerB", {
+        className: "Runner",
+        worker: "B"
+      })
+      yield* Cloudflare.Container.of("Container", { className: "Runner" })
+      yield* Cloudflare.Worker.of("A", {
+        entrypoint: "./src/a.ts",
+        directory: "a",
+        bindings: { RUNNER: a }
+      })
+      yield* Cloudflare.Worker.of("B", {
+        entrypoint: "./src/b.ts",
+        directory: "b",
+        bindings: { RUNNER: b }
+      })
+    })
+    const err = await Effect.runPromise(apply(ambiguous, "plan").pipe(Effect.flip))
+    assert.equal(err._tag, "@chr33s/effected-cf/InvalidInput")
+    assert.match(err.message, /Set worker on Container\.of/)
+
+    const duplicateClass = Effect.gen(function* () {
+      const runner = yield* Cloudflare.DurableObject.of("Runner", { className: "Runner" })
+      yield* Cloudflare.Container.of("First", { className: "Runner" })
+      yield* Cloudflare.Container.of("Second", { className: "Runner" })
+      yield* Cloudflare.Worker.of("Api", {
+        entrypoint: "./src/index.ts",
+        bindings: { RUNNER: runner }
+      })
+    })
+    const dupClassErr = await Effect.runPromise(apply(duplicateClass, "plan").pipe(Effect.flip))
+    assert.equal(dupClassErr._tag, "@chr33s/effected-cf/InvalidInput")
+    assert.match(dupClassErr.message, /has more than one container/)
+
+    const duplicateName = Effect.gen(function* () {
+      const first = yield* Cloudflare.DurableObject.of("First", { className: "First" })
+      const second = yield* Cloudflare.DurableObject.of("Second", { className: "Second" })
+      yield* Cloudflare.Container.of("Runner", { className: "First" })
+      yield* Cloudflare.Container.of("runner", { className: "Second" })
+      yield* Cloudflare.Worker.of("Api", {
+        entrypoint: "./src/index.ts",
+        bindings: { FIRST: first, SECOND: second }
+      })
+    })
+    const dupNameErr = await Effect.runPromise(apply(duplicateName, "plan").pipe(Effect.flip))
+    assert.equal(dupNameErr._tag, "@chr33s/effected-cf/ResourceRejected")
+    assert.match(dupNameErr.message, /also the container name/)
+
+    const badMaxInstances = Cloudflare.Container.of("Bad", {
+      className: "Runner",
+      maxInstances: 0
+    })
+    const badMaxErr = await Effect.runPromise(apply(badMaxInstances, "plan").pipe(Effect.flip))
+    assert.equal(badMaxErr._tag, "@chr33s/effected-cf/ResourceRejected")
   })
 })

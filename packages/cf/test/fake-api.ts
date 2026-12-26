@@ -17,6 +17,8 @@ export const fakeApi = () => {
   const buckets = new Map<string, { readonly name: string }>()
   /** CORS rules by bucket name, as the last update put them. */
   const cors = new Map<string, ReadonlyArray<unknown>>()
+  /** Lifecycle rules by bucket name, as the last update put them. */
+  const lifecycle = new Map<string, ReadonlyArray<unknown>>()
   const indexes = new Map<
     string,
     {
@@ -43,6 +45,11 @@ export const fakeApi = () => {
         readonly port: number
         readonly scheme: "postgres" | "postgresql" | "mysql"
         readonly user: string
+      }
+      caching?: {
+        readonly disabled?: boolean
+        readonly max_age?: number
+        readonly stale_while_revalidate?: number
       }
     }
   >()
@@ -83,6 +90,7 @@ export const fakeApi = () => {
           }
           buckets.delete(name)
           cors.delete(name)
+          lifecycle.delete(name)
           deleted.push(`r2:${name}`)
         },
         cors: {
@@ -100,6 +108,19 @@ export const fakeApi = () => {
               throw httpError(404, [10_059])
             }
             cors.delete(name)
+          }
+        },
+        lifecycle: {
+          update: async (name, params) => {
+            if (!buckets.has(name)) {
+              throw httpError(404, [10_006])
+            }
+            const rules = params.rules ?? []
+            if (rules.length === 0) {
+              lifecycle.delete(name)
+            } else {
+              lifecycle.set(name, rules)
+            }
           }
         }
       }
@@ -223,7 +244,8 @@ export const fakeApi = () => {
           const config = {
             id: `hyperdrive-${params.name}`,
             name: params.name,
-            origin: params.origin
+            origin: params.origin,
+            ...(params.caching === undefined ? null : { caching: params.caching })
           }
           configs.set(config.id, config)
           return { id: config.id }
@@ -237,6 +259,11 @@ export const fakeApi = () => {
             throw httpError(404)
           }
           config.origin = params.origin
+          if (params.caching === undefined) {
+            delete config.caching
+          } else {
+            config.caching = params.caching
+          }
         },
         delete: async (id) => {
           if (!configs.has(id)) {
@@ -290,6 +317,7 @@ export const fakeApi = () => {
     client,
     buckets,
     cors,
+    lifecycle,
     indexes,
     namespaces,
     databases,

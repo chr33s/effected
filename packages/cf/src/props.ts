@@ -117,11 +117,51 @@ export const CorsRule = Schema.Struct({
 })
 export type CorsRule = typeof CorsRule.Encoded
 
+const lifecycleAgeMessage = "an R2 lifecycle maxAge must be a positive integer"
+
+export const LifecycleAgeCondition = Schema.Struct({
+  type: Schema.Literal("Age"),
+  maxAge: Schema.Number.check(
+    Schema.isInt({ message: lifecycleAgeMessage }),
+    Schema.isGreaterThan(0, { message: lifecycleAgeMessage })
+  )
+})
+
+export const LifecycleDateCondition = Schema.Struct({
+  type: Schema.Literal("Date"),
+  date: Schema.NonEmptyString
+})
+
+const LifecycleCondition = Schema.Union([LifecycleAgeCondition, LifecycleDateCondition])
+
+export const LifecycleRule = Schema.Struct({
+  id: Schema.NonEmptyString,
+  enabled: Schema.Boolean,
+  conditions: Schema.Struct({ prefix: Schema.String }),
+  abortMultipartUploadsTransition: Schema.optionalKey(
+    Schema.Struct({ condition: Schema.optionalKey(LifecycleAgeCondition) })
+  ),
+  deleteObjectsTransition: Schema.optionalKey(
+    Schema.Struct({ condition: Schema.optionalKey(LifecycleCondition) })
+  ),
+  storageClassTransitions: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        condition: LifecycleCondition,
+        storageClass: Schema.Literal("InfrequentAccess")
+      })
+    )
+  )
+})
+export type LifecycleRule = typeof LifecycleRule.Encoded
+
 export const R2Props = Schema.Struct({
   ...AdoptProps.fields,
   locationHint: Schema.optionalKey(LocationHint),
   /** Replaces the bucket's CORS rules on apply. Empty or absent clears rules apply set. */
-  cors: Schema.optionalKey(Schema.Array(CorsRule))
+  cors: Schema.optionalKey(Schema.Array(CorsRule)),
+  /** Replaces the bucket's lifecycle rules on apply. Empty or absent clears rules apply set. */
+  lifecycle: Schema.optionalKey(Schema.Array(LifecycleRule))
 })
 export type R2Props = typeof R2Props.Encoded
 
@@ -142,10 +182,26 @@ export const QueueProps = Schema.Struct({
 })
 export type QueueProps = typeof QueueProps.Encoded
 
+const nonNegativeInt = (field: string) =>
+  Schema.Number.check(
+    Schema.isInt({ message: `Hyperdrive caching ${field} must be a non-negative integer` }),
+    Schema.isGreaterThanOrEqualTo(0, {
+      message: `Hyperdrive caching ${field} must be a non-negative integer`
+    })
+  )
+
+export const HyperdriveCaching = Schema.Struct({
+  disabled: Schema.optionalKey(Schema.Boolean),
+  maxAge: Schema.optionalKey(nonNegativeInt("maxAge")),
+  staleWhileRevalidate: Schema.optionalKey(nonNegativeInt("staleWhileRevalidate"))
+})
+export type HyperdriveCaching = typeof HyperdriveCaching.Encoded
+
 export const HyperdriveProps = Schema.Struct({
   ...AdoptProps.fields,
   /** Postgres or MySQL connection string. Never logged or stored. */
-  origin: Origin
+  origin: Origin,
+  caching: Schema.optionalKey(HyperdriveCaching)
 })
 export type HyperdriveProps = typeof HyperdriveProps.Encoded
 
@@ -164,12 +220,56 @@ export const WorkflowProps = Schema.Struct({
 })
 export type WorkflowProps = typeof WorkflowProps.Encoded
 
+export const ContainerInstanceType = Schema.Union([
+  Schema.Literals(["basic", "lite", "standard-1", "standard-2", "standard-3", "standard-4"]),
+  Schema.Struct({
+    vcpu: Schema.optionalKey(Schema.Finite.check(Schema.isGreaterThan(0))),
+    memoryMib: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0))),
+    diskMb: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0)))
+  })
+])
+export type ContainerInstanceType = typeof ContainerInstanceType.Encoded
+
+export const ContainerImage = Schema.Union([
+  Schema.NonEmptyString,
+  Schema.Struct({
+    dockerfile: Schema.NonEmptyString,
+    buildContext: Schema.optionalKey(Schema.NonEmptyString),
+    buildVars: Schema.optionalKey(Schema.Record(Schema.String, Schema.String))
+  }),
+  Schema.Struct({
+    reference: Schema.NonEmptyString
+  })
+])
+export type ContainerImage = typeof ContainerImage.Encoded
+
 export const ContainerProps = Schema.Struct({
   className: Schema.String,
-  image: Schema.optionalKey(Schema.String),
-  maxInstances: Schema.optionalKey(Schema.Int)
+  image: Schema.optionalKey(ContainerImage),
+  maxInstances: Schema.optionalKey(
+    Schema.Int.check(
+      Schema.isGreaterThan(0, { message: "container maxInstances must be a positive integer" })
+    )
+  ),
+  instanceType: Schema.optionalKey(ContainerInstanceType),
+  /** Logical name of the Worker that exports `className`. Required when more than one Worker exports it. */
+  worker: Schema.optionalKey(Schema.String)
 })
 export type ContainerProps = typeof ContainerProps.Encoded
+
+export const CustomDomain = Schema.Union([
+  Schema.NonEmptyString,
+  Schema.Struct({
+    hostname: Schema.NonEmptyString,
+    production: Schema.Boolean,
+    previews: Schema.Boolean
+  }).check(
+    Schema.makeFilter((domain) => domain.production || domain.previews, {
+      message: "a custom domain must enable production, previews, or both"
+    })
+  )
+])
+export type CustomDomain = typeof CustomDomain.Encoded
 
 export const RateLimitProps = Schema.Struct({
   namespaceId: Schema.String.check(
@@ -335,6 +435,7 @@ const bindable = [
   declared("rateLimit", Schema.String, RateLimitProps),
   declared("route", Schema.String, RouteProps),
   declared("secret", Schema.String, NoProps),
+  declared("versionMetadata", Schema.String, NoProps),
   declared("workerLoader", Schema.String, NoProps),
   WorkflowResource
 ] as const
@@ -351,13 +452,18 @@ export const WorkerResource = declared(
     directory: Schema.optionalKey(WorkerDirectory),
     deploy: Schema.optionalKey(Schema.Literals(["external", "apply"])),
     bindings: Schema.Record(Schema.String, Binding),
+    vars: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
     assets: Schema.optionalKey(declared("assets", Schema.String, AssetsProps)),
     crons: Schema.optionalKey(Schema.Array(declared("cron", Schema.String, CronProps))),
     routes: Schema.optionalKey(Schema.Array(declared("route", Schema.String, RouteProps))),
+    domains: Schema.optionalKey(Schema.Array(CustomDomain)),
     secrets: Schema.optionalKey(Schema.Array(declared("secret", Schema.String, NoProps))),
     consumes: Schema.optionalKey(Schema.Array(QueueResource)),
     tail: Schema.optionalKey(WorkerRef),
-    compatibilityDate: Schema.optionalKey(Schema.String)
+    compatibilityDate: Schema.optionalKey(Schema.String),
+    compatibilityFlags: Schema.optionalKey(Schema.Array(Schema.NonEmptyString)),
+    workersDev: Schema.optionalKey(Schema.Boolean),
+    previewUrls: Schema.optionalKey(Schema.Boolean)
   })
 )
 export type WorkerResource = typeof WorkerResource.Type

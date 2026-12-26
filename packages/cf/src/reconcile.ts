@@ -213,7 +213,7 @@ const diffAccount = Effect.fnUntraced(function* (
     }
     switch (resource.kind) {
       case "r2":
-        // Only the CORS rules can change in place.
+        // Only CORS and lifecycle rules can change in place.
         if (previousLocationHint(existing.propsHash) !== (resource.props.locationHint ?? null)) {
           return yield* immutable(resource, "locationHint")
         }

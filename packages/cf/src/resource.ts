@@ -24,6 +24,7 @@ export const resourceKinds = [
   "route",
   "secret",
   "vectorize",
+  "versionMetadata",
   "worker",
   "workerLoader",
   "workflow"

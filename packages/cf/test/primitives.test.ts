@@ -54,6 +54,7 @@ describe("primitives", () => {
       })
       const hourly = yield* Cloudflare.Cron.of("Hourly", { schedule: "0 * * * *" })
       const token = yield* Cloudflare.Secret.of("ApiToken")
+      const version = yield* Cloudflare.VersionMetadata.of("Version")
       const tail = yield* Cloudflare.Worker.of("Tail", {
         entrypoint: "./src/index.ts",
         directory: "workers/tail"
@@ -69,7 +70,8 @@ describe("primitives", () => {
           Counter: counter,
           Job: job,
           Sandbox: sandbox,
-          Limiter: limiter
+          Limiter: limiter,
+          Version: version
         },
         assets: web,
         crons: [hourly],

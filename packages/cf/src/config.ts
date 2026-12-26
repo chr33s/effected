@@ -34,6 +34,8 @@ type DurableObjectResource = Extract<DeclaredResource, { readonly kind: "durable
 
 type WorkflowResource = Extract<DeclaredResource, { readonly kind: "workflow" }>
 
+type ContainerResource = Extract<DeclaredResource, { readonly kind: "container" }>
+
 /** A class one Worker exports and others bind to. */
 type HostedResource = DurableObjectResource | WorkflowResource
 
@@ -46,6 +48,8 @@ export interface WorkerLayout {
   readonly exports: ReadonlyMap<string, ReadonlyMap<string, Storage>>
   /** Worker logical name to the Workflow classes it exports, with the Workflow's name. */
   readonly workflows: ReadonlyMap<string, ReadonlyMap<string, string>>
+  /** Worker logical name to the Containers attached to its Durable Object classes. */
+  readonly containers: ReadonlyMap<string, ReadonlyMap<string, ContainerResource>>
 }
 
 type Storage = "sqlite" | "legacy-kv"
@@ -126,6 +130,16 @@ export const workerLayout = (
     }
     scripts.set(worker.physicalName, worker)
     const envKeys = new Set(Object.keys(worker.props.bindings))
+    for (const name of Object.keys(worker.props.vars ?? {})) {
+      if (envKeys.has(name)) {
+        return Effect.fail(
+          new InvalidInput({
+            message: `env key ${name} is declared more than once on worker ${worker.logicalName}`
+          })
+        )
+      }
+      envKeys.add(name)
+    }
     for (const secret of worker.props.secrets ?? []) {
       if (envKeys.has(secret.logicalName)) {
         return Effect.fail(
@@ -223,7 +237,68 @@ export const workerLayout = (
       )
     }
   }
-  return Effect.succeed({ workers, hosts, exports, workflows })
+  const containers = new Map<string, Map<string, ContainerResource>>()
+  const containerNames = new Map<string, ContainerResource>()
+  for (const resource of declared) {
+    if (resource.kind !== "container") {
+      continue
+    }
+    const { className } = resource.props
+    let host: WorkerResource | undefined
+    if (resource.props.worker !== undefined) {
+      host = workers.find((worker) => worker.logicalName === resource.props.worker)
+      if (host === undefined) {
+        return Effect.fail(
+          new InvalidInput({
+            message: `container ${resource.logicalName} names worker ${resource.props.worker}, which the stack does not declare`
+          })
+        )
+      }
+      if (!exports.get(host.logicalName)?.has(className)) {
+        return Effect.fail(
+          new InvalidInput({
+            message: `container ${resource.logicalName} targets durable object class ${className}, which worker ${host.logicalName} does not export`
+          })
+        )
+      }
+    } else {
+      const exporters = workers.filter((worker) => exports.get(worker.logicalName)?.has(className))
+      if (exporters.length > 1) {
+        return Effect.fail(
+          new InvalidInput({
+            message: `container ${resource.logicalName} targets durable object class ${className}, exported by Workers ${names(exporters)}. Set worker on Container.of to the Worker that exports it.`
+          })
+        )
+      }
+      ;[host] = exporters
+    }
+    if (host === undefined) {
+      continue
+    }
+    const sameName = containerNames.get(resource.physicalName)
+    if (sameName !== undefined) {
+      return Effect.fail(
+        new ResourceRejected({
+          kind: resource.kind,
+          logicalName: resource.logicalName,
+          message: `${resource.physicalName} is also the container name of Container ${sameName.logicalName}`
+        })
+      )
+    }
+    containerNames.set(resource.physicalName, resource)
+    const attached = containers.get(host.logicalName) ?? new Map<string, ContainerResource>()
+    const previous = attached.get(className)
+    if (previous !== undefined) {
+      return Effect.fail(
+        new InvalidInput({
+          message: `durable object class ${className} on worker ${host.logicalName} has more than one container (${previous.logicalName} and ${resource.logicalName})`
+        })
+      )
+    }
+    attached.set(className, resource)
+    containers.set(host.logicalName, attached)
+  }
+  return Effect.succeed({ workers, hosts, exports, workflows, containers })
 }
 
 /** Workflow classes a Worker exports with their names, by class in code-point order. */
@@ -312,6 +387,8 @@ const bindingLine = (
       }
     case "workerLoader":
       return { line: `${key(name)}: bindings.workerLoader()` }
+    case "versionMetadata":
+      return { line: `${key(name)}: bindings.versionMetadata()` }
     case "workflow": {
       const host = layout.hosts.get(resourceKey(binding))
       return host === undefined
@@ -362,6 +439,9 @@ const renderWorker = (
     env.push(rendered.line)
   }
   // workerLayout already refused an env key used twice.
+  for (const [name, value] of Object.entries(props.vars ?? {})) {
+    env.push(`${key(name)}: bindings.text(${JSON.stringify(value)})`)
+  }
   for (const secret of props.secrets ?? []) {
     env.push(`${key(secret.logicalName)}: bindings.secret()`)
   }
@@ -407,18 +487,35 @@ const renderWorker = (
     "    entrypoint,",
     `    compatibilityDate: ${JSON.stringify(date)},`
   ]
+  if ((props.compatibilityFlags ?? []).length > 0) {
+    lines.push(`    compatibilityFlags: ${JSON.stringify(props.compatibilityFlags)},`)
+  }
+  if (props.workersDev !== undefined) {
+    lines.push(`    workersDev: ${String(props.workersDev)},`)
+  }
+  if (props.previewUrls !== undefined) {
+    lines.push(`    previewUrls: ${String(props.previewUrls)},`)
+  }
+  if ((props.domains ?? []).length > 0) {
+    lines.push(`    domains: ${JSON.stringify(props.domains)},`)
+  }
   if (props.assets !== undefined) {
     lines.push(`    assets: { directory: ${JSON.stringify(props.assets.props.directory)} },`)
   }
   if (props.tail !== undefined) {
     lines.push(`    tailConsumers: [{ worker: ${JSON.stringify(props.tail.physicalName)} }],`)
   }
+  const workerContainers = layout.containers.get(worker.logicalName)
   if (classes.length > 0 || flows.length > 0) {
     const entries = [
-      ...classes.map(
-        ([className, storage]) =>
-          [className, `exports.durableObject({ storage: "${storage}" })`] as const
-      ),
+      ...classes.map(([className, storage]) => {
+        const container = workerContainers?.get(className)
+        const option =
+          container === undefined
+            ? `storage: "${storage}"`
+            : `storage: "${storage}", container: ${JSON.stringify(container.physicalName)}`
+        return [className, `exports.durableObject({ ${option} })`] as const
+      }),
       ...flows.map(
         ([className, workflowName]) =>
           [className, `exports.workflow({ name: ${JSON.stringify(workflowName)} })`] as const
@@ -447,7 +544,32 @@ const renderWorker = (
     }
     lines.push("    ],")
   }
-  lines.push("  },", "})", "")
+  lines.push("  },")
+  if (workerContainers !== undefined && workerContainers.size > 0) {
+    lines.push("  containers: [")
+    for (const [, container] of Arr.sort(
+      [...workerContainers],
+      Order.mapInput(Order.String, ([className]: readonly [string, ContainerResource]) => className)
+    )) {
+      const fields: Array<string> = [`name: ${JSON.stringify(container.physicalName)}`]
+      if (container.props.image !== undefined) {
+        const image =
+          typeof container.props.image === "string"
+            ? { dockerfile: container.props.image }
+            : container.props.image
+        fields.push(`image: ${JSON.stringify(image)}`)
+      }
+      if (container.props.maxInstances !== undefined) {
+        fields.push(`maxInstances: ${container.props.maxInstances}`)
+      }
+      if (container.props.instanceType !== undefined) {
+        fields.push(`instanceType: ${JSON.stringify(container.props.instanceType)}`)
+      }
+      lines.push(`    { ${fields.join(", ")} },`)
+    }
+    lines.push("  ],")
+  }
+  lines.push("})", "")
   const code = lines.join("\n")
   const rendered: RenderedWorker = {
     body: `${comments.join("\n")}\n${code}`,

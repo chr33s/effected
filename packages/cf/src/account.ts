@@ -1,6 +1,12 @@
 import { Context, Effect, Layer } from "effect"
 import { CloudflareClient, apiError, notFound, request } from "./client.ts"
-import type { CorsRuleParam, RequestOptions, Settled } from "./client.ts"
+import type {
+  CorsRuleParam,
+  HyperdriveCachingParam,
+  LifecycleRuleParam,
+  RequestOptions,
+  Settled
+} from "./client.ts"
 import { AccountOperationFailed, ConfigMismatch, MissingId, NotListed } from "./errors.ts"
 import type { AccountOperation, ApiError } from "./errors.ts"
 import type {
@@ -114,6 +120,53 @@ const corsRules = (resource: R2Resource): Array<CorsRuleParam> | undefined => {
   })
 }
 
+const lifecycleRules = (resource: R2Resource): Array<LifecycleRuleParam> | undefined => {
+  const rules = resource.props.lifecycle
+  if (rules === undefined || rules.length === 0) {
+    return undefined
+  }
+  return rules.map((rule) => {
+    const param: LifecycleRuleParam = {
+      id: rule.id,
+      enabled: rule.enabled,
+      conditions: { prefix: rule.conditions.prefix }
+    }
+    if (rule.abortMultipartUploadsTransition !== undefined) {
+      param.abortMultipartUploadsTransition =
+        rule.abortMultipartUploadsTransition.condition === undefined
+          ? {}
+          : { condition: { ...rule.abortMultipartUploadsTransition.condition } }
+    }
+    if (rule.deleteObjectsTransition !== undefined) {
+      param.deleteObjectsTransition =
+        rule.deleteObjectsTransition.condition === undefined
+          ? {}
+          : { condition: { ...rule.deleteObjectsTransition.condition } }
+    }
+    if (rule.storageClassTransitions !== undefined) {
+      param.storageClassTransitions = rule.storageClassTransitions.map((transition) => ({
+        condition: { ...transition.condition },
+        storageClass: transition.storageClass
+      }))
+    }
+    return param
+  })
+}
+
+const hyperdriveCaching = (resource: HyperdriveResource): HyperdriveCachingParam | undefined => {
+  const caching = resource.props.caching
+  if (caching === undefined) {
+    return undefined
+  }
+  return {
+    ...(caching.disabled === undefined ? null : { disabled: caching.disabled }),
+    ...(caching.maxAge === undefined ? null : { max_age: caching.maxAge }),
+    ...(caching.staleWhileRevalidate === undefined
+      ? null
+      : { stale_while_revalidate: caching.staleWhileRevalidate })
+  }
+}
+
 type Attempt<A> = { readonly exists: false; readonly value: A } | { readonly exists: true }
 
 /** Like {@link call}, but already-exists becomes `exists`. */
@@ -205,7 +258,27 @@ const makeAccount = Effect.gen(function* () {
       : Effect.void
   }
 
-  /** A CORS failure is `unapplied`, so the next apply puts the rules as an update. */
+  /** Puts the declared lifecycle rules. With `clear`, clears rules when none are declared. */
+  const applyLifecycle = (
+    bucket: string,
+    resource: R2Resource,
+    operation: AccountOperation,
+    clear: boolean
+  ) => {
+    const rules = lifecycleRules(resource)
+    if (rules !== undefined) {
+      return call(resource, operation, (options) =>
+        fulfilled(api.r2.buckets.lifecycle.update(bucket, { ...account, rules }, options))
+      )
+    }
+    return clear
+      ? call(resource, operation, (options) =>
+          fulfilled(api.r2.buckets.lifecycle.update(bucket, { ...account, rules: [] }, options))
+        )
+      : Effect.void
+  }
+
+  /** A CORS or lifecycle failure is `unapplied`, so the next apply puts the rules as an update. */
   const createR2 = Effect.fnUntraced(function* (resource: R2Resource) {
     const name = resource.physicalName
     const { locationHint } = resource.props
@@ -220,6 +293,7 @@ const makeAccount = Effect.gen(function* () {
     }
     const bucket = created.value.name ?? name
     return yield* applyCors(bucket, resource, "create", false).pipe(
+      Effect.andThen(applyLifecycle(bucket, resource, "create", false)),
       Effect.as(createdWith(bucket)),
       Effect.catch((error) =>
         Effect.succeed<CreateOutcome>({ exists: false, id: bucket, unapplied: error })
@@ -283,9 +357,12 @@ const makeAccount = Effect.gen(function* () {
   })
 
   const createHyperdrive = Effect.fnUntraced(function* (resource: HyperdriveResource) {
+    const caching = hyperdriveCaching(resource)
     const created = yield* attempt(resource, (options) =>
       api.hyperdrive.configs.create(
-        { ...account, name: resource.physicalName, origin: resource.props.origin },
+        caching === undefined
+          ? { ...account, name: resource.physicalName, origin: resource.props.origin }
+          : { ...account, name: resource.physicalName, origin: resource.props.origin, caching },
         options
       )
     )
@@ -326,18 +403,22 @@ const makeAccount = Effect.gen(function* () {
       )
     )
 
-  const updateHyperdrive = (id: string, resource: HyperdriveResource) =>
-    call(resource, "update", (options) =>
+  const updateHyperdrive = (id: string, resource: HyperdriveResource) => {
+    const caching = hyperdriveCaching(resource)
+    return call(resource, "update", (options) =>
       fulfilled(
         api.hyperdrive.configs.update(
           id,
-          { ...account, name: resource.physicalName, origin: resource.props.origin },
+          caching === undefined
+            ? { ...account, name: resource.physicalName, origin: resource.props.origin }
+            : { ...account, name: resource.physicalName, origin: resource.props.origin, caching },
           options
         )
       )
     )
+  }
 
-  /** Puts declared CORS rules, and leaves the bucket's own alone when none are declared. */
+  /** Puts declared CORS and lifecycle rules, and leaves the bucket's own alone when none are declared. */
   const adoptR2 = Effect.fnUntraced(function* (resource: R2Resource) {
     const listed = yield* call(resource, "list", (options) =>
       api.r2.buckets.list({ ...account, name_contains: resource.physicalName }, options)
@@ -351,6 +432,7 @@ const makeAccount = Effect.gen(function* () {
       )
     }
     yield* applyCors(name, resource, "adopt", false)
+    yield* applyLifecycle(name, resource, "adopt", false)
     return name
   })
 
@@ -440,7 +522,9 @@ const makeAccount = Effect.gen(function* () {
       case "hyperdrive":
         return yield* updateHyperdrive(id, resource)
       case "r2":
-        return yield* applyCors(id, resource, "update", true)
+        return yield* applyCors(id, resource, "update", true).pipe(
+          Effect.andThen(applyLifecycle(id, resource, "update", true))
+        )
       case "vectorize":
       case "kv":
       case "d1":

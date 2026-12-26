@@ -8,6 +8,7 @@ import type {
   AssetsProps,
   ContainerProps,
   CronProps,
+  CustomDomain,
   D1Props,
   DurableObjectProps,
   EmailProps,
@@ -31,13 +32,18 @@ export type {
   ArtifactsProps,
   AssetsProps,
   CorsRule,
+  ContainerImage,
+  ContainerInstanceType,
   ContainerProps,
   CronProps,
+  CustomDomain,
   D1Props,
   DurableObjectProps,
   EmailProps,
+  HyperdriveCaching,
   HyperdriveProps,
   KVProps,
+  LifecycleRule,
   QueueProps,
   R2Props,
   RateLimitProps,
@@ -58,13 +64,18 @@ export interface WorkerProps extends AdoptProps {
   /** `apply` builds and deploys the Worker with `cf`. `external`, the default, leaves deploys to you. */
   readonly deploy?: "external" | "apply"
   readonly bindings: { readonly [name: string]: Resource }
+  readonly vars?: Readonly<Record<string, string>>
   readonly assets?: Resource<"assets", AssetsProps>
   readonly crons?: ReadonlyArray<Resource<"cron", CronProps>>
   readonly routes?: ReadonlyArray<Resource<"route", RouteProps>>
+  readonly domains?: ReadonlyArray<CustomDomain>
   readonly secrets?: ReadonlyArray<Resource<"secret", Record<string, never>>>
   readonly consumes?: ReadonlyArray<Resource<"queue", QueueProps>>
   readonly tail?: Resource<"worker">
   readonly compatibilityDate?: string
+  readonly compatibilityFlags?: ReadonlyArray<string>
+  readonly workersDev?: boolean
+  readonly previewUrls?: boolean
 }
 
 const withAdopt = <Props extends AdoptProps>(declared: Props, props: AdoptProps | undefined) =>
@@ -87,7 +98,7 @@ const declareResource = Effect.fnUntraced(function* <Kind extends ResourceKind, 
 })
 
 export const R2 = {
-  /** `cors` replaces the bucket's CORS rules on apply. */
+  /** `cors` and `lifecycle` replace the bucket's rules on apply. */
   bucket: (logicalName: string, props?: R2Props) => {
     const declared: Mutable<R2Props> = {}
     if (props?.locationHint !== undefined) {
@@ -95,6 +106,9 @@ export const R2 = {
     }
     if (props?.cors !== undefined) {
       declared.cors = props.cors
+    }
+    if (props?.lifecycle !== undefined) {
+      declared.lifecycle = props.lifecycle
     }
     return declareResource("r2", logicalName, withAdopt(declared, props))
   }
@@ -124,12 +138,13 @@ export const Queues = {
 }
 
 export const Hyperdrive = {
-  of: (logicalName: string, props: HyperdriveProps) =>
-    declareResource(
-      "hyperdrive",
-      logicalName,
-      withAdopt<HyperdriveProps>({ origin: props.origin }, props)
-    )
+  of: (logicalName: string, props: HyperdriveProps) => {
+    const declared: Mutable<HyperdriveProps> = { origin: props.origin }
+    if (props.caching !== undefined) {
+      declared.caching = props.caching
+    }
+    return declareResource("hyperdrive", logicalName, withAdopt(declared, props))
+  }
 }
 
 export const Pipelines = {
@@ -168,6 +183,12 @@ export const Container = {
     }
     if (props.maxInstances !== undefined) {
       declared.maxInstances = props.maxInstances
+    }
+    if (props.instanceType !== undefined) {
+      declared.instanceType = props.instanceType
+    }
+    if (props.worker !== undefined) {
+      declared.worker = props.worker
     }
     return declareResource("container", logicalName, declared)
   }
@@ -275,6 +296,11 @@ export const Secret = {
   of: (logicalName: string) => declareResource("secret", logicalName, {})
 }
 
+export const VersionMetadata = {
+  /** Binds the deployed Worker version's id and tag (`bindings.versionMetadata()`). */
+  of: (logicalName: string) => declareResource("versionMetadata", logicalName, {})
+}
+
 export const Worker = {
   /** Apply records its deployment, deploys it when `deploy` is `apply`, and deletes it once it is removed. */
   of: (
@@ -286,13 +312,18 @@ export const Worker = {
       /** Track a Worker that is already deployed under this name. */
       readonly adopt?: boolean
       readonly bindings?: WorkerProps["bindings"]
+      readonly vars?: WorkerProps["vars"]
       readonly assets?: WorkerProps["assets"]
       readonly crons?: WorkerProps["crons"]
       readonly routes?: WorkerProps["routes"]
+      readonly domains?: WorkerProps["domains"]
       readonly secrets?: WorkerProps["secrets"]
       readonly consumes?: WorkerProps["consumes"]
       readonly tail?: WorkerProps["tail"]
       readonly compatibilityDate?: string
+      readonly compatibilityFlags?: WorkerProps["compatibilityFlags"]
+      readonly workersDev?: boolean
+      readonly previewUrls?: boolean
     }
   ) => {
     const declared: Mutable<WorkerProps> = {
@@ -305,6 +336,9 @@ export const Worker = {
     if (config.deploy !== undefined) {
       declared.deploy = config.deploy
     }
+    if (config.vars !== undefined) {
+      declared.vars = config.vars
+    }
     if (config.assets !== undefined) {
       declared.assets = config.assets
     }
@@ -313,6 +347,9 @@ export const Worker = {
     }
     if (config.routes !== undefined) {
       declared.routes = config.routes
+    }
+    if (config.domains !== undefined) {
+      declared.domains = config.domains
     }
     if (config.secrets !== undefined) {
       declared.secrets = config.secrets
@@ -325,6 +362,15 @@ export const Worker = {
     }
     if (config.compatibilityDate !== undefined) {
       declared.compatibilityDate = config.compatibilityDate
+    }
+    if (config.compatibilityFlags !== undefined) {
+      declared.compatibilityFlags = config.compatibilityFlags
+    }
+    if (config.workersDev !== undefined) {
+      declared.workersDev = config.workersDev
+    }
+    if (config.previewUrls !== undefined) {
+      declared.previewUrls = config.previewUrls
     }
     return declareResource("worker", logicalName, withAdopt(declared, config))
   }
@@ -354,6 +400,7 @@ export const Cloudflare = {
   Route,
   Secret,
   Vectorize,
+  VersionMetadata,
   Worker,
   WorkerLoader,
   Workflow
