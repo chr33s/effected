@@ -1121,7 +1121,7 @@ export type NativeProject = {
   readonly strictParams: boolean
   readonly allowNestedArrays: boolean
   readonly sqlcommenter: boolean
-  /** `direct_url` when the file names one, else `DATABASE_URL`; never `url`. */
+  /** `REYLO_DIRECT_URL`, else `direct_url` when the file names one, else `DATABASE_URL`; never `url`. */
   readonly url: string | undefined
   /** Where the URL came from, for a diagnostic: never the URL itself. */
   readonly urlSource: string
@@ -1600,11 +1600,14 @@ export function resolveNativeProject(
     return undefined
   }
 
+  const directUrlOverride = env.REYLO_DIRECT_URL?.trim()
+  const hasDirectUrlOverride = directUrlOverride !== undefined && directUrlOverride !== ""
+
   const fileName = file === undefined ? ".reylo.yaml" : shown(file)
   const urlAlone = config.url !== undefined && config.direct_url === undefined
 
   const notice = urlAlone
-    ? `${fileName}: Reylo does not read url; set direct_url to the dev database Reylo reads your types from (it uses DATABASE_URL meanwhile)`
+    ? `${fileName}: Reylo does not read url; set direct_url to the dev database Reylo reads your types from (it uses ${hasDirectUrlOverride ? "REYLO_DIRECT_URL" : "DATABASE_URL"} meanwhile)`
     : undefined
 
   const missingUrl = urlAlone
@@ -1615,7 +1618,10 @@ export function resolveNativeProject(
   let urlSource = "DATABASE_URL"
   let refreshUrl: (() => string | undefined) | undefined
 
-  if (config.direct_url !== undefined) {
+  if (hasDirectUrlOverride) {
+    url = directUrlOverride
+    urlSource = "REYLO_DIRECT_URL"
+  } else if (config.direct_url !== undefined) {
     const template = config.direct_url
     const expanded = expandDirectUrl(template, root, env, lookup, false)
 

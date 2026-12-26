@@ -6,29 +6,110 @@ import { sqlTokens } from "./sql-tokens.ts"
 import type { SqlDialect } from "./sql-tokens.ts"
 
 const FILE = /^(\d+)_(.+)\.sql$/u
+const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/u
+
+export interface MigrateOptions {
+  /** Postgres schema whose `reylo_migrations` ledger is used (`set local search_path`). */
+  readonly schema?: string
+  /** Name of the migrations ledger table. Defaults to `reylo_migrations`. */
+  readonly table?: string
+}
+
+export interface MigrationFile {
+  readonly name: string
+  readonly sql: string
+}
 
 /**
  * Apply pending `N_name.sql` files from `directory`, recording ids in `reylo_migrations`.
  * Files are read through the `FileSystem` and `Path` services (`NodeServices.layer` from
  * `@effect/platform-node`). A missing directory fails as `MigrationError` (`Failed`).
  */
-export function migrate(directory: string) {
-  return Migrator.make({})({ loader: loadFiles(directory), table: "reylo_migrations" }).pipe(
+export function migrate(directory: string, options?: MigrateOptions) {
+  return runMigrator(loadFiles(directory), options).pipe(
     Effect.withSpan("migrate", { attributes: { directory } })
   )
 }
 
-const loadFiles = Effect.fn("migrate.loadFiles")(function* (directory: string) {
-  const sql = yield* SqlClient.SqlClient
-  const fs = yield* FileSystem.FileSystem
-  const path = yield* Path.Path
+/**
+ * Apply pending `N_name.sql` entries from memory without needing `FileSystem` or `Path`.
+ */
+export function migrateFiles(files: ReadonlyArray<MigrationFile>, options?: MigrateOptions) {
+  return runMigrator(loadInMemory(files), options).pipe(Effect.withSpan("migrateFiles"))
+}
 
-  const dialect = sql.onDialectOrElse({
+function runMigrator<R>(loader: Migrator.Loader<R>, options?: MigrateOptions) {
+  const table = options?.table ?? "reylo_migrations"
+  const schema = options?.schema
+  const run = Migrator.make({})({ loader, table })
+
+  if (schema === undefined) {
+    return run
+  }
+
+  if (!IDENTIFIER.test(schema)) {
+    return Effect.fail(
+      new Migrator.MigrationError({
+        kind: "Failed",
+        message: `Invalid migration schema "${schema}"`
+      })
+    )
+  }
+
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+
+    if (dialectOf(sql) !== "postgres") {
+      return yield* new Migrator.MigrationError({
+        kind: "Failed",
+        message: 'Migration "schema" option is only supported on Postgres'
+      })
+    }
+
+    return yield* sql.withTransaction(
+      Effect.andThen(sql.unsafe(`set local search_path to "${schema}"`).withoutTransform, run)
+    )
+  })
+}
+
+const dialectOf = (sql: SqlClient.SqlClient): SqlDialect =>
+  sql.onDialectOrElse({
     sqlite: () => "sqlite" as const,
     pg: () => "postgres" as const,
     mysql: () => "mysql" as const,
     orElse: () => "sqlite" as const
   })
+
+function parseEntries<T extends { readonly name: string }>(entries: ReadonlyArray<T>) {
+  return entries
+    .flatMap((entry) => {
+      const match = FILE.exec(entry.name)
+
+      if (match === null) {
+        return []
+      }
+
+      return [{ id: Number(match[1]), title: match[2] ?? entry.name, entry }]
+    })
+    .sort((left, right) => left.id - right.id)
+}
+
+const loadInMemory = Effect.fn("migrate.loadInMemory")(function* (
+  files: ReadonlyArray<MigrationFile>
+) {
+  const sql = yield* SqlClient.SqlClient
+  const dialect = dialectOf(sql)
+
+  return parseEntries(files).map(({ id, title, entry }) =>
+    resolve(id, title, splitSql(entry.sql, dialect), dialect)
+  )
+})
+
+const loadFiles = Effect.fn("migrate.loadFiles")(function* (directory: string) {
+  const sql = yield* SqlClient.SqlClient
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+  const dialect = dialectOf(sql)
 
   const names = yield* Effect.mapError(
     fs.readDirectory(directory),
@@ -40,22 +121,12 @@ const loadFiles = Effect.fn("migrate.loadFiles")(function* (directory: string) {
       })
   )
 
-  const migrations = names
-    .flatMap((name) => {
-      const match = FILE.exec(name)
+  const migrations = parseEntries(names.map((name) => ({ name })))
 
-      if (match === null) {
-        return []
-      }
-
-      return [{ id: Number(match[1]), title: match[2] ?? name, name }]
-    })
-    .sort((left, right) => left.id - right.id)
-
-  return yield* Effect.forEach(migrations, ({ id, title, name }) =>
+  return yield* Effect.forEach(migrations, ({ id, title, entry }) =>
     Effect.map(
       Effect.mapError(
-        fs.readFileString(path.join(directory, name)),
+        fs.readFileString(path.join(directory, entry.name)),
         (cause) =>
           new Migrator.MigrationError({
             kind: "Failed",

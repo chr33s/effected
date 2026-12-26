@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/effected-editor",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "A rich text editor built on Effect and effect/ui",
   "license": "MIT",
   "repository": {
@@ -37,6 +37,11 @@
       "source": "./src/domain/schema.ts",
       "types": "./dist/domain/schema.d.ts",
       "import": "./dist/domain/schema.js"
+    },
+    "./styles": {
+      "source": "./src/styles.ts",
+      "types": "./dist/styles.d.ts",
+      "import": "./dist/styles.js"
     },
     "./styles.css": "./dist/styles.css",
     "./src/*": "./src/*"

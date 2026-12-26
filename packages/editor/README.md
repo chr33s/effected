@@ -113,6 +113,7 @@ Use `decodeDoc`, `fromJSON(json, { allowedTypes: schema.nodeTypes })`, and `from
 - `@chr33s/effected-editor/extensions` — `StarterKit`, `createStarterKit`, and individual extensions
 - `@chr33s/effected-editor/html` — `toHTML`, `fromHTML`, escaping helpers
 - `@chr33s/effected-editor/schema` — `DocSchema`, `NodeSchema`, `SelectionSchema`, `decodeDoc`, `encodeDoc`, `fromJSON`, `toJSON`, `documentSchemas`
+- `@chr33s/effected-editor/styles` — Default stylesheet exported as a `styles` string (for runtimes that inline CSS)
 - `@chr33s/effected-editor/styles.css` — Themeable stylesheet
 
 ## Extensions & shortcuts

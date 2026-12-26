@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.1 — 2026-12-26
+
+### Added
+
+- `migrateFiles(files, options?)` applies in-memory `N_name.sql` migrations without requiring `FileSystem` or `Path`.
+- `MigrateOptions` (`schema`, `table`) on `migrate` and `migrateFiles`: customize the migrations ledger table name or isolate Postgres migrations inside a schema via `set local search_path`.
+- `REYLO_DIRECT_URL` environment variable overrides `direct_url` in `.reylo.yaml`.
+
 ## 0.12.0 — 2026-12-22
 
 ### Breaking
