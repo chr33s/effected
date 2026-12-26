@@ -36,43 +36,49 @@ export type Model =
 // Configuration
 // =============================================================================
 
+export type ConfigService = Omit<
+  CreateInteractionRequest,
+  | "model"
+  | "input"
+  | "system_instruction"
+  | "tools"
+  | "previous_interaction_id"
+  | "background"
+  | "generation_config"
+> & {
+  readonly model?: string | undefined
+  /** The tool choice comes from `toolChoice` instead. */
+  readonly generation_config?: Omit<GenerationConfig, "tool_choice"> | undefined
+  /**
+   * Constrain function calls to their schema (`validated` mode). Applies to every tool in a
+   * request, and is also turned on by `Tool.Strict`. Defaults to `false`.
+   */
+  readonly strictJsonSchema?: boolean | undefined
+}
+
 /**
  * Request defaults and scoped overrides. Overrides replace whole fields, except
  * `generation_config`, whose fields merge one by one.
  */
-export class Config extends Context.Service<
-  Config,
-  Omit<
-    CreateInteractionRequest,
-    | "model"
-    | "input"
-    | "system_instruction"
-    | "tools"
-    | "previous_interaction_id"
-    | "background"
-    | "generation_config"
-  > & {
-    readonly model?: string | undefined
-    /** The tool choice comes from `toolChoice` instead. */
-    readonly generation_config?: Omit<GenerationConfig, "tool_choice"> | undefined
-    /**
-     * Constrain function calls to their schema (`validated` mode). Applies to every tool in a
-     * request, and is also turned on by `Tool.Strict`. Defaults to `false`.
-     */
-    readonly strictJsonSchema?: boolean | undefined
-  }
->()("@chr33s/effected-ai-gemini/GeminiLanguageModel/Config") {}
-
-type ConfigService = typeof Config.Service
+export const Config = Context.Reference<ConfigService>(
+  "@chr33s/effected-ai-gemini/GeminiLanguageModel/Config",
+  { defaultValue: () => ({}) }
+)
 
 const mergeConfig = (
   base: ConfigService | undefined,
   overrides: ConfigService | undefined
-): ConfigService => ({
-  ...base,
-  ...overrides,
-  generation_config: { ...base?.generation_config, ...overrides?.generation_config }
-})
+): ConfigService => {
+  const generation_config =
+    base?.generation_config === undefined && overrides?.generation_config === undefined
+      ? undefined
+      : { ...base?.generation_config, ...overrides?.generation_config }
+  return {
+    ...base,
+    ...overrides,
+    ...(generation_config === undefined ? null : { generation_config })
+  }
+}
 
 /** Adds a JSON Schema to the configured formats, in place of any other text format. */
 const withSchema = (
@@ -196,12 +202,11 @@ export const make = Effect.fnUntraced(function* (options: {
     providerOptions: LanguageModel.ProviderOptions,
     toolNameMapper: Tool.NameMapper<ReadonlyArray<Tool.Any>>
   ): Effect.fn.Return<CreateInteractionRequest, AiError.AiError> {
-    const services = yield* Effect.context<never>()
     const {
       model = options.model,
       strictJsonSchema = false,
       ...config
-    } = mergeConfig(options.config, Context.getOrUndefined(services, Config))
+    } = mergeConfig(options.config, yield* Config)
 
     // Google cannot continue from an interaction it does not keep
     const { previousResponseId, incrementalPrompt } =
@@ -217,6 +222,14 @@ export const make = Effect.fnUntraced(function* (options: {
     const { tools, toolChoice } = yield* prepareTools(providerOptions, strictJsonSchema)
     const { responseFormat } = providerOptions
 
+    const generationConfig: GenerationConfig | undefined =
+      config.generation_config === undefined && toolChoice === undefined
+        ? undefined
+        : {
+            ...config.generation_config,
+            ...(toolChoice === undefined ? null : { tool_choice: toolChoice })
+          }
+
     const request: CreateInteractionRequest = {
       ...config,
       model,
@@ -224,7 +237,7 @@ export const make = Effect.fnUntraced(function* (options: {
       system_instruction: systemInstruction,
       previous_interaction_id: previousResponseId,
       ...(tools.length === 0 ? null : { tools }),
-      generation_config: { ...config.generation_config, tool_choice: toolChoice },
+      ...(generationConfig === undefined ? null : { generation_config: generationConfig }),
       ...(responseFormat.type === "json"
         ? {
             response_format: withSchema(
@@ -280,26 +293,12 @@ export const layer = (options: {
 
 /** Overrides request config for the given effect. */
 export const withConfigOverride: {
-  (
-    overrides: ConfigService
-  ): <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.Effect<A, E, Exclude<R, Config>>
-  <A, E, R>(
-    self: Effect.Effect<A, E, R>,
-    overrides: ConfigService
-  ): Effect.Effect<A, E, Exclude<R, Config>>
+  (overrides: ConfigService): <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  <A, E, R>(self: Effect.Effect<A, E, R>, overrides: ConfigService): Effect.Effect<A, E, R>
 } = dual(
   2,
-  <A, E, R>(
-    self: Effect.Effect<A, E, R>,
-    overrides: ConfigService
-  ): Effect.Effect<A, E, Exclude<R, Config>> =>
-    Effect.contextWith((services: Context.Context<never>) =>
-      Effect.provideService(
-        self,
-        Config,
-        mergeConfig(Context.getOrUndefined(services, Config), overrides)
-      )
-    )
+  <A, E, R>(self: Effect.Effect<A, E, R>, overrides: ConfigService): Effect.Effect<A, E, R> =>
+    Effect.updateService(self, Config, (base) => mergeConfig(base, overrides))
 )
 
 // =============================================================================

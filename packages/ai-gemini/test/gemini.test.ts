@@ -404,8 +404,7 @@ describe("previous interactions", () => {
       model: "gemini-helium",
       previous_interaction_id: "v1_1",
       system_instruction: "Be brief",
-      input: [{ type: "user_input", content: [text("b")] }],
-      generation_config: {}
+      input: [{ type: "user_input", content: [text("b")] }]
     })
   })
 
@@ -986,14 +985,21 @@ describe("client", () => {
         yield* gemini.createInteraction({ model: "gemini-helium", input: "x" })
       }).pipe(
         GeminiConfig.withClientTransform(
-          HttpClient.tapRequest((request) => Effect.sync(() => seen.push(request.method)))
+          HttpClient.tapRequest((request) =>
+            Effect.sync(() => seen.push(`inner:${request.method}`))
+          )
+        ),
+        GeminiConfig.withClientTransform(
+          HttpClient.tapRequest((request) =>
+            Effect.sync(() => seen.push(`outer:${request.method}`))
+          )
         ),
         Effect.provide(layer)
       )
     )
     assert.equal(client.sent[0]?.url, "https://proxy.test/v1/interactions")
     assert.equal(client.sent[0]?.headers["x-goog-api-key"], "k")
-    assert.deepEqual(seen, ["POST"])
+    assert.deepEqual(seen, ["outer:POST", "inner:POST"])
   })
 })
 

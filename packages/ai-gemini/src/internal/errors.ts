@@ -194,7 +194,7 @@ const toReason = ({
   const gemini: GeminiErrorMetadata = { code, errorReason }
   const metadata = { gemini }
   const http = {
-    response: { status: response.status, headers: redactHeaders(response) },
+    response: httpResponseDetails(response),
     body
   }
   const description = AiError.buildErrorDescription({

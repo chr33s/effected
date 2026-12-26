@@ -4,6 +4,8 @@ import type { Prompt, Tool } from "effect/ai"
 import { Base64 } from "effect/encoding"
 import type { Content, Step } from "../GeminiSchema.ts"
 
+const textEncoder = new TextEncoder()
+
 const decodeJsonObject = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json))
 )
@@ -214,7 +216,7 @@ const percentDecode = (text: string): Uint8Array =>
       .flatMap((piece) =>
         /^%[\da-f]{2}$/i.test(piece)
           ? [Number.parseInt(piece.slice(1), 16)]
-          : [...new TextEncoder().encode(piece)]
+          : [...textEncoder.encode(piece)]
       )
   )
 

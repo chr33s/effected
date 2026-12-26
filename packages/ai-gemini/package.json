@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/effected-ai-gemini",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Google Gemini provider for Effect AI: LanguageModel and EmbeddingModel over the Gemini API with direct HttpClient calls.",
   "license": "MIT",
   "repository": {

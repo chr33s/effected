@@ -4,7 +4,17 @@
  *
  * @since 0.1.0
  */
-import { Array, Context, Effect, Layer, Redacted, Schema, Stream } from "effect"
+import {
+  Array,
+  Context,
+  Effect,
+  Layer,
+  Redacted,
+  Result,
+  Schema,
+  SchemaTransformation,
+  Stream
+} from "effect"
 import type { Config } from "effect"
 import type { AiError } from "effect/ai"
 import { Sse } from "effect/encoding"
@@ -98,12 +108,16 @@ const UnknownEvent = Schema.Struct({
   event_type: Schema.String.pipe(
     Schema.check(Schema.makeFilter((type: string) => !KNOWN_EVENTS.has(type)))
   )
-})
+}).pipe(
+  Schema.decodeTo(
+    Schema.Null,
+    SchemaTransformation.transform({ decode: () => null, encode: () => ({ event_type: "" }) })
+  )
+)
 
 const decodeEvent = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Union([InteractionEvent, ErrorEvent, UnknownEvent]))
 )
-const isInteractionEvent = Schema.is(InteractionEvent)
 
 const decodeInteraction = HttpClientResponse.schemaBodyJson(Interaction)
 const decodeBatchEmbedContents = HttpClientResponse.schemaBodyJson(BatchEmbedContentsResponse)
@@ -119,7 +133,24 @@ const responseStream = (
     Stream.map((line) => `${line}\n`),
     Stream.pipeThroughChannel(Sse.decode({ maxEventSize: MAX_EVENT_SIZE })),
     Stream.takeWhile((event) => event.data !== "[DONE]"),
-    Stream.mapEffect((event) => decodeEvent(event.data)),
+    Stream.filterMapEffect(
+      Effect.fnUntraced(function* ({ data }) {
+        const decoded = yield* decodeEvent(data)
+        if (decoded === null) {
+          return Result.failVoid
+        }
+        if (decoded.event_type === "error") {
+          return yield* mapErrorResponse({
+            method: "createInteractionStream",
+            response,
+            status: undefined,
+            body: data,
+            error: decoded
+          })
+        }
+        return Result.succeed(decoded)
+      })
+    ),
     Stream.catchTags({
       Retry: (error) => Stream.die(error),
       SseError: (error) => Stream.fail(mapSseError(error, "createInteractionStream")),
@@ -127,18 +158,6 @@ const responseStream = (
         Stream.fromEffect(mapHttpClientError(error, "createInteractionStream")),
       SchemaError: (error) => Stream.fail(mapSchemaError(error, "createInteractionStream"))
     }),
-    Stream.tap((event) =>
-      "error" in event
-        ? mapErrorResponse({
-            method: "createInteractionStream",
-            response,
-            status: undefined,
-            body: JSON.stringify(event),
-            error: event
-          })
-        : Effect.void
-    ),
-    Stream.filter(isInteractionEvent),
     Stream.takeUntil((event) => event.event_type === "interaction.completed")
   )
 
@@ -166,11 +185,11 @@ export const make = Effect.fnUntraced(function* (
   )
 
   const post = (path: string, body: unknown) =>
-    Effect.flatMap(GeminiConfig.getOrUndefined, (config) =>
-      (config?.transformClient?.(httpClient) ?? httpClient).execute(
+    Effect.flatMap(GeminiConfig, (config) =>
+      (config.transformClient?.(httpClient) ?? httpClient).execute(
         HttpClientRequest.post(path, { body: HttpBody.jsonUnsafe(body) })
       )
-    )
+    ).pipe(withRedactedHeaders)
 
   const createInteraction: Service["createInteraction"] = (request) =>
     post("/interactions", request).pipe(
@@ -183,8 +202,7 @@ export const make = Effect.fnUntraced(function* (
       Effect.catchTags({
         HttpClientError: (error) => mapHttpClientError(error, "createInteraction"),
         SchemaError: (error) => Effect.fail(mapSchemaError(error, "createInteraction"))
-      }),
-      withRedactedHeaders
+      })
     )
 
   const createInteractionStream: Service["createInteractionStream"] = (request) =>
@@ -199,8 +217,7 @@ export const make = Effect.fnUntraced(function* (
       ),
       Effect.catchTag("HttpClientError", (error) =>
         mapHttpClientError(error, "createInteractionStream")
-      ),
-      withRedactedHeaders
+      )
     )
 
   const batchEmbedContents: Service["batchEmbedContents"] = ({ model, contents, config }) => {
@@ -216,8 +233,7 @@ export const make = Effect.fnUntraced(function* (
       Effect.catchTags({
         HttpClientError: (error) => mapHttpClientError(error, "batchEmbedContents"),
         SchemaError: (error) => Effect.fail(mapSchemaError(error, "batchEmbedContents"))
-      }),
-      withRedactedHeaders
+      })
     )
   }
 
@@ -227,7 +243,7 @@ export const make = Effect.fnUntraced(function* (
     createInteractionStream,
     batchEmbedContents
   })
-}, withRedactedHeaders)
+})
 
 export const layer = (options: Options): Layer.Layer<GeminiClient, never, HttpClient.HttpClient> =>
   Layer.effect(GeminiClient, make(options))

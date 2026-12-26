@@ -3,7 +3,7 @@
  *
  * @since 0.1.0
  */
-import { Array, Context, Effect, Layer } from "effect"
+import { Array, Context, Effect, Layer, Number, Predicate } from "effect"
 import { AiError, EmbeddingModel, Model as AiModel } from "effect/ai"
 import { dual } from "effect/Function"
 import { GeminiClient } from "./GeminiClient.ts"
@@ -12,11 +12,13 @@ import type { EmbedContentConfig } from "./GeminiSchema.ts"
 
 export type Model = "gemini-embedding-2" | "gemini-embedding-001"
 
+export type ConfigService = EmbedContentConfig & { readonly model?: string | undefined }
+
 /** Request defaults and scoped overrides. */
-export class Config extends Context.Service<
-  Config,
-  EmbedContentConfig & { readonly model?: string | undefined }
->()("@chr33s/effected-ai-gemini/GeminiEmbeddingModel/Config") {}
+export const Config = Context.Reference<ConfigService>(
+  "@chr33s/effected-ai-gemini/GeminiEmbeddingModel/Config",
+  { defaultValue: () => ({}) }
+)
 
 /** The most contents Gemini accepts in one `batchEmbedContents` request. */
 const MAX_BATCH_SIZE = 100
@@ -26,7 +28,7 @@ export const model = (
   model: (string & {}) | Model,
   options: {
     readonly dimensions: number
-    readonly config?: Omit<typeof Config.Service, "model" | "outputDimensionality"> | undefined
+    readonly config?: Omit<ConfigService, "model" | "outputDimensionality"> | undefined
   }
 ): AiModel.Model<
   "gemini",
@@ -44,7 +46,7 @@ export const model = (
 
 export const make = Effect.fnUntraced(function* (options: {
   readonly model: (string & {}) | Model
-  readonly config?: Omit<typeof Config.Service, "model"> | undefined
+  readonly config?: Omit<ConfigService, "model"> | undefined
 }): Effect.fn.Return<EmbeddingModel.EmbeddingModel, never, GeminiClient> {
   const client = yield* GeminiClient
 
@@ -54,10 +56,9 @@ export const make = Effect.fnUntraced(function* (options: {
       Context.getOrUndefined(context, GeminiConfig)
     ],
     embedMany: Effect.fnUntraced(function* ({ inputs }) {
-      const services = yield* Effect.context<never>()
       const { model = options.model, ...config } = {
         ...options.config,
-        ...Context.getOrUndefined(services, Config)
+        ...(yield* Config)
       }
       const responses = yield* Effect.forEach(Array.chunksOf(inputs, MAX_BATCH_SIZE), (chunk) =>
         client.batchEmbedContents({
@@ -78,12 +79,13 @@ export const make = Effect.fnUntraced(function* (options: {
           })
         })
       }
-      const counts = responses.flatMap((response) => response.usageMetadata?.promptTokenCount ?? [])
+      const counts = responses
+        .map((response) => response.usageMetadata?.promptTokenCount)
+        .filter(Predicate.isNotUndefined)
       return {
         results,
         usage: {
-          inputTokens:
-            counts.length === 0 ? undefined : counts.reduce((total, count) => total + count, 0)
+          inputTokens: counts.length === 0 ? undefined : Number.sumAll(counts)
         }
       }
     })
@@ -92,29 +94,16 @@ export const make = Effect.fnUntraced(function* (options: {
 
 export const layer = (options: {
   readonly model: (string & {}) | Model
-  readonly config?: Omit<typeof Config.Service, "model"> | undefined
+  readonly config?: Omit<ConfigService, "model"> | undefined
 }): Layer.Layer<EmbeddingModel.EmbeddingModel, never, GeminiClient> =>
   Layer.effect(EmbeddingModel.EmbeddingModel, make(options))
 
 /** Overrides request config for the given effect. */
 export const withConfigOverride: {
-  (
-    overrides: typeof Config.Service
-  ): <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.Effect<A, E, Exclude<R, Config>>
-  <A, E, R>(
-    self: Effect.Effect<A, E, R>,
-    overrides: typeof Config.Service
-  ): Effect.Effect<A, E, Exclude<R, Config>>
+  (overrides: ConfigService): <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  <A, E, R>(self: Effect.Effect<A, E, R>, overrides: ConfigService): Effect.Effect<A, E, R>
 } = dual(
   2,
-  <A, E, R>(
-    self: Effect.Effect<A, E, R>,
-    overrides: typeof Config.Service
-  ): Effect.Effect<A, E, Exclude<R, Config>> =>
-    Effect.contextWith((services: Context.Context<never>) =>
-      Effect.provideService(self, Config, {
-        ...Context.getOrUndefined(services, Config),
-        ...overrides
-      })
-    )
+  <A, E, R>(self: Effect.Effect<A, E, R>, overrides: ConfigService): Effect.Effect<A, E, R> =>
+    Effect.updateService(self, Config, (base) => ({ ...base, ...overrides }))
 )

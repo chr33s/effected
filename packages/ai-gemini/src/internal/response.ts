@@ -1,4 +1,4 @@
-import { DateTime, Effect, Predicate } from "effect"
+import { DateTime, Effect, Number, Predicate } from "effect"
 import { AiError, IdGenerator, Tool } from "effect/ai"
 import type { LanguageModel, Response } from "effect/ai"
 import type { HttpClientResponse } from "effect/http"
@@ -108,6 +108,8 @@ export const convertInteraction = Effect.fnUntraced(function* (
 
 interface OpenStep {
   step: Step
+  /** Validated id and name for a `function_call` step. */
+  call: { readonly id: string; readonly name: string } | undefined
   /** Accumulated `arguments_delta`s. */
   json: string
   /** The text or reasoning block being streamed. */
@@ -190,7 +192,14 @@ export const streamConverter = Effect.fnUntraced(function* (context: Context) {
   }
 
   const start = Effect.fnUntraced(function* (index: number, step: Step) {
-    const state: OpenStep = { step, json: "", block: undefined, followed: false, annotations: [] }
+    const state: OpenStep = {
+      step,
+      call: undefined,
+      json: "",
+      block: undefined,
+      followed: false,
+      annotations: []
+    }
     open.set(index, state)
     const parts: Array<Response.StreamPartEncoded> = []
     if (step.type === "model_output") {
@@ -204,8 +213,14 @@ export const streamConverter = Effect.fnUntraced(function* (context: Context) {
         ...reasoningDelta(state, contentOf(step["summary"]))
       )
     } else if (step.type === "function_call") {
-      const { id, name } = yield* functionCall(context, step)
-      parts.push({ type: "tool-params-start", id, name, providerExecuted: false })
+      const call = yield* functionCall(context, step)
+      state.call = call
+      parts.push({
+        type: "tool-params-start",
+        id: call.id,
+        name: call.name,
+        providerExecuted: false
+      })
     }
     return parts
   })
@@ -228,7 +243,7 @@ export const streamConverter = Effect.fnUntraced(function* (context: Context) {
     if (delta.type === "arguments_delta") {
       const json = asString(delta["arguments"]) ?? ""
       state.json += json
-      const id = asString(step["id"]) ?? ""
+      const id = state.call?.id ?? ""
       return json === "" ? [] : [{ type: "tool-params-delta", id, delta: json } as const]
     }
     // The deltas of built-in tools have the type of their step
@@ -248,10 +263,10 @@ export const streamConverter = Effect.fnUntraced(function* (context: Context) {
         ? []
         : [{ type: "reasoning-end", id: block, metadata: { gemini: { step } } } as const]
     }
-    if (step.type !== "function_call") {
+    if (state.call === undefined) {
       return toStreamParts(convertStep(context, step))
     }
-    const { id, name } = yield* functionCall(context, step)
+    const { id, name } = state.call
     const params =
       json === ""
         ? (step["arguments"] ?? {})
@@ -280,11 +295,7 @@ export const streamConverter = Effect.fnUntraced(function* (context: Context) {
   return {
     event: Effect.fnUntraced(function* (
       event: InteractionEvent
-    ): Effect.fn.Return<
-      ReadonlyArray<Response.StreamPartEncoded>,
-      AiError.AiError,
-      IdGenerator.IdGenerator
-    > {
+    ): Effect.fn.Return<ReadonlyArray<Response.StreamPartEncoded>, AiError.AiError> {
       switch (event.event_type) {
         case "interaction.created":
           return [yield* responseMetadata(event.interaction)]
@@ -457,7 +468,7 @@ const sourceCollector = Effect.map(IdGenerator.IdGenerator, (idGenerator) => {
 
 const add = (...counts: ReadonlyArray<number | undefined>): number | undefined => {
   const defined = counts.filter(Predicate.isNotUndefined)
-  return defined.length === 0 ? undefined : defined.reduce((total, count) => total + count, 0)
+  return defined.length === 0 ? undefined : Number.sumAll(defined)
 }
 
 const finish = (

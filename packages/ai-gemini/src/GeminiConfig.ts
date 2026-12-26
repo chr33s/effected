@@ -4,7 +4,7 @@
  * @since 0.1.0
  */
 import { Context, Effect } from "effect"
-import { dual } from "effect/Function"
+import { dual, flow } from "effect/Function"
 import type { HttpClient } from "effect/http"
 
 export interface Service {
@@ -12,15 +12,10 @@ export interface Service {
   readonly transformClient?: ((client: HttpClient.HttpClient) => HttpClient.HttpClient) | undefined
 }
 
-/** Context service read by `GeminiClient` on every request. */
-export class GeminiConfig extends Context.Service<GeminiConfig, Service>()(
-  "@chr33s/effected-ai-gemini/GeminiConfig"
-) {
-  static readonly getOrUndefined: Effect.Effect<Service | undefined> = Effect.map(
-    Effect.context<never>(),
-    Context.getOrUndefined(GeminiConfig)
-  )
-}
+/** Context reference read by `GeminiClient` on every request. */
+export const GeminiConfig = Context.Reference<Service>("@chr33s/effected-ai-gemini/GeminiConfig", {
+  defaultValue: () => ({})
+})
 
 /** Runs an effect with a transformed `HttpClient` for its Gemini requests. */
 export const withClientTransform: {
@@ -37,7 +32,11 @@ export const withClientTransform: {
     self: Effect.Effect<A, E, R>,
     transformClient: (client: HttpClient.HttpClient) => HttpClient.HttpClient
   ) =>
-    Effect.flatMap(GeminiConfig.getOrUndefined, (config) =>
-      Effect.provideService(self, GeminiConfig, { ...config, transformClient })
-    )
+    Effect.updateService(self, GeminiConfig, (config) => ({
+      ...config,
+      transformClient:
+        config.transformClient === undefined
+          ? transformClient
+          : flow(config.transformClient, transformClient)
+    }))
 )
