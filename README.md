@@ -12,6 +12,7 @@ A collection of [Effect](https://effect.website) packages and tools.
 | [`@chr33s/effected-dnd`](packages/dnd/README.md)                     | Headless drag-and-drop and sortable components for `effect/ui`            |
 | [`@chr33s/effected-editor`](packages/editor/README.md)               | Rich text editor for `effect/ui` with Schema-validated documents          |
 | [`@chr33s/effected-graphql`](packages/graphql/README.md)             | Schema-first GraphQL server for Effect over HTTP, SSE, and WebSockets     |
+| [`@chr33s/effected-holocron`](packages/holocron/README.md)           | Mintlify-compatible docs engine and UI ported to `effect/ui` & `ui/kit`   |
 | [`@chr33s/effected-i18n`](packages/i18n/README.md)                   | Native fbtee-compatible i18n for Effect and `effect/ui`                   |
 | [`@chr33s/effected-jsonc`](packages/jsonc/README.md)                 | JSONC scanner, parser, AST, formatter, editor, and Effect Schema codecs   |
 | [`@chr33s/effected-query-input`](packages/query-input/README.md)     | Structured search input and typed query parser/SQL compiler               |
