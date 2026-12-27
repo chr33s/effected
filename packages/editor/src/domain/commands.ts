@@ -152,14 +152,18 @@ export const insertContent = (
   const isEmptyBlock = blockLength === 0
   const hasLeading = !isEmptyBlock && here.offset > 0
   const hasTrailing = !isEmptyBlock && here.offset < blockLength
-  const replacement: Array<Node> = []
-  if (hasLeading) {
-    replacement.push({
-      ...here.block.node,
-      content: replaceRange(here.block.node.content, here.offset, blockLength, "", [])
-    })
-  }
-  replacement.push(...nodes)
+  // Spread into a literal, not into `push`, which overflows the stack for a long list.
+  const replacement: Array<Node> = [
+    ...(hasLeading
+      ? [
+          {
+            ...here.block.node,
+            content: replaceRange(here.block.node.content, here.offset, blockLength, "", [])
+          }
+        ]
+      : []),
+    ...nodes
+  ]
   if (hasTrailing) {
     replacement.push(
       element(

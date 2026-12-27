@@ -8,7 +8,6 @@ import type { Result, Schema } from "effect"
 import {
   addMark,
   defaultMarkRank,
-  doc,
   element,
   emptyDoc,
   headingLevel,
@@ -18,10 +17,13 @@ import {
   isSafeTextAlign,
   isText,
   paragraph,
+  rendererFor,
+  safeLinkRel,
   text
 } from "./node.ts"
 import type { Attrs, BlockType, ElementNode, Mark, Node } from "./node.ts"
-import { decodeDoc } from "./schema.ts"
+import { decodeDoc, defaultMaxDepth } from "./schema.ts"
+import type { DocumentLimits } from "./schema.ts"
 
 export type NodeHTMLRenderer = (
   node: ElementNode,
@@ -62,6 +64,11 @@ export interface ParseHTMLRule {
 }
 
 export interface FromHTMLOptions {
+  /**
+   * How many levels of `content` the document may nest. Tags nested deeper are ignored
+   * and their text is kept. Defaults to 200.
+   */
+  readonly maxDepth?: DocumentLimits["maxDepth"]
   readonly rules?: ReadonlyArray<ParseHTMLRule>
 }
 
@@ -72,7 +79,7 @@ export const escapeHTMLAttr = (value: string): string =>
   escapeHTMLText(value).replaceAll('"', "&quot;")
 
 const wrapMark = (mark: Mark, html: string, options?: ToHTMLOptions): string => {
-  const custom = options?.marks?.[mark.type]
+  const custom = rendererFor(options?.marks, mark.type)
   if (custom !== undefined) {
     return custom(mark, html, { escapeAttr: escapeHTMLAttr })
   }
@@ -96,8 +103,9 @@ const wrapMark = (mark: Mark, html: string, options?: ToHTMLOptions): string => 
       if (typeof mark.attrs.target === "string" && mark.attrs.target !== "") {
         extra.push(`target="${escapeHTMLAttr(mark.attrs.target)}"`)
       }
-      if (typeof mark.attrs.rel === "string" && mark.attrs.rel !== "") {
-        extra.push(`rel="${escapeHTMLAttr(mark.attrs.rel)}"`)
+      const rel = safeLinkRel(mark.attrs)
+      if (rel !== undefined) {
+        extra.push(`rel="${escapeHTMLAttr(rel)}"`)
       }
       if (typeof mark.attrs.class === "string" && mark.attrs.class !== "") {
         extra.push(`class="${escapeHTMLAttr(mark.attrs.class)}"`)
@@ -182,7 +190,7 @@ export const toHTML = (node: Node, options?: ToHTMLOptions): string => {
   }
   const renderChildren = () =>
     node.content.map((child) => toHTML(child, options)).join(node.type === "doc" ? "\n" : "")
-  const custom = options?.nodes?.[node.type]
+  const custom = rendererFor(options?.nodes, node.type)
   if (custom !== undefined) {
     return custom(node, {
       renderChildren,
@@ -311,9 +319,18 @@ const parseAttributes = (raw: string): Map<string, string> => {
   return attrs
 }
 
-const parseHtmlTree = (html: string): ReadonlyArray<HtmlNode> => {
+/** An open element, and where its children go. */
+type OpenElement = Pick<HtmlElement, "tag" | "children">
+
+/**
+ * Builds the element tree, at most `maxDepth` elements deep: a deeper element that can
+ * have children is left out, and its children go to the deepest element kept.
+ */
+const parseHtmlTree = (html: string, maxDepth: number): ReadonlyArray<HtmlNode> => {
   const root: Array<HtmlNode> = []
-  const stack: Array<HtmlElement> = []
+  const stack: Array<OpenElement> = []
+  // Open elements per tag, so a closing tag that matches none doesn't search the stack.
+  const openTags = new Map<string, number>()
   const currentChildren = (): Array<HtmlNode> => {
     const top = stack.at(-1)
     return top === undefined ? root : top.children
@@ -321,25 +338,36 @@ const parseHtmlTree = (html: string): ReadonlyArray<HtmlNode> => {
 
   let cursor = 0
   let skipping: string | null = null
-  const tagPattern = /<!--[\s\S]*?-->|<\/?([a-zA-Z][\w:-]*)([^<>]*?)(\/?)>/g
+  let unclosedComment = false
+  // The attributes start with a character a tag name can't have, so each character has one
+  // way to match and a tag without its `>` fails in linear time.
+  const tagPattern = /<!--|<(\/?)([a-zA-Z][\w:-]*)((?:[^\w:<>-][^<>]*)?)>/g
 
-  for (const match of html.matchAll(tagPattern)) {
+  for (let match = tagPattern.exec(html); match !== null; match = tagPattern.exec(html)) {
     const index = match.index
+    const tag = match[2]?.toLowerCase()
+    if (tag === undefined) {
+      // After one comment without its `-->`, no later one has it either.
+      const close = unclosedComment ? -1 : html.indexOf("-->", tagPattern.lastIndex)
+      if (close === -1) {
+        unclosedComment = true
+        continue
+      }
+      tagPattern.lastIndex = close + 3
+    }
     if (index > cursor && skipping === null) {
       const rawText = html.slice(cursor, index)
       if (rawText !== "") {
         currentChildren().push({ kind: "text", value: decodeEntities(rawText) })
       }
     }
-    cursor = index + match[0].length
-    if (match[0].startsWith("<!--")) {
-      continue
-    }
-    const tag = match[1]?.toLowerCase()
+    cursor = tagPattern.lastIndex
     if (tag === undefined) {
       continue
     }
-    const isClosing = match[0].startsWith("</")
+    const isClosing = match[1] === "/"
+    const rawAttrs = match[3] ?? ""
+    const isSelfClosing = rawAttrs.endsWith("/")
     if (skipping !== null) {
       if (isClosing && tag === skipping) {
         skipping = null
@@ -347,28 +375,32 @@ const parseHtmlTree = (html: string): ReadonlyArray<HtmlNode> => {
       continue
     }
     if (isClosing) {
-      for (let i = stack.length - 1; i >= 0; i--) {
-        if (stack[i]?.tag === tag) {
-          stack.length = i
-          break
+      let open = openTags.get(tag) ?? 0
+      while (open > 0) {
+        const closed: string = stack.pop()?.tag ?? tag
+        openTags.set(closed, (openTags.get(closed) ?? 1) - 1)
+        if (closed === tag) {
+          open = 0
         }
       }
       continue
     }
     if (skipTags.has(tag)) {
-      if (match[3] !== "/") {
+      if (!isSelfClosing) {
         skipping = tag
       }
       continue
     }
-    const el: HtmlElement = {
-      tag,
-      attrs: parseAttributes(match[2] ?? ""),
-      children: []
+    const hasChildren = !voidTags.has(tag) && !isSelfClosing
+    const isTooDeep = hasChildren && stack.length >= maxDepth
+    const children: Array<HtmlNode> = isTooDeep ? currentChildren() : []
+    if (!isTooDeep) {
+      const el: HtmlElement = { tag, attrs: parseAttributes(rawAttrs), children }
+      currentChildren().push({ kind: "el", el })
     }
-    currentChildren().push({ kind: "el", el })
-    if (!voidTags.has(tag) && match[3] !== "/") {
-      stack.push(el)
+    if (hasChildren) {
+      stack.push({ tag, children })
+      openTags.set(tag, (openTags.get(tag) ?? 0) + 1)
     }
   }
 
@@ -474,12 +506,13 @@ const findMatchingRule = (
   return undefined
 }
 
+/** Appends to `result`, as spreading a long list into `push` overflows the stack. */
 const collectInline = (
   nodes: ReadonlyArray<HtmlNode>,
   marks: ReadonlyArray<Mark>,
-  options?: FromHTMLOptions
+  options?: FromHTMLOptions,
+  result: Array<Node> = []
 ): Array<Node> => {
-  const result: Array<Node> = []
   for (const node of nodes) {
     if (node.kind === "text") {
       if (node.value !== "") {
@@ -499,12 +532,11 @@ const collectInline = (
     }
     const customMarkMatch = findMatchingRule(options?.rules, "mark", tag, attrs)
     if (customMarkMatch !== undefined && customMarkMatch.rule.mark !== undefined) {
-      result.push(
-        ...collectInline(
-          children,
-          addMark(marks, customMarkMatch.rule.mark, customMarkMatch.attrs),
-          options
-        )
+      collectInline(
+        children,
+        addMark(marks, customMarkMatch.rule.mark, customMarkMatch.attrs),
+        options,
+        result
       )
       continue
     }
@@ -535,7 +567,7 @@ const collectInline = (
         nextMarks = addMark(marks, "link", linkAttrs)
       }
     }
-    result.push(...collectInline(children, nextMarks, options))
+    collectInline(children, nextMarks, options, result)
   }
   return result
 }
@@ -557,9 +589,9 @@ const inlineBlockTypes: ReadonlySet<string> = new Set(["paragraph", "heading", "
 
 const convertBlocks = (
   nodes: ReadonlyArray<HtmlNode>,
-  options?: FromHTMLOptions
+  options?: FromHTMLOptions,
+  blocks: Array<ElementNode> = []
 ): Array<ElementNode> => {
-  const blocks: Array<ElementNode> = []
   let looseInline: Array<HtmlNode> = []
 
   const flushInline = () => {
@@ -570,7 +602,7 @@ const convertBlocks = (
     looseInline = []
     const hasNonWhitespace = inlines.some((n) => isText(n) && n.text.trim() !== "")
     if (hasNonWhitespace) {
-      blocks.push(paragraph(...inlines))
+      blocks.push(element("paragraph", inlines))
     }
   }
 
@@ -659,7 +691,7 @@ const convertBlocks = (
       tag === "tfoot"
     ) {
       flushInline()
-      blocks.push(...convertBlocks(children, options))
+      convertBlocks(children, options, blocks)
     } else {
       looseInline.push(node)
     }
@@ -672,6 +704,7 @@ const convertBlocks = (
  * Parses an HTML string into a document without requiring a DOM, then
  * decodes it with `DocSchema`. A custom `parseHTML` rule can build a node
  * the Schema refuses, such as a paragraph holding blocks, which fails.
+ * Tags nested past `maxDepth` are ignored, and their text is kept.
  */
 export const fromHTML = (
   html: string,
@@ -686,6 +719,9 @@ export const fromHTML = (
           )
         }
       : options
-  const blocks = convertBlocks(parseHtmlTree(html), sortedOptions)
-  return decodeDoc(blocks.length === 0 ? emptyDoc() : doc(...blocks))
+  const maxDepth = options?.maxDepth ?? defaultMaxDepth
+  // Each element makes at most one level of `content`; the document and a paragraph around
+  // loose text add two more.
+  const blocks = convertBlocks(parseHtmlTree(html, maxDepth - 2), sortedOptions)
+  return decodeDoc(blocks.length === 0 ? emptyDoc() : element("doc", blocks), { maxDepth })
 }

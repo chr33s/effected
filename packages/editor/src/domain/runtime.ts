@@ -52,7 +52,7 @@ import type {
   Node as EditorNode,
   Selection
 } from "./node.ts"
-import { decodeDoc, documentSchemas } from "./schema.ts"
+import { decodeDoc, defaultMaxDepth, documentSchemas } from "./schema.ts"
 import type { DocumentSchemas, EditorState, JSONElementNode, Snapshot } from "./schema.ts"
 
 export type { EditorState, Snapshot } from "./schema.ts"
@@ -479,6 +479,8 @@ export const parseShortcut = (pattern: string, command: string, args: Args = {})
 export interface BuildSchemaOptions {
   /** Maximum number of undo history entries retained. Defaults to 100. */
   readonly historyLimit?: number
+  /** How many levels of `content` a decoded or parsed document may nest. Defaults to 200. */
+  readonly maxDepth?: number
 }
 
 const flattenExtensions = (extensions: ReadonlyArray<Extension>): ReadonlyArray<Extension> => {
@@ -592,6 +594,7 @@ export const buildSchema = (
   const markExcludes = (type: string): ReadonlySet<string> => markExcludesMap.get(type) ?? emptySet
   const markInclusive = (type: string): boolean => markInclusiveMap.get(type) ?? true
   const historyLimit = Math.max(1, options?.historyLimit ?? 100)
+  const maxDepth = options?.maxDepth ?? defaultMaxDepth
 
   return {
     commands,
@@ -608,8 +611,8 @@ export const buildSchema = (
     storage,
     historyLimit,
     htmlOptions: { nodes: nodeRenderers, marks: markRenderers, markRank },
-    parseHTMLOptions: { rules: parseHTMLRules },
-    documents: documentSchemas(nodeTypes),
+    parseHTMLOptions: { rules: parseHTMLRules, maxDepth },
+    documents: documentSchemas(nodeTypes, { maxDepth }),
     isTextblock: (type) => textblocks.has(type),
     onTransactionHooks
   }
@@ -1256,28 +1259,31 @@ export const wordCount = (doc: ElementNode, schema?: Pick<EditorSchema, "isTextb
 /** Generates static HTML from a document or Tiptap JSON using the provided extensions (like `@tiptap/html`). */
 export const generateHTML = (
   doc: EditorNode | JSONElementNode,
-  extensions: ReadonlyArray<Extension>
+  extensions: ReadonlyArray<Extension>,
+  options?: Pick<BuildSchemaOptions, "maxDepth">
 ): string => {
-  const schema = buildSchema(extensions)
-  const decoded = Result.getOrElse(decodeDoc(doc), () => emptyDoc())
+  const schema = buildSchema(extensions, options)
+  const decoded = Result.getOrElse(decodeDoc(doc, options), () => emptyDoc())
   return toHTML(decoded, schema.htmlOptions)
 }
 
 /** Parses HTML into a validated document using the provided extensions (like `@tiptap/html`). */
 export const generateJSON = (
   html: string,
-  extensions: ReadonlyArray<Extension>
+  extensions: ReadonlyArray<Extension>,
+  options?: Pick<BuildSchemaOptions, "maxDepth">
 ): Result.Result<ElementNode, Schema.SchemaError> => {
-  const schema = buildSchema(extensions)
+  const schema = buildSchema(extensions, options)
   return fromHTML(html, schema.parseHTMLOptions)
 }
 
 /** Extracts plain text from a document or Tiptap JSON using the provided extensions. */
 export const generateText = (
   doc: ElementNode | JSONElementNode,
-  extensions: ReadonlyArray<Extension>
+  extensions: ReadonlyArray<Extension>,
+  options?: Pick<BuildSchemaOptions, "maxDepth">
 ): string => {
-  const schema = buildSchema(extensions)
-  const decoded = Result.getOrElse(decodeDoc(doc), () => emptyDoc())
+  const schema = buildSchema(extensions, options)
+  const decoded = Result.getOrElse(decodeDoc(doc, options), () => emptyDoc())
   return plainText(decoded, schema)
 }

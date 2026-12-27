@@ -67,6 +67,38 @@ export interface Located {
 export const isSafeHref = (href: string): boolean =>
   /^(https?:\/\/|mailto:|tel:|\/(?!\/)|#)/i.test(href.trim())
 
+/** Link targets that stay in the tab or frame tree of the page, so no page gets a `window.opener`. */
+const sameTabTargets: ReadonlySet<string> = new Set(["", "_self", "_parent", "_top"])
+
+/**
+ * The `rel` to render for a link, from attrs the document's author chose. It never has
+ * `opener`, and has `noopener` when `target` can open a tab, so the linked page can't
+ * redirect this one. Returns `undefined` when there is nothing to render.
+ */
+export const safeLinkRel = (attrs: Attrs): string | undefined => {
+  const target = typeof attrs.target === "string" ? attrs.target.toLowerCase() : ""
+  const tokens = (typeof attrs.rel === "string" ? attrs.rel : "")
+    .split(/\s+/)
+    .filter((token) => token !== "" && token.toLowerCase() !== "opener")
+  if (
+    !sameTabTargets.has(target) &&
+    !tokens.some((token) => /^(?:noopener|noreferrer)$/i.test(token))
+  ) {
+    tokens.push("noopener")
+  }
+  return tokens.length > 0 ? tokens.join(" ") : undefined
+}
+
+/**
+ * The renderer registered for a node or mark `type`. A document can name any type, so
+ * `valueOf` or `constructor` must not find what the record inherits.
+ */
+export const rendererFor = <T>(
+  renderers: Readonly<Record<string, T>> | undefined,
+  type: string
+): T | undefined =>
+  renderers !== undefined && Object.hasOwn(renderers, type) ? renderers[type] : undefined
+
 /** Validates that an image URL uses a safe scheme or base64 image data URI. */
 export const isSafeMediaSrc = (src: string): boolean =>
   isSafeHref(src) || /^data:image\/(png|jpe?g|gif|webp|avif);base64,/i.test(src.trim())

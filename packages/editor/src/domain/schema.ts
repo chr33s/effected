@@ -7,8 +7,16 @@
  * attrs and children, and encode back to JSON without the empty ones.
  */
 
-import { Effect, Option, Schema, SchemaGetter, SchemaTransformation } from "effect"
-import type { Result } from "effect"
+import {
+  Effect,
+  Option,
+  Predicate,
+  Result,
+  Schema,
+  SchemaGetter,
+  SchemaIssue,
+  SchemaTransformation
+} from "effect"
 
 export const builtInBlockTypes = [
   "doc",
@@ -44,15 +52,33 @@ export const AttrsSchema = Schema.Record(Schema.String, AttrValueSchema)
 export type Attrs = typeof AttrsSchema.Type
 
 /**
+ * The encoded side of `schema`, checked by `is` alone. Decoding from
+ * `Schema.toEncoded(schema)` validates a whole subtree before `schema` does it
+ * again, which in a recursive Schema costs depth times size. A JSON codec or JSON
+ * Schema derived from it still has the full encoded form.
+ */
+const shallowEncoded = <S extends Schema.Top>(
+  schema: S,
+  expected: string,
+  is: (input: unknown) => boolean
+) =>
+  Schema.declare((input): input is S["Encoded"] => is(input), {
+    expected,
+    toCodecJson: () =>
+      Schema.link<S["Encoded"]>()(Schema.toEncoded(schema), SchemaTransformation.passthrough())
+  })
+
+/**
  * A key JSON may leave out: decoded as `empty` when missing, and left out of
- * the JSON again when it is empty.
+ * the JSON again when it is empty. `encoded` is the encoded side.
  */
 const optionalWhenEmpty = <S extends Schema.Top>(
   schema: S,
   empty: S["Encoded"],
-  isEmpty: (value: S["Encoded"]) => boolean
+  isEmpty: (value: S["Encoded"]) => boolean,
+  encoded: Schema.Codec<S["Encoded"], S["Encoded"]> = Schema.toEncoded(schema)
 ) =>
-  Schema.optionalKey(Schema.toEncoded(schema)).pipe(
+  Schema.optionalKey(encoded).pipe(
     Schema.decodeTo(schema, {
       decode: SchemaGetter.transformOptional((value: Option.Option<S["Encoded"]>) =>
         Option.some(Option.getOrElse(value, () => empty))
@@ -68,6 +94,17 @@ const optionalAttrs = <S extends Schema.Top & { readonly Encoded: object }>(sche
 
 const optionalArray = <S extends Schema.Top>(item: S) =>
   optionalWhenEmpty(Schema.Array(item), [], (value) => value.length === 0)
+
+/** A node's `content`: an `optionalWhenEmpty` list whose children are validated once. */
+const optionalContent = <S extends Schema.Top & { readonly Encoded: ReadonlyArray<JSONNode> }>(
+  content: S
+) =>
+  optionalWhenEmpty(
+    content,
+    [],
+    (value) => value.length === 0,
+    shallowEncoded(content, "array", Array.isArray)
+  )
 
 export const MarkSchema = Schema.Struct({
   type: Schema.String,
@@ -124,16 +161,19 @@ export const marksEqual = (left: ReadonlyArray<Mark>, right: ReadonlyArray<Mark>
 }
 
 type HardBreakNode = typeof HardBreakSchema.Type
-type InlineInputNode = TextNode | HardBreakNode | ElementNode
+/** An inline extension node that its own Schema has yet to decode. */
+type InlineInputNode = TextNode | HardBreakNode | JSONElementNode
 
-const isInlineText = (node: InlineInputNode | Node): node is TextNode =>
+const isInlineText = (node: InlineInputNode): node is TextNode =>
   node.type === "text" && "text" in node
 
 const isHardBreak = (node: InlineInputNode): node is HardBreakNode =>
   node.type === "hardBreak" && !("content" in node)
 
-const foldInline = (nodes: ReadonlyArray<InlineInputNode>): ReadonlyArray<Node> => {
-  const folded: Array<Node> = []
+const foldInline = (
+  nodes: ReadonlyArray<InlineInputNode>
+): ReadonlyArray<TextNode | JSONElementNode> => {
+  const folded: Array<TextNode | JSONElementNode> = []
   let joinNext = false
   for (const node of nodes) {
     if (!isInlineText(node) && !isHardBreak(node)) {
@@ -163,7 +203,9 @@ const foldInline = (nodes: ReadonlyArray<InlineInputNode>): ReadonlyArray<Node> 
   return folded
 }
 
-const unfoldInline = (nodes: ReadonlyArray<Node>): ReadonlyArray<InlineInputNode> =>
+const unfoldInline = (
+  nodes: ReadonlyArray<TextNode | JSONElementNode>
+): ReadonlyArray<InlineInputNode> =>
   nodes.flatMap((node): ReadonlyArray<InlineInputNode> => {
     if (!isInlineText(node)) {
       return [node]
@@ -179,11 +221,25 @@ const unfoldInline = (nodes: ReadonlyArray<Node>): ReadonlyArray<InlineInputNode
 /**
  * A paragraph's or heading's children: text, hard breaks (held as `"\n"`),
  * and inline atom/extension element nodes (e.g. `mention`, inline `image`).
+ * Extension nodes pass the first step as they are and decode in the second, once.
  */
 const makeInlineContentSchema = (inlineElement: ElementCodec) =>
-  Schema.Array(Schema.Union([TextNodeSchema, HardBreakSchema, inlineElement])).pipe(
+  Schema.Array(
+    Schema.Union([
+      TextNodeSchema,
+      HardBreakSchema,
+      shallowEncoded(
+        inlineElement,
+        "an inline node",
+        (input) =>
+          Predicate.isObject(input) &&
+          input.type !== "text" &&
+          (input.type !== "hardBreak" || "content" in input)
+      )
+    ])
+  ).pipe(
     Schema.decodeTo(
-      Schema.Array(Schema.Union([Schema.toType(TextNodeSchema), Schema.toType(inlineElement)])),
+      Schema.Array(Schema.Union([Schema.toType(TextNodeSchema), inlineElement])),
       SchemaTransformation.transform({ decode: foldInline, encode: unfoldInline })
     )
   )
@@ -246,7 +302,7 @@ type ElementCodec = Schema.Codec<ElementNode, JSONElementNode>
 const elementOf = <
   T extends Schema.Top,
   A extends Schema.Top & { readonly Encoded: object },
-  C extends Schema.Top
+  C extends Schema.Top & { readonly Encoded: JSONNode }
 >(
   type: T,
   attrs: A,
@@ -255,7 +311,7 @@ const elementOf = <
   Schema.Struct({
     type,
     attrs: optionalAttrs(attrs),
-    content: optionalArray(child)
+    content: optionalContent(Schema.Array(child))
   })
 
 /** A textblock whose children are text, hard breaks, and inline extension nodes. */
@@ -271,7 +327,7 @@ const inlineBlockOf = <
   Schema.Struct({
     type,
     attrs: optionalAttrs(attrs),
-    content: optionalWhenEmpty(inlineContent, [], (value) => value.length === 0)
+    content: optionalContent(inlineContent)
   })
 
 const CodeBlockSchema = elementOf(Schema.Literal("codeBlock"), AttrsSchema, TextNodeSchema)
@@ -284,14 +340,74 @@ export interface DocumentSchemas {
   readonly doc: ElementCodec
 }
 
+/** How many levels of `content` a document may nest by default. */
+export const defaultMaxDepth = 200
+
+export interface DocumentLimits {
+  /**
+   * How many levels of `content` a document may nest. Decoding a deeper one fails.
+   * Defaults to 200. Decoding recurses, so a limit in the high hundreds can overflow
+   * the call stack.
+   */
+  readonly maxDepth?: number
+}
+
+/** Whether `input` nests `content` deeper than `maxDepth`, found without recursion. */
+const nestsDeeperThan = (input: unknown, maxDepth: number): boolean => {
+  let level: ReadonlyArray<unknown> = [input]
+  for (let depth = 0; level.length > 0; depth++) {
+    const next: Array<unknown> = []
+    for (const node of level) {
+      if (!Predicate.isObject(node) || !Array.isArray(node.content) || node.content.length === 0) {
+        continue
+      }
+      if (depth >= maxDepth) {
+        return true
+      }
+      for (const child of node.content) {
+        next.push(child)
+      }
+    }
+    level = next
+  }
+  return false
+}
+
+const depthMessage = (maxDepth: number): string =>
+  `Expected a document nested at most ${maxDepth} levels deep`
+
+/** Checks the depth of the input before `schema`, which recurses, decodes it. */
+const withinDepth = <T, E>(schema: Schema.Codec<T, E>, maxDepth: number): Schema.Codec<T, E> =>
+  shallowEncoded(schema, "a node", Predicate.isObject)
+    .check(
+      Schema.makeFilter((input: E) =>
+        nestsDeeperThan(input, maxDepth) ? depthMessage(maxDepth) : undefined
+      )
+    )
+    .pipe(Schema.decodeTo(schema, SchemaTransformation.passthrough<E>()))
+
 /**
  * Builds the document codecs. A built-in node has its own attrs Schema and children: a textblock holds
  * text (and inline extension nodes), a list holds list items, and the document, a blockquote or a list
  * item holds blocks. Any other type is an extension's node, which takes any
  * attrs and children. With `nodeTypes`, only the extension types it lists
- * decode.
+ * decode. Input nested deeper than `limits.maxDepth` doesn't decode.
  */
-export const documentSchemas = (nodeTypes?: ReadonlySet<string>): DocumentSchemas => {
+export const documentSchemas = (
+  nodeTypes?: ReadonlySet<string>,
+  limits?: DocumentLimits
+): DocumentSchemas => {
+  const { node, element, doc } = recursiveSchemas(nodeTypes)
+  const maxDepth = limits?.maxDepth ?? defaultMaxDepth
+  return {
+    node: withinDepth(node, maxDepth),
+    element: withinDepth(element, maxDepth),
+    doc: withinDepth(doc, maxDepth)
+  }
+}
+
+/** The codecs of `documentSchemas` without the depth check. */
+const recursiveSchemas = (nodeTypes?: ReadonlySet<string>): DocumentSchemas => {
   const ExtensionType = Schema.String.check(
     Schema.makeFilter(
       (type: string) =>
@@ -389,29 +505,49 @@ export const EditorStateSchema = Schema.Struct({
 
 export type EditorState = typeof EditorStateSchema.Type
 
-/** Decodes a document, Tiptap JSON included, with extension nodes of any type. */
-export const decodeDoc: (input: unknown) => Result.Result<ElementNode, Schema.SchemaError> =
-  Schema.decodeUnknownResult(DocSchema)
+type DocDecoder = (input: unknown) => Result.Result<ElementNode, Schema.SchemaError>
+
+/** Runs `decode`, which recurses, only on input within the depth limit. */
+const decodeWithin = (
+  decode: DocDecoder,
+  input: unknown,
+  limits: DocumentLimits | undefined
+): Result.Result<ElementNode, Schema.SchemaError> => {
+  const maxDepth = limits?.maxDepth ?? defaultMaxDepth
+  return nestsDeeperThan(input, maxDepth)
+    ? Result.fail(
+        new Schema.SchemaError(new SchemaIssue.InvalidValue({ message: depthMessage(maxDepth) }))
+      )
+    : decode(input)
+}
+
+const decodeOpen: DocDecoder = Schema.decodeUnknownResult(recursiveSchemas().doc)
+
+/**
+ * Decodes a document, Tiptap JSON included, with extension nodes of any type.
+ * One nested deeper than `limits.maxDepth` fails.
+ */
+export const decodeDoc = (
+  input: unknown,
+  limits?: DocumentLimits
+): Result.Result<ElementNode, Schema.SchemaError> => decodeWithin(decodeOpen, input, limits)
 
 /** Encodes a document as Tiptap JSON. */
 export const encodeDoc: (doc: ElementNode) => Result.Result<JSONElementNode, Schema.SchemaError> =
   Schema.encodeResult(DocSchema)
 
-export interface FromJSONOptions {
+export interface FromJSONOptions extends DocumentLimits {
   /** Extension node types allowed beyond the built-in StarterKit types. */
   readonly allowedTypes?: ReadonlySet<string>
 }
 
 const noExtensionTypes: ReadonlySet<string> = new Set()
-const restrictedDecoders = new WeakMap<
-  ReadonlySet<string>,
-  (input: unknown) => Result.Result<ElementNode, Schema.SchemaError>
->()
+const restrictedDecoders = new WeakMap<ReadonlySet<string>, DocDecoder>()
 
 const decoderFor = (allowedTypes: ReadonlySet<string>) => {
   let decode = restrictedDecoders.get(allowedTypes)
   if (decode === undefined) {
-    decode = Schema.decodeUnknownResult(documentSchemas(allowedTypes).doc)
+    decode = Schema.decodeUnknownResult(recursiveSchemas(allowedTypes).doc)
     restrictedDecoders.set(allowedTypes, decode)
   }
   return decode
@@ -419,13 +555,13 @@ const decoderFor = (allowedTypes: ReadonlySet<string>) => {
 
 /**
  * Decodes Tiptap JSON into a document. Extension nodes decode only when
- * `allowedTypes` lists their type.
+ * `allowedTypes` lists their type, and a document nested deeper than `maxDepth` fails.
  */
 export const fromJSON = (
   value: unknown,
   options?: FromJSONOptions
 ): Result.Result<ElementNode, Schema.SchemaError> =>
-  decoderFor(options?.allowedTypes ?? noExtensionTypes)(value)
+  decodeWithin(decoderFor(options?.allowedTypes ?? noExtensionTypes), value, options)
 
 /** Encodes a node as Tiptap JSON, leaving out empty attrs, marks, and content. */
 export const toJSON: (node: Node) => Result.Result<JSONNode, Schema.SchemaError> =

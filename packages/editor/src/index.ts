@@ -91,7 +91,7 @@ export {
   documentSchemas,
   toJSON
 } from "./domain/schema.ts"
-export type { DocumentSchemas, FromJSONOptions } from "./domain/schema.ts"
+export type { DocumentLimits, DocumentSchemas, FromJSONOptions } from "./domain/schema.ts"
 
 export {
   Extension,

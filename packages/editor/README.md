@@ -105,7 +105,13 @@ if (next !== null) {
 }
 ```
 
-Use `decodeDoc`, `fromJSON(json, { allowedTypes: schema.nodeTypes })`, and `fromHTML` to decode documents (returning `Result<ElementNode, SchemaError>`). Hard breaks are `"\n"` in paragraph/heading text and round-trip as `hardBreak` nodes in Tiptap JSON.
+Use `decodeDoc`, `fromJSON(json, { allowedTypes: schema.nodeTypes })`, and `fromHTML` to decode documents (returning `Result<ElementNode, SchemaError>`). For documents from other people, prefer `fromJSON` with `allowedTypes`, which refuses node types your extensions don't register. Hard breaks are `"\n"` in paragraph/heading text and round-trip as `hardBreak` nodes in Tiptap JSON.
+
+### Untrusted documents
+
+- Documents may nest `content` up to 200 levels deep. `decodeDoc`, `fromJSON` and the document Schemas fail on deeper ones, so `generateHTML` and `generateText` treat those as empty. `fromHTML` ignores the tags that nest deeper and keeps their text. Change the limit with `maxDepth` in the options of `decodeDoc`, `fromJSON`, `fromHTML`, `documentSchemas`, `buildSchema`, `generateHTML`, `generateJSON` and `generateText`. Decoding recurses, so a limit in the high hundreds can overflow the call stack. The `Editor` component always uses 200.
+- Rendered links never have `rel="opener"`, and have `rel="noopener"` when their `target` can open a tab, unless their `rel` has `noreferrer`.
+- The editor draws `image` and `youtube` nodes only with their extension or a `nodeViews` entry, and `insertContent` refuses node types that no extension registers.
 
 ## Subpath exports
 

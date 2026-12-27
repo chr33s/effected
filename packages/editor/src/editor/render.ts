@@ -14,6 +14,8 @@ import {
   lengthOf,
   pathEqual,
   pathKey,
+  rendererFor,
+  safeLinkRel,
   selectionBounds,
   spansOf
 } from "../domain/node.ts"
@@ -170,7 +172,7 @@ const wrapMarks = (
   )
   let current: ReadonlyArray<Piece> = children
   for (const item of sorted) {
-    const custom = state.markViews?.[item.type]
+    const custom = rendererFor(state.markViews, item.type)
     if (custom !== undefined) {
       current = [
         custom(h, item, {
@@ -210,8 +212,9 @@ const wrapMarks = (
         if (typeof item.attrs.target === "string" && item.attrs.target !== "") {
           link = link.attr("target", item.attrs.target)
         }
-        if (typeof item.attrs.rel === "string" && item.attrs.rel !== "") {
-          link = link.attr("rel", item.attrs.rel)
+        const rel = safeLinkRel(item.attrs)
+        if (rel !== undefined) {
+          link = link.attr("rel", rel)
         }
         current = [link.children(current)]
         break
@@ -326,7 +329,7 @@ const renderInline = (
       textRun = []
     }
     const childPath = [...path, childIdx]
-    const customInline = state.nodeViews?.[child.type]
+    const customInline = rendererFor(state.nodeViews, child.type)
     if (customInline !== undefined) {
       pieces.push(
         customInline(h, child, {
@@ -408,7 +411,7 @@ const renderNode = (
     ...nodeDecorationClasses(decorations, path)
   ]
 
-  const customView = state.nodeViews?.[node.type]
+  const customView = rendererFor(state.nodeViews, node.type)
   if (customView !== undefined) {
     const renderedChildren = state.schema.isTextblock(node.type)
       ? (() => {
@@ -434,6 +437,14 @@ const renderNode = (
       .on("pointerdown", () => EditorMessage.PressedNode({ path: [...path] }), {
         preventDefault: true
       })
+  }
+  // These load a URL the document's author chose, so only an editor that has the extension
+  // draws them, as in `toHTML`.
+  if (
+    (node.type === "image" || node.type === "youtube") &&
+    !state.schema.nodeTypes.has(node.type)
+  ) {
+    return h.span.key(pathKey(path))
   }
   if (node.type === "image") {
     const src = typeof node.attrs.src === "string" ? node.attrs.src : ""

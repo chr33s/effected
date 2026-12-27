@@ -1,6 +1,6 @@
 /** Built-in extensions mirroring `@tiptap/starter-kit`. */
 
-import { Effect, Option, Result, Schema } from "effect"
+import { Effect, Option, Predicate, Result, Schema } from "effect"
 import {
   clearContent,
   cutRange,
@@ -22,6 +22,7 @@ import {
   wrapIn,
   wrapInList
 } from "../domain/commands.ts"
+import type { InsertableContent } from "../domain/commands.ts"
 import {
   autolinkRule,
   boldRule,
@@ -89,12 +90,16 @@ import {
   snapshot,
   withArgs
 } from "../domain/runtime.ts"
-import type { Command, ExtensionOptions, Extension as ExtensionShape } from "../domain/runtime.ts"
+import type {
+  Command,
+  EditorSchema,
+  ExtensionOptions,
+  Extension as ExtensionShape
+} from "../domain/runtime.ts"
 import {
   AttrsSchema,
   HeadingLevelInputSchema,
   HeadingLevelSchema,
-  NodeSchema,
   PathSchema,
   PositionSchema
 } from "../domain/schema.ts"
@@ -122,8 +127,20 @@ const LevelArgs = Schema.Struct({
   level: withDefault(HeadingLevelInputSchema, 1)
 })
 
-/** Text, HTML, a node, or a list of nodes, as `insertContent` takes them. */
-const ContentSchema = Schema.Union([Schema.String, NodeSchema, Schema.Array(NodeSchema)])
+/**
+ * Decodes the text, HTML, node, or list of nodes `insertContent` takes. Nodes decode with
+ * the editor's own document Schema, which knows its node types. Returns `null` for others.
+ */
+const decodeContent = (content: unknown, schema: EditorSchema): InsertableContent | null => {
+  if (Predicate.isString(content)) {
+    return content
+  }
+  const decode = Schema.decodeUnknownResult(schema.documents.node)
+  const decoded: Result.Result<InsertableContent, Schema.SchemaError> = Array.isArray(content)
+    ? Result.all(content.map((node) => decode(node)))
+    : decode(content)
+  return Result.getOrElse(decoded, () => null)
+}
 
 const TypedAttrsArgs = Schema.Struct({
   type: Schema.String,
@@ -584,25 +601,31 @@ export const Keymap: ExtensionShape = Extension.define({
         editOutcome(insertText(state, text, schema, { paste }))
     ),
     insertContent: withArgs(
-      Schema.Struct({ content: ContentSchema }),
-      ({ state, schema }, { content }) =>
-        editOutcome(insertContent(state, content, schema, schema.parseHTMLOptions))
+      Schema.Struct({ content: Schema.Unknown }),
+      ({ state, schema }, args) => {
+        const content = decodeContent(args.content, schema)
+        return content === null
+          ? null
+          : editOutcome(insertContent(state, content, schema, schema.parseHTMLOptions))
+      }
     ),
     insertContentAt: withArgs(
       Schema.Union([
-        Schema.Struct({ position: PositionSchema, content: ContentSchema }),
+        Schema.Struct({ position: PositionSchema, content: Schema.Unknown }),
         Schema.Struct({
           from: PositionSchema,
           to: Schema.optionalKey(PositionSchema),
-          content: ContentSchema
+          content: Schema.Unknown
         })
       ]),
       ({ state, schema }, args) => {
+        const content = decodeContent(args.content, schema)
+        if (content === null) {
+          return null
+        }
         const target =
           "position" in args ? args.position : { from: args.from, to: args.to ?? args.from }
-        return editOutcome(
-          insertContentAt(state, target, args.content, schema, schema.parseHTMLOptions)
-        )
+        return editOutcome(insertContentAt(state, target, content, schema, schema.parseHTMLOptions))
       }
     ),
     deleteSelection: ({ state, schema }) =>
