@@ -119,6 +119,105 @@ const parserOptions = {
   frontmatter: RawPageFrontmatter
 } satisfies MarkdownParser.Options<typeof RawPageFrontmatter>
 
+const RE_CODE_FENCE_OPEN = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/
+const RE_CONTAINER_ISLAND_OPEN =
+  /^[ ]{0,3}(:{3,})([^\s\p{P}\p{S}](?:[-_]*[^\s\p{P}\p{S}])*)(?:\[(?:[^[\]\n]|\[[^[\]\n]*\])*\])?(?:\{(?:"[^"\n]*"|'[^'\n]*'|[^}"'\n])*\})?[ \t]*$/u
+const RE_ISLAND_FENCE_CLOSE = /^[ ]{0,3}(:{3,})[ \t]*$/
+
+const findIslandFenceProblems = (
+  raw: string
+): ReadonlyArray<{ readonly line: number; readonly message: string }> => {
+  const lines = raw.split(/\r?\n/)
+  const problems: Array<{ readonly line: number; readonly message: string }> = []
+  let i = 0
+
+  // Skip leading YAML frontmatter block
+  if (lines[0] !== undefined && /^---[ \t]*$/.test(lines[0])) {
+    for (let j = 1; j < lines.length; j++) {
+      if (/^(?:---|\.\.\.)[ \t]*$/.test(lines[j] ?? "")) {
+        i = j + 1
+        break
+      }
+    }
+  }
+
+  let codeFenceChar: "`" | "~" | undefined
+  let codeFenceLen = 0
+  const openStack: Array<{
+    readonly name: string
+    readonly line: number
+    readonly fenceLength: number
+  }> = []
+
+  for (; i < lines.length; i++) {
+    const line = lines[i] ?? ""
+    const lineNumber = i + 1
+
+    if (codeFenceChar !== undefined) {
+      const trimmed = line.replace(/^[ ]{0,3}/, "")
+      if (
+        trimmed.startsWith(codeFenceChar.repeat(codeFenceLen)) &&
+        new RegExp(`^\\${codeFenceChar}{${codeFenceLen},}[ \\t]*$`).test(trimmed)
+      ) {
+        codeFenceChar = undefined
+        codeFenceLen = 0
+      }
+      continue
+    }
+
+    const codeOpen = RE_CODE_FENCE_OPEN.exec(line)
+    if (codeOpen !== null) {
+      const fence = codeOpen[1] ?? ""
+      const info = codeOpen[2] ?? ""
+      const char: "`" | "~" = fence.startsWith("~") ? "~" : "`"
+      if (char === "~" || !info.includes("`")) {
+        codeFenceChar = char
+        codeFenceLen = fence.length
+        continue
+      }
+    }
+
+    const closeMatch = RE_ISLAND_FENCE_CLOSE.exec(line)
+    if (closeMatch !== null) {
+      const closeFence = closeMatch[1] ?? ":::"
+      const closeLen = closeFence.length
+      let closeIdx = -1
+      for (let j = openStack.length - 1; j >= 0; j--) {
+        const entry = openStack[j]
+        if (entry !== undefined && entry.fenceLength <= closeLen) {
+          closeIdx = j
+        }
+      }
+      if (closeIdx === -1) {
+        problems.push({
+          line: lineNumber,
+          message: `Unmatched closing island fence "${closeFence}" (no enclosing island with ${closeLen} or fewer colons is open).`
+        })
+      } else {
+        openStack.length = closeIdx
+      }
+      continue
+    }
+
+    const openMatch = RE_CONTAINER_ISLAND_OPEN.exec(line)
+    if (openMatch !== null) {
+      const fence = openMatch[1] ?? ":::"
+      const name = openMatch[2] ?? ""
+      const fenceLength = fence.length
+      const parent = openStack.at(-1)
+      if (parent !== undefined && parent.fenceLength <= fenceLength) {
+        problems.push({
+          line: lineNumber,
+          message: `Nested island "${name}" uses a ${fenceLength}-colon fence inside "${parent.name}" (line ${parent.line}, ${parent.fenceLength}-colon fence); use a longer outer fence (e.g. ${":".repeat(fenceLength + 1)}${parent.name}).`
+        })
+      }
+      openStack.push({ name, line: lineNumber, fenceLength })
+    }
+  }
+
+  return problems
+}
+
 const collectHighlightedCode = (
   blocks: ReadonlyArray<Markdown.Block>,
   highlight: (code: string, language?: string) => HighlightLines,
@@ -177,6 +276,12 @@ export const compileMarkdownPage = (
     collectHighlightedCode(parsed.document.blocks, highlight, highlightedCode)
   }
 
+  const fenceProblems = findIslandFenceProblems(raw)
+  const problems =
+    fenceProblems.length === 0
+      ? parsed.problems
+      : [...parsed.problems, ...fenceProblems].sort((a, b) => a.line - b.line)
+
   return {
     meta,
     document: parsed.document,
@@ -184,7 +289,7 @@ export const compileMarkdownPage = (
     ...(highlightedCode !== undefined && Object.keys(highlightedCode).length > 0
       ? { highlightedCode }
       : null),
-    problems: parsed.problems
+    problems
   }
 }
 

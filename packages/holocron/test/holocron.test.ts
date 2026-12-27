@@ -125,14 +125,14 @@ Build fast documentation sites with :Badge[Effect v4]{color="blue"} and :Tooltip
 Powered entirely by \`effect/ui\` and \`effect/ui/kit\`.
 :::
 
-:::CardGroup{cols="2"}
+::::CardGroup{cols="2"}
 :::Card{title="Installation" href="/guides/install"}
 Install and configure your first site.
 :::
 :::Card{title="Components" href="/guides/islands"}
 Explore Markdown islands.
 :::
-:::
+::::
 `,
   "guides/install.md": `---
 title: Installation
@@ -142,8 +142,8 @@ sidebarTitle: Install
 
 ## Install Package
 
-:::Steps
-:::Step{title="Install package"}
+:::::Steps
+::::Step{title="Install package"}
 :::CodeGroup
 \`\`\`bash title="npm"
 npm install @chr33s/effected-holocron
@@ -152,11 +152,11 @@ npm install @chr33s/effected-holocron
 pnpm add @chr33s/effected-holocron
 \`\`\`
 :::
-:::
-:::Step{title="Run Vite"}
+::::
+::::Step{title="Run Vite"}
 Start the dev server with \`npx vite\`.
-:::
-:::
+::::
+:::::
 `,
   "guides/islands.md": `---
 title: Markdown Islands
@@ -165,29 +165,29 @@ description: Interactive components powered by effect/ui/kit.
 
 ## Tabs
 
-:::Tabs
-:::Tab{title="TypeScript"}
+:::::Tabs
+::::Tab{title="TypeScript"}
 :::Note{title="Nested Callout"}
 Hello from TypeScript inside a tab.
 :::
-:::
-:::Tab{title="JSONC"}
+::::
+::::Tab{title="JSONC"}
 Hello from JSONC.
-:::
-:::
+::::
+:::::
 
 ## Accordions
 
-:::AccordionGroup{multiple="true"}
-:::Accordion{title="First Question" defaultOpen="true"}
+:::::AccordionGroup{multiple="true"}
+::::Accordion{title="First Question" defaultOpen="true"}
 :::Tip{title="Accordion Tip"}
 First answer body with nested tip.
 :::
-:::
-:::Accordion{title="Second Question"}
+::::
+::::Accordion{title="Second Question"}
 Second answer body.
-:::
-:::
+::::
+:::::
 
 ## Expandable & Fields
 
@@ -205,12 +205,12 @@ Hidden details revealed on demand.
 
 ## File Tree
 
-:::Tree
+::::Tree
 :::TreeFolder{name="docs" defaultOpen="true"}
 ::TreeFile{name="docs.json"}
 ::TreeFile{name="index.md"}
 :::
-:::
+::::
 `,
   "api/config.md": `---
 title: Configuration
@@ -450,6 +450,102 @@ describe("site compilation, navigation, TOC, and search", () => {
     assert.equal(Exit.isFailure(exit), true)
   })
 
+  it("compiles SAMPLE_FILES cleanly in strict mode and flags equal-fence nested islands", async () => {
+    const strictSite = await Effect.runPromise(
+      buildSite({ configSource: SAMPLE_CONFIG, files: SAMPLE_FILES, strict: true })
+    )
+    for (const page of Object.values(strictSite.pagesBySlug)) {
+      assert.deepEqual(page.problems, [], `unexpected problems in ${page.meta.slug}`)
+    }
+
+    // Equal-fence nesting closes the outer island early and must fail strict mode
+    const equalFenceExit = await Effect.runPromiseExit(
+      buildSite({
+        configSource: SAMPLE_CONFIG,
+        files: {
+          "index.md": `---\ntitle: Bad Nesting\n---\n\n:::Steps\n:::Step{title="One"}\nHello\n:::\n:::\n`
+        },
+        strict: true
+      })
+    )
+    assert.equal(Exit.isFailure(equalFenceExit), true)
+    const equalFenceLenient = await Effect.runPromise(
+      buildSite({
+        configSource: SAMPLE_CONFIG,
+        files: {
+          "index.md": `---\ntitle: Bad Nesting\n---\n\n:::Steps\n:::Step{title="One"}\nHello\n:::\n:::\n`
+        }
+      })
+    )
+    const problems = equalFenceLenient.pagesBySlug["index"]?.problems ?? []
+    assert.ok(problems.some((p) => p.line === 6 && p.message.includes("::::Steps")))
+
+    // Unmatched closing fence outside code blocks fails strict mode
+    const strayCloseExit = await Effect.runPromiseExit(
+      buildSite({
+        configSource: SAMPLE_CONFIG,
+        files: {
+          "index.md": `---\ntitle: Stray Close\n---\n\nHello\n\n:::\n`
+        },
+        strict: true
+      })
+    )
+    assert.equal(Exit.isFailure(strayCloseExit), true)
+
+    // Directives inside fenced code blocks must not trigger false positives
+    const codeExampleSite = await Effect.runPromise(
+      buildSite({
+        configSource: SAMPLE_CONFIG,
+        files: {
+          "index.md": `---\ntitle: Code Example\n---\n\n\`\`\`markdown\n:::Steps\n:::Step{title="Example"}\n:::\n:::\n\`\`\`\n`
+        },
+        strict: true
+      })
+    )
+    assert.deepEqual(codeExampleSite.pagesBySlug["index"]?.problems, [])
+  })
+
+  it("supports separate light and dark primary colors without hardcoding inline --primary", async () => {
+    const mintlifyColors = await Effect.runPromise(
+      buildSite({
+        configSource: JSON.stringify({
+          name: "Brand Docs",
+          colors: {
+            primary: "#047857",
+            light: "#34d399",
+            background: { light: "#fcfcfc", dark: "#0a0a0c" }
+          },
+          navigation: [{ group: "Start", pages: ["index"] }]
+        }),
+        files: { "index.md": "---\ntitle: Home\n---\nHello." }
+      })
+    )
+    const { html: htmlA } = await Effect.runPromise(renderHolocronHtml(mintlifyColors, "/"))
+    assert.ok(htmlA.includes("--hc-primary-light:#047857"))
+    assert.ok(htmlA.includes("--hc-primary-dark:#34d399"))
+    assert.ok(htmlA.includes("--hc-bg-light:#fcfcfc"))
+    assert.ok(htmlA.includes("--hc-bg-dark:#0a0a0c"))
+    assert.equal(htmlA.includes("--primary:"), false)
+
+    const objectPrimary = await Effect.runPromise(
+      buildSite({
+        configSource: JSON.stringify({
+          name: "Brand Docs",
+          colors: {
+            primary: { light: "#15803d", dark: "#4ade80" }
+          },
+          navigation: [{ group: "Start", pages: ["index"] }]
+        }),
+        files: { "index.md": "---\ntitle: Home\n---\nHello." }
+      })
+    )
+    assert.equal(objectPrimary.config.colors.primary, "#15803d")
+    assert.equal(objectPrimary.config.colors.light, "#4ade80")
+    const { html: htmlB } = await Effect.runPromise(renderHolocronHtml(objectPrimary, "/"))
+    assert.ok(htmlB.includes("--hc-primary-light:#15803d"))
+    assert.ok(htmlB.includes("--hc-primary-dark:#4ade80"))
+  })
+
   it("parses code block meta strings", () => {
     const parsed = parseCodeMeta('title="app.ts" {1,3-5} showLineNumbers')
     assert.equal(parsed.title, "app.ts")
@@ -503,6 +599,8 @@ describe("SSR rendering, recursive effect/ui/kit islands, and HTTP handler", () 
     assert.ok(install.html.includes('role="tablist"'))
     assert.ok(install.html.includes("hc-code-token"))
     assert.ok(install.html.includes("--hc-tok-dark"))
+    assert.equal(install.html.includes("<p>:::</p>"), false)
+    assert.equal(install.html.match(/class="hc-step"/g)?.length, 2)
 
     // Nested Note inside Tab and Tip inside AccordionGroup should both render
     const islands = await Effect.runPromise(renderHolocronHtml(site, "/guides/islands"))
@@ -515,6 +613,9 @@ describe("SSR rendering, recursive effect/ui/kit islands, and HTTP handler", () 
     assert.ok(islands.html.includes("hc-field-name"))
     assert.ok(islands.html.includes("hc-expandable"))
     assert.ok(islands.html.includes("hc-tree"))
+    assert.equal(islands.html.includes("<p>:::</p>"), false)
+    assert.equal(islands.html.match(/role="tab"/g)?.length, 2)
+    assert.equal(islands.html.match(/class="hc-accordion-item"/g)?.length, 2)
 
     const missing = await Effect.runPromise(renderHolocronHtml(site, "/does-not-exist"))
     assert.equal(missing.status, 404)
@@ -815,6 +916,70 @@ describe("filesystem loader & Vite plugin", () => {
         })
         assert.equal(calledNext, true, `expected ${passThroughUrl} to pass through to Vite`)
       }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it("injects the built client entry and CSS into prerendered HTML during Vite build", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "holocron-vite-prerender-"))
+    try {
+      fs.writeFileSync(path.join(tmpDir, "docs.jsonc"), SAMPLE_CONFIG, "utf8")
+      fs.mkdirSync(path.join(tmpDir, "guides"), { recursive: true })
+      fs.writeFileSync(path.join(tmpDir, "index.md"), SAMPLE_FILES["index.md"]!, "utf8")
+      fs.writeFileSync(
+        path.join(tmpDir, "guides/install.md"),
+        SAMPLE_FILES["guides/install.md"]!,
+        "utf8"
+      )
+
+      const plugin = holocron({ root: tmpDir, prerender: true })
+      plugin.configResolved({ root: tmpDir, base: "/", build: { outDir: "dist" } })
+
+      const emitted: Array<{ type: "chunk"; id: string; name?: string }> = []
+      plugin.buildStart.call({
+        emitFile(file) {
+          emitted.push(file)
+          return "ref-1"
+        }
+      })
+      assert.equal(emitted.length, 1)
+      assert.equal(emitted[0]?.id, VIRTUAL_CLIENT_ID)
+
+      const resolvedClientId = plugin.resolveId(VIRTUAL_CLIENT_ID)
+      assert.ok(resolvedClientId !== undefined)
+
+      plugin.writeBundle(
+        {},
+        {
+          "assets/holocron-client-123.js": {
+            type: "chunk",
+            fileName: "assets/holocron-client-123.js",
+            isEntry: true,
+            facadeModuleId: resolvedClientId,
+            viteMetadata: {
+              importedCss: new Set(["assets/holocron-client-abc.css"])
+            }
+          }
+        }
+      )
+
+      await plugin.closeBundle()
+
+      const indexHtml = fs.readFileSync(path.join(tmpDir, "dist/index.html"), "utf8")
+      assert.ok(
+        indexHtml.includes('<script type="module" src="/assets/holocron-client-123.js"></script>')
+      )
+      assert.ok(
+        indexHtml.includes('<link rel="stylesheet" href="/assets/holocron-client-abc.css">')
+      )
+
+      const notFoundHtml = fs.readFileSync(path.join(tmpDir, "dist/404.html"), "utf8")
+      assert.ok(
+        notFoundHtml.includes(
+          '<script type="module" src="/assets/holocron-client-123.js"></script>'
+        )
+      )
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }

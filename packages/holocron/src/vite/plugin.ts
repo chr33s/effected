@@ -64,6 +64,13 @@ export interface HolocronVitePluginOptions {
   readonly configFile?: string | undefined
   /** Optional stylesheet URLs injected in SSR HTML. */
   readonly stylesheets?: ReadonlyArray<string> | undefined
+  /**
+   * Optional client hydration script URL injected in prerendered HTML and
+   * `virtual:holocron/server`. When omitted during `vite build` with
+   * `prerender` enabled, the plugin automatically discovers the built
+   * `virtual:holocron/client` chunk (and its emitted CSS) from the bundle.
+   */
+  readonly clientEntry?: string | undefined
   /** Strict Markdown parsing (fails on unknown islands or raw HTML). */
   readonly strict?: boolean | undefined
   /**
@@ -119,6 +126,61 @@ export interface ViteDevServerLike {
 }
 
 /**
+ * Minimal structural Rollup/Vite output chunk shape for `writeBundle`.
+ *
+ * @since 0.1.3
+ * @category models
+ */
+export interface ViteOutputChunkLike {
+  readonly type: "chunk"
+  readonly fileName: string
+  readonly isEntry?: boolean | undefined
+  readonly facadeModuleId?: string | null | undefined
+  readonly moduleIds?: ReadonlyArray<string> | undefined
+  readonly modules?: Readonly<Record<string, { readonly renderedLength?: number }>> | undefined
+  readonly viteMetadata?:
+    | {
+        readonly importedCss?: ReadonlySet<string> | undefined
+      }
+    | undefined
+}
+
+/**
+ * Minimal structural Rollup/Vite output asset shape for `writeBundle`.
+ *
+ * @since 0.1.3
+ * @category models
+ */
+export interface ViteOutputAssetLike {
+  readonly type: "asset"
+  readonly fileName: string
+}
+
+/**
+ * Minimal structural Rollup/Vite output bundle map for `writeBundle`.
+ *
+ * @since 0.1.3
+ * @category models
+ */
+export type ViteOutputBundleLike = Readonly<
+  Record<string, ViteOutputChunkLike | ViteOutputAssetLike>
+>
+
+/**
+ * Minimal Rollup/Vite plugin context for `buildStart`.
+ *
+ * @since 0.1.3
+ * @category models
+ */
+export interface VitePluginContextLike {
+  readonly emitFile?: (emittedFile: {
+    readonly type: "chunk"
+    readonly id: string
+    readonly name?: string
+  }) => string
+}
+
+/**
  * Structural Vite plugin shape returned by `holocron()`.
  *
  * @since 0.1.0
@@ -128,10 +190,23 @@ export interface HolocronVitePlugin {
   readonly name: string
   readonly configResolved: (config: {
     readonly root: string
-    readonly build?: { readonly outDir?: string | undefined } | undefined
+    readonly base?: string | undefined
+    readonly build?:
+      | {
+          readonly outDir?: string | undefined
+          readonly ssr?: boolean | string | undefined
+          readonly rollupOptions?:
+            | {
+                readonly input?: unknown
+              }
+            | undefined
+        }
+      | undefined
   }) => void
+  readonly buildStart: (this: VitePluginContextLike | void) => void
   readonly resolveId: (id: string) => string | undefined
   readonly load: (id: string) => Promise<string | undefined>
+  readonly writeBundle: (outputOptions: unknown, bundle: ViteOutputBundleLike) => void
   readonly closeBundle: () => Promise<void>
   readonly handleHotUpdate: (ctx: {
     readonly file: string
@@ -157,6 +232,28 @@ const isViteInternalPath = (urlPath: string): boolean =>
   urlPath.startsWith("/src/") ||
   /\.(?:html?|js|mjs|cjs|ts|tsx|css|map|svg|png|jpe?g|webp|gif|ico|woff2?|ttf)$/i.test(urlPath)
 
+const resolveAssetUrl = (base: string, fileName: string): string => {
+  const cleanFile = fileName.replace(/^\/+/, "")
+  if (base === "" || base === "./") {
+    return `/${cleanFile}`
+  }
+  const normalizedBase = base.endsWith("/") ? base : `${base}/`
+  return `${normalizedBase}${cleanFile}`
+}
+
+const rollupInputIncludesClient = (input: unknown): boolean => {
+  if (typeof input === "string") {
+    return input === VIRTUAL_CLIENT_ID
+  }
+  if (Array.isArray(input)) {
+    return input.includes(VIRTUAL_CLIENT_ID)
+  }
+  if (typeof input === "object" && input !== null) {
+    return Object.values(input).includes(VIRTUAL_CLIENT_ID)
+  }
+  return false
+}
+
 /**
  * Create the Holocron Vite plugin.
  *
@@ -165,7 +262,12 @@ const isViteInternalPath = (urlPath: string): boolean =>
  */
 export const holocron = (options?: HolocronVitePluginOptions): HolocronVitePlugin => {
   let rootDir = options?.root ?? process.cwd()
+  let baseUrl = "/"
   let outDir = "dist"
+  let isSsrBuild = false
+  let hasClientInput = false
+  let builtClientEntry: string | undefined
+  let builtStylesheets: ReadonlyArray<string> = []
   let cachedSite: HolocronSite | undefined
 
   const getSite = async (): Promise<HolocronSite> => {
@@ -188,8 +290,33 @@ export const holocron = (options?: HolocronVitePluginOptions): HolocronVitePlugi
 
     configResolved(config) {
       rootDir = options?.root ?? config.root
+      baseUrl = config.base ?? "/"
       outDir = config.build?.outDir ?? "dist"
+      isSsrBuild = Boolean(config.build?.ssr)
+      hasClientInput = rollupInputIncludesClient(config.build?.rollupOptions?.input)
+      builtClientEntry = undefined
+      builtStylesheets = []
       cachedSite = undefined
+    },
+
+    buildStart() {
+      builtClientEntry = undefined
+      builtStylesheets = []
+      if (
+        options?.prerender !== undefined &&
+        options.prerender !== false &&
+        options.clientEntry === undefined &&
+        !isSsrBuild &&
+        !hasClientInput &&
+        this !== undefined &&
+        typeof this.emitFile === "function"
+      ) {
+        this.emitFile({
+          type: "chunk",
+          id: VIRTUAL_CLIENT_ID,
+          name: "holocron-client"
+        })
+      }
     },
 
     resolveId(id) {
@@ -238,12 +365,15 @@ export const holocron = (options?: HolocronVitePluginOptions): HolocronVitePlugi
       }
 
       if (id === RESOLVED_VIRTUAL_SERVER_ID) {
-        const stylesheets = JSON.stringify(options?.stylesheets ?? [])
+        const renderOptions = JSON.stringify({
+          stylesheets: options?.stylesheets ?? [],
+          ...(options?.clientEntry !== undefined ? { clientEntry: options.clientEntry } : null)
+        })
         return [
           `import { Effect } from "effect"`,
           `import { handleHolocronRequest } from "@chr33s/effected-holocron"`,
           `import { site } from "${VIRTUAL_SITE_ID}"`,
-          `export const fetch = (request) => Effect.runPromise(handleHolocronRequest(site, request, { stylesheets: ${stylesheets} }))`,
+          `export const fetch = (request) => Effect.runPromise(handleHolocronRequest(site, request, ${renderOptions}))`,
           `export { site }`,
           `export default { fetch }`
         ].join("\n")
@@ -252,8 +382,28 @@ export const holocron = (options?: HolocronVitePluginOptions): HolocronVitePlugi
       return undefined
     },
 
+    writeBundle(_outputOptions, bundle) {
+      const chunks = Object.values(bundle).filter(
+        (item): item is ViteOutputChunkLike => item.type === "chunk"
+      )
+      const clientChunk =
+        chunks.find((c) => c.facadeModuleId === RESOLVED_VIRTUAL_CLIENT_ID) ??
+        chunks.find(
+          (c) =>
+            c.isEntry === true &&
+            ((c.moduleIds !== undefined && c.moduleIds.includes(RESOLVED_VIRTUAL_CLIENT_ID)) ||
+              (c.modules !== undefined && RESOLVED_VIRTUAL_CLIENT_ID in c.modules))
+        )
+      if (clientChunk !== undefined) {
+        builtClientEntry = resolveAssetUrl(baseUrl, clientChunk.fileName)
+        const cssFiles = clientChunk.viteMetadata?.importedCss
+        builtStylesheets =
+          cssFiles !== undefined ? Array.from(cssFiles, (css) => resolveAssetUrl(baseUrl, css)) : []
+      }
+    },
+
     async closeBundle() {
-      if (options?.prerender === undefined || options.prerender === false) {
+      if (options?.prerender === undefined || options.prerender === false || isSsrBuild) {
         return
       }
       const targetDir =
@@ -261,9 +411,12 @@ export const holocron = (options?: HolocronVitePluginOptions): HolocronVitePlugi
           ? path.resolve(rootDir, options.prerender)
           : path.resolve(rootDir, outDir)
       const site = await getSite()
+      const stylesheets = Array.from(new Set([...(options.stylesheets ?? []), ...builtStylesheets]))
+      const clientEntry = options.clientEntry ?? builtClientEntry
       await Effect.runPromise(
         prerenderSite(site, targetDir, {
-          stylesheets: options.stylesheets
+          ...(stylesheets.length > 0 ? { stylesheets } : null),
+          ...(clientEntry !== undefined ? { clientEntry } : null)
         })
       )
     },

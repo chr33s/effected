@@ -633,9 +633,25 @@ export const normalizeConfig = (raw: unknown): Effect.Effect<HolocronConfig, Con
 
     // Colors
     const rawColors = isRecord(raw["colors"]) ? raw["colors"] : {}
-    const primary = asString(rawColors["primary"]) ?? "#0284c7"
-    const lightColor = asString(rawColors["light"])
-    const darkColor = asString(rawColors["dark"])
+    const rawPrimary = rawColors["primary"]
+    let primary = "#0284c7"
+    let lightColor = asString(rawColors["light"])
+    let darkColor = asString(rawColors["dark"])
+    if (typeof rawPrimary === "string" && rawPrimary.length > 0) {
+      primary = rawPrimary
+    } else if (isRecord(rawPrimary)) {
+      const pLight = asString(rawPrimary["light"])
+      const pDark = asString(rawPrimary["dark"])
+      primary = pLight ?? pDark ?? "#0284c7"
+      // Theme-keyed `{ light, dark }` maps `dark` -> Mintlify's `light` (dark-mode accent)
+      // and `light` -> Mintlify's `dark` (light-mode accent).
+      if (lightColor === undefined && pDark !== undefined) {
+        lightColor = pDark
+      }
+      if (darkColor === undefined && pLight !== undefined) {
+        darkColor = pLight
+      }
+    }
     const rawBg = isRecord(rawColors["background"]) ? rawColors["background"] : undefined
     const bgLight = rawBg !== undefined ? asString(rawBg["light"]) : undefined
     const bgDark = rawBg !== undefined ? asString(rawBg["dark"]) : undefined

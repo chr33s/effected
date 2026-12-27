@@ -80,6 +80,7 @@ export const SearchDialog = Html.component({
                 .attr("aria-label", props.prompt)
             )
             .children(
+              h.span.class("hc-search-trigger-icon").attr("aria-hidden", "true"),
               h.span.class("hc-search-trigger-label").children(props.prompt),
               h.kbd.class("hc-kbd").children("⌘K")
             ),

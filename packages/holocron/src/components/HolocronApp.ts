@@ -443,11 +443,22 @@ export const HolocronApp = Html.component({
       onNavigate
     })
 
+    const appStyle: Record<string, string> = {
+      "--hc-primary-light": config.colors.dark ?? config.colors.primary,
+      "--hc-primary-dark": config.colors.light ?? config.colors.primary
+    }
+    if (config.colors.background?.light !== undefined) {
+      appStyle["--hc-bg-light"] = config.colors.background.light
+    }
+    if (config.colors.background?.dark !== undefined) {
+      appStyle["--hc-bg-dark"] = config.colors.background.dark
+    }
+
     return h.div
       .class("hc-app")
       .attr("data-theme", model.theme)
       .attr("data-mode", pageMode)
-      .style({ "--primary": config.colors.primary })
+      .style(appStyle)
       .children(
         config.banner !== undefined
           ? bannerView(h, {
