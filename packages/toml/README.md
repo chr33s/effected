@@ -71,7 +71,8 @@ Use plain `Schema` combinators for strings, booleans, arrays, and tables.
 
 ## Key differences from smol-toml
 
-- Rejects impossible dates (e.g. `2023-02-30`), lone surrogates, and nesting deeper than 500 levels.
+- Rejects impossible dates (e.g. `2023-02-30`), lone surrogates, and nesting deeper than 500 levels, both when parsing and when printing. Tables from headers and dotted keys count as levels too.
+- Every table header repeats the keys of its parents, so printing fails when headers take up more than 16,777,216 characters in total. Set another limit with `Toml.document(schema, { maxHeaderLength })`.
 - `Toml.parse` returns `bigint` for integers; datetimes keep millisecond precision.
 - Printer skips empty table headers and `undefined`, and rejects `null`, `Date`, `Map`, class instances, out-of-range ints/years, and lone surrogates.
 - Passes the [toml-test](https://github.com/toml-lang/toml-test) TOML 1.0 suite except invalid-UTF-8 cases (`string` input cannot express them).

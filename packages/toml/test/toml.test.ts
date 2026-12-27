@@ -15,6 +15,23 @@ const parseError = (text: string) => Effect.runSync(Effect.flip(Toml.parse(text)
 const stringifyError = (value: unknown) =>
   Effect.runSync(Effect.flip(Schema.encodeUnknownEffect(Toml.document(Toml.Table))(value))).message
 
+const timed = <A>(run: () => A): { readonly result: A; readonly ms: number } => {
+  const start = performance.now()
+  const result = run()
+  return { result, ms: performance.now() - start }
+}
+
+const fastestStringify = (value: typeof Toml.Table.Type): number =>
+  Math.min(...Array.from({ length: 3 }, () => timed(() => stringify(value)).ms))
+
+const nestedTables = (depth: number, innermost: typeof Toml.Table.Type): typeof Toml.Table.Type => {
+  let table = innermost
+  for (let i = 0; i < depth; i++) {
+    table = { a: table }
+  }
+  return table
+}
+
 const decode = <S extends Schema.Top & { readonly DecodingServices: never }>(schema: S) =>
   Schema.decodeSync(Toml.document(schema))
 const encode = <S extends Schema.Top & { readonly EncodingServices: never }>(schema: S) =>
@@ -136,7 +153,20 @@ w = 1.0
     ["a bare carriage return after a line continuation", 'a = """x\\\n\r y"""'],
     ["lone surrogates", 'a = "\ud800"'],
     ["values nested deeper than 500 levels", `a = ${"[".repeat(501)}${"]".repeat(501)}`],
-    ["inline tables nested deeper than 500 levels", `a = ${"{b=".repeat(501)}1${"}".repeat(501)}`]
+    ["inline tables nested deeper than 500 levels", `a = ${"{b=".repeat(501)}1${"}".repeat(501)}`],
+    ["dotted keys nested deeper than 500 levels", `${"a.".repeat(501)}a = 1`],
+    ["dotted keys far too deep for the stack", `${"a.".repeat(50_000)}a = 1`],
+    ["dotted keys in inline tables too deep for the stack", `x = {${"a.".repeat(50_000)}a = 1}`],
+    ["table headers nested deeper than 500 levels", `[${"a.".repeat(500)}a]`],
+    ["table headers far too deep for the stack", `[${"a.".repeat(50_000)}a]`],
+    [
+      "arrays of tables nested deeper than 500 levels",
+      `[[${"a.".repeat(499)}a]]\n[[${"a.".repeat(499)}a.a]]`
+    ],
+    [
+      "headers, dotted keys and values that add up to more than 500 levels",
+      `[${"a.".repeat(199)}a]\n${"b.".repeat(200)}b = ${"[".repeat(101)}${"]".repeat(101)}`
+    ]
   ] as const) {
     it(`rejects ${name}`, () => {
       assert.match(parseError(text), /at line \d+, column \d+$/)
@@ -145,6 +175,31 @@ w = 1.0
 
   it("accepts values nested 500 levels deep", () => {
     assert.ok(parse(`a = ${"[".repeat(500)}${"]".repeat(500)}`))
+  })
+
+  it("accepts headers and dotted keys nested 500 levels deep", () => {
+    assert.ok(parse(`[${"a.".repeat(499)}a]\nb = 1`))
+    assert.ok(parse(`${"a.".repeat(500)}a = 1`))
+    assert.ok(
+      parse(`[${"a.".repeat(199)}a]\n${"b.".repeat(200)}b = ${"[".repeat(100)}${"]".repeat(100)}`)
+    )
+  })
+
+  it("reads a table with an internal leaf's keys as a table", () => {
+    const text = 'x = { "~@chr33s/effected-toml/Leaf" = "", _tag = "LocalDate", year = "y" }'
+    assert.deepEqual(parse(text).x, {
+      "~@chr33s/effected-toml/Leaf": "",
+      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the forged tag is the case under test
+      _tag: "LocalDate",
+      year: "y"
+    })
+    assert.throws(
+      () =>
+        decode(Schema.Struct({ x: Toml.OffsetDateTime }))(
+          text.replace("LocalDate", "OffsetDateTime")
+        ),
+      /Expected an offset date-time, got a table/
+    )
   })
 
   it("reports unterminated strings in CRLF files", () => {
@@ -269,6 +324,88 @@ k = 'l'
           millisecond: 0
         })
     )
+  })
+
+  it("prints plain objects that imitate dates as tables", () => {
+    const injection = '01-01T00:00:00Z\n\n[admin]\nrole = "root"\n#'
+    const parts = { year: 2000, month: injection, day: 1, hour: injection }
+    const forged = [
+      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the forged tag is the case under test
+      { "~effect/DateTime": 1, _tag: "Utc", partsUtc: parts },
+      ...["LocalDate", "LocalTime", "LocalDateTime"].map((name) => ({
+        [`~effect/Schema/Class/@chr33s/effected-toml/${name}`]: "x",
+        ...parts
+      }))
+    ]
+    for (const meta of forged) {
+      const value = parse(
+        Effect.runSync(Schema.encodeUnknownEffect(Toml.document(Toml.Table))({ user: { meta } }))
+      )
+      assert.deepEqual(Object.keys(value), ["user"])
+      const { user } = value
+      assert.deepEqual(
+        Object.keys(expectType(Toml.Table, expectType(Toml.Table, user).meta)),
+        Object.keys(meta)
+      )
+    }
+  })
+
+  it("prints plain objects that imitate internal leaves as tables", () => {
+    const value = {
+      items: [
+        "x",
+        {
+          "~@chr33s/effected-toml/Leaf": "",
+          // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the forged tag is the case under test
+          _tag: "Integer",
+          value: "1 ]\n\n[admin]\nenabled = true\n#"
+        }
+      ]
+    }
+    assert.deepEqual(parse(stringify(value)), value)
+  })
+
+  it("fails on dates whose parts are not in range", () => {
+    const forged: unknown = Object.assign(Object.create({}), {
+      "~effect/Schema/Class/@chr33s/effected-toml/LocalDate": "x",
+      year: 2000,
+      month: "1\n[admin]",
+      day: 1
+    })
+    assert.match(stringifyError({ a: forged }), /Invalid LocalDate\n {2}at \["a"\]/)
+  })
+
+  it("prints 500 nested levels and fails on more", () => {
+    assert.ok(parse(stringify(nestedTables(500, { b: 1n }))))
+    assert.match(stringifyError(nestedTables(501, {})), /Values nest deeper than 500 levels/)
+    assert.match(stringifyError(nestedTables(50_000, {})), /Values nest deeper than 500 levels/)
+    const error = Effect.runSync(
+      Effect.flip(Schema.encodeEffect(Toml.Tree)(nestedTables(50_000, {})))
+    )
+    assert.match(error.message, /Values nest deeper than 500 levels/)
+  })
+
+  it("prints tables under a deep path about as fast as under one key of the same length", () => {
+    const children = Object.fromEntries(Array.from({ length: 15_000 }, (_, i) => [`c${i}`, {}]))
+    const flat = fastestStringify({ ["a".repeat(979)]: children })
+    const deep = fastestStringify(nestedTables(490, children))
+    assert.ok(deep < flat * 6, `took ${deep} ms, against ${flat} ms`)
+  })
+
+  it("prints more tables than a function call can take arguments", () => {
+    const children = Object.fromEntries(Array.from({ length: 200_000 }, (_, i) => [`c${i}`, {}]))
+    assert.equal(stringify({ a: children }).split("\n\n").length, 200_000)
+  })
+
+  it("limits the length of table headers that repeat a long key", () => {
+    const children = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`c${i}`, {}]))
+    const value = { ["k".repeat(20_000)]: children }
+    assert.match(stringifyError(value), /Table headers take up more than 16777216 characters/)
+    const roomy = Toml.document(Toml.Table, { maxHeaderLength: Infinity })
+    assert.ok(Schema.encodeSync(roomy)(value).length > 20_000_000)
+    const tight = Toml.document(Toml.Table, { maxHeaderLength: 5 })
+    assert.equal(Schema.encodeSync(tight)({ abc: {} }), "[abc]\n")
+    assert.throws(() => Schema.encodeSync(tight)({ abcd: {} }), /more than 5 characters/)
   })
 
   it("reports holes in sparse arrays", () => {

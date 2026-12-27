@@ -1,6 +1,34 @@
 import { Data, DateTime, Match, Option, Predicate } from "effect"
 
-const LeafTypeId = "~@chr33s/effected-toml/Leaf"
+// A symbol, because a string key could also be written in a document
+const LeafTypeId = Symbol.for("~@chr33s/effected-toml/Leaf")
+
+export const MAX_DEPTH = 500
+
+export const TOO_DEEP = `Values nest deeper than ${MAX_DEPTH} levels`
+
+// Linked, so that descending does not copy the whole path; depth is the number of segments
+export interface Path {
+  readonly parent?: Path
+  readonly key: string | number
+  readonly depth: number
+}
+
+export const ROOT: Path = { key: "", depth: 0 }
+
+export const child = (parent: Path, key: string | number): Path => ({
+  parent,
+  key,
+  depth: parent.depth + 1
+})
+
+export const toSegments = (path: Path): ReadonlyArray<string | number> => {
+  const segments: Array<string | number> = []
+  for (let p = path; p.parent !== undefined; p = p.parent) {
+    segments.push(p.key)
+  }
+  return segments.toReversed()
+}
 
 export interface DateParts {
   readonly year: number
@@ -79,16 +107,27 @@ export const isInt64 = (n: bigint): boolean => n >= INT64.minimum && n <= INT64.
 
 export const YEAR = { minimum: 0, maximum: 9999 }
 
+const isIntBetween = (n: unknown, minimum: number, maximum: number): boolean =>
+  Predicate.isNumber(n) && Number.isInteger(n) && n >= minimum && n <= maximum
+
 export const isValidDate = ({ year, month, day }: DateParts): boolean =>
-  year >= YEAR.minimum &&
-  year <= YEAR.maximum &&
+  isIntBetween(year, YEAR.minimum, YEAR.maximum) &&
+  isIntBetween(month, 1, 12) &&
+  isIntBetween(day, 1, 31) &&
   DateTime.make({ year, month, day }).pipe(
     Option.map(DateTime.toParts),
     Option.exists((parts) => parts.year === year && parts.month === month && parts.day === day)
   )
 
-export const isValidTime = ({ hour, minute, second }: TimeParts): boolean =>
-  hour < 24 && minute < 60 && second < 60
+export const isValidTime = ({ hour, minute, second, millisecond }: TimeParts): boolean =>
+  isIntBetween(hour, 0, 23) &&
+  isIntBetween(minute, 0, 59) &&
+  isIntBetween(second, 0, 59) &&
+  isIntBetween(millisecond, 0, 999)
+
+// Plain objects are always tables, even when their keys imitate a DateTime
+export const isDateTime = (u: unknown): u is DateTime.DateTime =>
+  !isTable(u) && DateTime.isDateTime(u)
 
 export const ESCAPES: ReadonlyArray<readonly [escape: string, char: string]> = [
   ["b", "\b"],
@@ -136,6 +175,21 @@ export const formatOffsetDateTime = (dt: DateTime.DateTime): string => {
   const offset = DateTime.isZoned(dt) ? DateTime.zonedOffsetIso(dt) : "Z"
   return `${formatDate(parts)}T${formatTime(parts)}${offset}`
 }
+
+const isValidDateTime = (parts: DateParts & TimeParts): boolean =>
+  isValidDate(parts) && isValidTime(parts)
+
+// The types promise this, but a leaf's text is printed unquoted
+export const isValidLeaf: (leaf: Leaf) => boolean = Match.type<Leaf>().pipe(
+  Match.tagsExhaustive({
+    Integer: ({ value }) => Predicate.isBigInt(value) && isInt64(value),
+    Float: ({ value }) => Predicate.isNumber(value),
+    OffsetDateTime: ({ value }) => isDateTime(value) && isValidDateTime(DateTime.toParts(value)),
+    LocalDateTime: isValidDateTime,
+    LocalDate: isValidDate,
+    LocalTime: isValidTime
+  })
+)
 
 export const formatLeaf: (leaf: Leaf) => string = Match.type<Leaf>().pipe(
   Match.tagsExhaustive({

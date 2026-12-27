@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/effected-toml",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "TOML 1.0 for Effect: parse and print documents through Effect Schema, with typed integers, floats and dates.",
   "license": "MIT",
   "repository": {

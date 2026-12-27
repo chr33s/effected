@@ -11,25 +11,41 @@ import {
 import type { Option } from "effect"
 import { parseTree } from "./internal/parse.ts"
 import { printTree } from "./internal/print.ts"
+import type { PrintOptions } from "./internal/print.ts"
 import {
+  child,
   FloatLeaf,
   isInt64,
   formatDate,
   formatTime,
   INT64,
   IntegerLeaf,
+  isDateTime,
   isLeaf,
   isTable,
   isValidDate,
   LocalDateLeaf,
   LocalDateTimeLeaf,
   LocalTimeLeaf,
+  MAX_DEPTH,
   numberLeaf,
   OffsetDateTimeLeaf,
   put,
+  ROOT,
+  TOO_DEEP,
+  toSegments,
   YEAR
 } from "./internal/tree.ts"
-import type { DateParts, Leaf, LeafKind, Table as TreeTable, TimeParts } from "./internal/tree.ts"
+import type {
+  DateParts,
+  Leaf,
+  LeafKind,
+  Path,
+  Table as TreeTable,
+  TimeParts
+} from "./internal/tree.ts"
+
+export type { PrintOptions }
 
 const invalid = (message: string, input?: unknown) =>
   new SchemaIssue.InvalidValue({ message }, input)
@@ -192,6 +208,7 @@ const isYearInRange = (dt: DateTime.DateTime): boolean => {
 const yearMessage = `Year must be between ${YEAR.minimum} and ${YEAR.maximum}`
 
 const OffsetDateTimeType = Schema.Union([Schema.DateTimeUtc, Schema.DateTimeZoned]).check(
+  Schema.makeFilter((dt: DateTime.DateTime) => isDateTime(dt), { message: "Expected a DateTime" }),
   Schema.makeFilter(isYearInRange, { message: yearMessage })
 )
 
@@ -214,11 +231,10 @@ export type Value =
   | ReadonlyArray<Value>
   | { readonly [key: string]: Value }
 
-type Path = ReadonlyArray<PropertyKey>
 type Convert<A> = Result.Result<A, SchemaIssue.Issue>
 
 const failAt = (path: Path, message: string, input: unknown): Convert<never> =>
-  Result.fail(new SchemaIssue.Pointer(path, invalid(message, input)))
+  Result.fail(new SchemaIssue.Pointer(toSegments(path), invalid(message, input)))
 
 const describeValue = (u: unknown): string => {
   if (u === null || u === undefined) {
@@ -245,7 +261,7 @@ const mapTable = <A>(
   Result.all(
     Object.entries(table)
       .filter(([, value]) => !Predicate.isUndefined(value))
-      .map(([key, value]) => f(value, [...path, key]).pipe(Result.map((a) => [key, a] as const)))
+      .map(([key, value]) => f(value, child(path, key)).pipe(Result.map((a) => [key, a] as const)))
   ).pipe(
     Result.map((entries) => {
       const out: Record<string, A> = {}
@@ -264,7 +280,7 @@ const decodeValue = (u: unknown, path: Path): Convert<Value> => {
     return Result.succeed(fromLeaf(u))
   }
   if (Array.isArray(u)) {
-    return Result.all(Array.from(u, (item: unknown, i) => decodeValue(item, [...path, i])))
+    return Result.all(Array.from(u, (item: unknown, i) => decodeValue(item, child(path, i))))
   }
   if (isTable(u)) {
     return mapTable(u, path, decodeValue)
@@ -284,7 +300,14 @@ const encodeValue = (u: unknown, path: Path): Convert<unknown> => {
   if (Predicate.isNumber(u)) {
     return Result.succeed(new FloatLeaf({ value: u }))
   }
-  if (DateTime.isDateTime(u)) {
+  if (path.depth > MAX_DEPTH && (Array.isArray(u) || isTable(u))) {
+    return failAt(path, TOO_DEEP, u)
+  }
+  // Before the date checks: they look for string keys, which a plain object can imitate
+  if (isTable(u)) {
+    return mapTable(u, path, encodeValue)
+  }
+  if (isDateTime(u)) {
     return isYearInRange(u)
       ? Result.succeed(new OffsetDateTimeLeaf({ value: u }))
       : failAt(path, yearMessage, u)
@@ -299,10 +322,7 @@ const encodeValue = (u: unknown, path: Path): Convert<unknown> => {
     return Result.succeed(new LocalTimeLeaf(timeOf(u)))
   }
   if (Array.isArray(u)) {
-    return Result.all(Array.from(u, (item: unknown, i) => encodeValue(item, [...path, i])))
-  }
-  if (isTable(u)) {
-    return mapTable(u, path, encodeValue)
+    return Result.all(Array.from(u, (item: unknown, i) => encodeValue(item, child(path, i))))
   }
   return failAt(path, `TOML cannot represent ${describeValue(u)}`, u)
 }
@@ -324,14 +344,16 @@ const codec = <A extends Value>(is: (u: unknown) => u is A, expected: string) =>
     Schema.decodeTo(Schema.declare(is, { expected }), {
       decode: SchemaGetter.transformEffect((u: unknown) =>
         Effect.fromResult(
-          decodeValue(u, []).pipe(
+          decodeValue(u, ROOT).pipe(
             Result.filterOrFail(is, (value) =>
               invalid(`Expected ${expected}, got ${describeInput(value)}`, value)
             )
           )
         )
       ),
-      encode: SchemaGetter.transformEffect((value: A) => Effect.fromResult(encodeValue(value, [])))
+      encode: SchemaGetter.transformEffect((value: A) =>
+        Effect.fromResult(encodeValue(value, ROOT))
+      )
     })
   )
 
@@ -342,14 +364,20 @@ export const Table: Schema.Codec<{ readonly [key: string]: Value }, unknown> = c
   "a TOML table"
 )
 
-export const Tree: Schema.Codec<unknown, string> = Schema.String.pipe(
-  Schema.decodeTo(Schema.Unknown, {
-    decode: SchemaGetter.transformEffect((text: string) => Effect.fromResult(parseTree(text))),
-    encode: SchemaGetter.transformEffect((tree: unknown) => Effect.fromResult(printTree(tree)))
-  })
-)
+const treeWith = (options?: PrintOptions): Schema.Codec<unknown, string> =>
+  Schema.String.pipe(
+    Schema.decodeTo(Schema.Unknown, {
+      decode: SchemaGetter.transformEffect((text: string) => Effect.fromResult(parseTree(text))),
+      encode: SchemaGetter.transformEffect((tree: unknown) =>
+        Effect.fromResult(printTree(tree, options))
+      )
+    })
+  )
 
-export const document = <S extends Schema.Top>(schema: S) => Tree.pipe(Schema.decodeTo(schema))
+export const Tree: Schema.Codec<unknown, string> = treeWith()
+
+export const document = <S extends Schema.Top>(schema: S, options?: PrintOptions) =>
+  (options === undefined ? Tree : treeWith(options)).pipe(Schema.decodeTo(schema))
 
 const TableDocument = document(Table)
 

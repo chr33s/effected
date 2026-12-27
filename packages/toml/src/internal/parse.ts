@@ -12,8 +12,10 @@ import {
   LocalDateTimeLeaf,
   LocalTimeLeaf,
   LONE_SURROGATE,
+  MAX_DEPTH,
   OffsetDateTimeLeaf,
-  put
+  put,
+  TOO_DEEP
 } from "./tree.ts"
 import type { Leaf, Table } from "./tree.ts"
 
@@ -27,10 +29,9 @@ interface Cursor {
   readonly text: string
   pos: number
   readonly origins: WeakMap<object, Origin>
+  // Tables and arrays around the current position, not counting the root table
   depth: number
 }
-
-const MAX_DEPTH = 500
 
 const ok: Parse<void> = Result.succeed(undefined)
 
@@ -367,7 +368,7 @@ const freeze = (c: Cursor, value: Array<unknown> | Table): void => {
 
 const nested = <A>(c: Cursor, parse: () => Parse<A>): Parse<A> => {
   if (c.depth >= MAX_DEPTH) {
-    return fail(c, `Values nest deeper than ${MAX_DEPTH} levels`)
+    return fail(c, TOO_DEEP)
   }
   c.depth += 1
   const result = parse()
@@ -407,7 +408,12 @@ const assign = (
 const descend = (c: Cursor, root: Table, path: ReadonlyArray<string>, at: number): Parse<Table> =>
   Result.gen(function* () {
     let current = root
+    c.depth = 0
     for (const part of path.slice(0, -1)) {
+      c.depth += 1
+      if (c.depth > MAX_DEPTH) {
+        return yield* fail(c, TOO_DEEP, at)
+      }
       if (!Object.hasOwn(current, part)) {
         const next = table(c, "implicit")
         put(current, part, next)
@@ -415,8 +421,9 @@ const descend = (c: Cursor, root: Table, path: ReadonlyArray<string>, at: number
         continue
       }
       const value = current[part]
-      const next: unknown =
-        Array.isArray(value) && originOf(c, value) === "tableArray" ? value.at(-1) : value
+      const inArray = Array.isArray(value) && originOf(c, value) === "tableArray"
+      const next: unknown = inArray ? value.at(-1) : value
+      c.depth += inArray ? 1 : 0
       if (!isTable(next) || originOf(c, next) === "inline") {
         return yield* fail(c, `Cannot define a table under key "${part}"`, at)
       }
@@ -438,6 +445,10 @@ const header = (c: Cursor, root: Table): Parse<Table> =>
     }
     c.pos += isArray ? 2 : 1
     const parent = yield* descend(c, root, path, at)
+    c.depth += isArray ? 2 : 1
+    if (c.depth > MAX_DEPTH) {
+      return yield* fail(c, TOO_DEEP, at)
+    }
     const last = path.at(-1) ?? ""
     const existing = parent[last]
     const exists = Object.hasOwn(parent, last)
@@ -544,7 +555,13 @@ const keyValue = (c: Cursor, target: Table): Parse<void> =>
     }
     c.pos += 1
     skipWs(c)
+    const depth = c.depth
+    c.depth += path.length - 1
+    if (c.depth > MAX_DEPTH) {
+      return yield* fail(c, TOO_DEEP, at)
+    }
     const v = yield* value(c)
+    c.depth = depth
     yield* assign(c, target, path, v, at)
   })
 

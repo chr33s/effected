@@ -1,24 +1,39 @@
 import { Array as Arr, Predicate, Record, Result, SchemaIssue } from "effect"
 import {
   BARE_KEY,
+  child,
   ESCAPES,
   formatLeaf,
   IntegerLeaf,
   isInt64,
   isLeaf,
   isTable,
+  isValidLeaf,
   LONE_SURROGATE,
-  numberLeaf
+  MAX_DEPTH,
+  numberLeaf,
+  ROOT,
+  TOO_DEEP,
+  toSegments
 } from "./tree.ts"
-import type { Table } from "./tree.ts"
+import type { Path, Table } from "./tree.ts"
 
 type Print<A> = Result.Result<A, SchemaIssue.Issue>
-type Path = ReadonlyArray<string | number>
+
+export interface PrintOptions {
+  /**
+   * Most characters that table headers may take up in total. Every header repeats the keys of its
+   * parents, so nested tables can print far larger than they are. Default 16,777,216.
+   */
+  readonly maxHeaderLength?: number
+}
+
+const MAX_HEADER_LENGTH = 16 * 1024 * 1024
 
 const unrepresentable = (path: Path, value: unknown, reason?: string): Print<never> =>
   Result.fail(
     new SchemaIssue.Pointer(
-      path,
+      toSegments(path),
       new SchemaIssue.InvalidValue(
         {
           message: reason ?? `TOML cannot represent ${value === null ? "null" : typeof value}`
@@ -47,11 +62,6 @@ const BARE_KEY_EXACT = new RegExp(`^${BARE_KEY}$`)
 const formatKey = (key: string, path: Path): Print<string> =>
   BARE_KEY_EXACT.test(key) ? Result.succeed(key) : quote(key, path)
 
-const formatPath = (path: ReadonlyArray<string>): Print<string> =>
-  Result.all(path.map((key, i) => formatKey(key, path.slice(0, i + 1)))).pipe(
-    Result.map((keys) => keys.join("."))
-  )
-
 const isTableArray = (u: unknown): u is ReadonlyArray<Table> =>
   Array.isArray(u) && Arr.isReadonlyArrayNonEmpty(u) && u.every(isTable)
 
@@ -60,7 +70,7 @@ const entriesOf = (table: Table) =>
 
 const pair = (key: string, value: unknown, path: Path): Print<string> =>
   Result.gen(function* () {
-    const keyPath = [...path, key]
+    const keyPath = child(path, key)
     return `${yield* formatKey(key, keyPath)} = ${yield* inline(value, keyPath)}`
   })
 
@@ -80,10 +90,15 @@ const inline = (value: unknown, path: Path): Print<string> => {
     return Result.succeed(formatLeaf(numberLeaf(value)))
   }
   if (isLeaf(value)) {
-    return Result.succeed(formatLeaf(value))
+    return isValidLeaf(value)
+      ? Result.succeed(formatLeaf(value))
+      : unrepresentable(path, value, `Invalid ${value._tag}`)
+  }
+  if (path.depth > MAX_DEPTH && (Array.isArray(value) || isTable(value))) {
+    return unrepresentable(path, value, TOO_DEEP)
   }
   if (Array.isArray(value)) {
-    return Result.all(Array.from(value, (item: unknown, i) => inline(item, [...path, i]))).pipe(
+    return Result.all(Array.from(value, (item: unknown, i) => inline(item, child(path, i)))).pipe(
       Result.map((items) => (items.length === 0 ? "[]" : `[ ${items.join(", ")} ]`))
     )
   }
@@ -95,43 +110,70 @@ const inline = (value: unknown, path: Path): Print<string> => {
   return unrepresentable(path, value)
 }
 
-const section = (
-  table: Table,
-  path: ReadonlyArray<string>,
-  header: string | undefined,
-  force: boolean
-): Print<Array<string>> =>
+interface Output {
+  readonly blocks: Array<string>
+  readonly maxHeaderLength: number
+  headerLength: number
+}
+
+interface Header {
+  readonly name: string
+  readonly isArray: boolean
+}
+
+const section = (out: Output, table: Table, path: Path, header: Header | undefined): Print<void> =>
   Result.gen(function* () {
+    if (path.depth > MAX_DEPTH) {
+      return yield* unrepresentable(path, table, TOO_DEEP)
+    }
     const [pairs, nested] = Arr.partition(entriesOf(table), ([key, value]) =>
       isTable(value) || isTableArray(value)
         ? Result.fail([key, value] as const)
         : Result.succeed([key, value] as const)
     )
-    const lines = yield* Result.all(pairs.map(([key, value]) => pair(key, value, path)))
-    const head =
-      header === undefined || (!force && lines.length === 0 && nested.length > 0) ? [] : [header]
-    const own = [...head, ...lines]
-    const blocks = own.length === 0 ? [] : [own.join("\n")]
+    const own = yield* Result.all(pairs.map(([key, value]) => pair(key, value, path)))
+    if (header !== undefined && (header.isArray || own.length > 0 || nested.length === 0)) {
+      const line = header.isArray ? `[[${header.name}]]` : `[${header.name}]`
+      out.headerLength += line.length
+      if (out.headerLength > out.maxHeaderLength) {
+        return yield* unrepresentable(
+          path,
+          table,
+          `Table headers take up more than ${out.maxHeaderLength} characters`
+        )
+      }
+      own.unshift(line)
+    }
+    if (own.length > 0) {
+      out.blocks.push(own.join("\n"))
+    }
 
     for (const [key, value] of nested) {
-      const keyPath = [...path, key]
-      const name = yield* formatPath(keyPath)
+      const keyPath = child(path, key)
+      const last = yield* formatKey(key, keyPath)
+      const name = header === undefined ? last : `${header.name}.${last}`
       if (isTable(value)) {
-        blocks.push(...(yield* section(value, keyPath, `[${name}]`, false)))
+        yield* section(out, value, keyPath, { name, isArray: false })
         continue
       }
-      for (const element of value) {
-        blocks.push(...(yield* section(element, keyPath, `[[${name}]]`, true)))
+      for (const [i, element] of value.entries()) {
+        yield* section(out, element, child(keyPath, i), { name, isArray: true })
       }
     }
-    return blocks
   })
 
-export const printTree = (tree: unknown): Print<string> =>
-  isTable(tree)
-    ? section(tree, [], undefined, false).pipe(
-        Result.map((blocks) => (blocks.length === 0 ? "" : `${blocks.join("\n\n")}\n`))
-      )
-    : Result.fail(
-        new SchemaIssue.InvalidValue({ message: "A TOML document must be a table" }, tree)
-      )
+export const printTree = (tree: unknown, options: PrintOptions = {}): Print<string> => {
+  if (!isTable(tree)) {
+    return Result.fail(
+      new SchemaIssue.InvalidValue({ message: "A TOML document must be a table" }, tree)
+    )
+  }
+  const out: Output = {
+    blocks: [],
+    maxHeaderLength: options.maxHeaderLength ?? MAX_HEADER_LENGTH,
+    headerLength: 0
+  }
+  return section(out, tree, ROOT, undefined).pipe(
+    Result.map(() => (out.blocks.length === 0 ? "" : `${out.blocks.join("\n\n")}\n`))
+  )
+}
