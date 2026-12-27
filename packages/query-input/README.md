@@ -36,7 +36,7 @@ const where =
   toSqlWhere(yield * decodeQuery('label:"Running Back"', { fields }), {
     columns: { label: "label", year: "year", style: "style" },
     textColumns: ["title", "artist"]
-    // placeholder: (n) => `$${n}`, like: "ILIKE"
+    // placeholder: (n) => `$${n}`, like: "ILIKE", maxParams: 256
   })
 ```
 
@@ -58,6 +58,7 @@ Customize syntax via `QuerySyntax` (`operators`, `and`, `or`, `delimiters`, `sep
 - `suggest({ text, caret, fields })` returns completions for the token at the caret.
 - `foldQuery(ast, folder)` folds the AST bottom-up.
 - `toSqlWhere` parameterizes all values, escapes `LIKE` wildcards (`ESCAPE '!'`), and fails with `QueryCompileError` for unmapped keywords or unknown operators. Column names must come from trusted code.
+- `toSqlWhere` also fails (`reason: "TooManyParams"`) when the query needs more than `maxParams` SQL parameters, 256 by default: one per filter, and one per text column for each free-text term. Raise it for large generated queries; lower it if your tables are big or your database allows fewer (D1 allows 100).
 
 ## Component (`QueryInput`)
 

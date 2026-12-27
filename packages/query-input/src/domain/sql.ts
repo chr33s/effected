@@ -61,6 +61,10 @@ export interface SqlFragment {
  * - `placeholder`: writes the placeholder for the 1-based parameter `n`.
  *   `?` when left out; pass `(n) => "$" + n` for Postgres.
  * - `like`: `"ILIKE"` for case-insensitive Postgres. `"LIKE"` when left out.
+ * - `maxParams`: the most parameters the SQL may have, one per filter and
+ *   one per text column for each free-text term. A longer query fails to
+ *   compile, so a small request can't ask for thousands of `LIKE` scans.
+ *   256 when left out.
  *
  * @since 0.1.0
  * @category models
@@ -71,6 +75,7 @@ export interface ToSqlOptions {
   readonly negate?: ReadonlyArray<string> | undefined
   readonly placeholder?: ((n: number) => string) | undefined
   readonly like?: "LIKE" | "ILIKE" | undefined
+  readonly maxParams?: number | undefined
 }
 
 /**
@@ -83,7 +88,12 @@ export class QueryCompileError extends Schema.TaggedError<
   QueryCompileError,
   { readonly brand: unique symbol }
 >()("@chr33s/effected-query-input/QueryCompileError", {
-  reason: Schema.Literals(["UnmappedKeyword", "UnsupportedOperator", "NoTextColumns"]),
+  reason: Schema.Literals([
+    "UnmappedKeyword",
+    "UnsupportedOperator",
+    "NoTextColumns",
+    "TooManyParams"
+  ]),
   detail: Schema.String
 }) {
   override get message(): string {
@@ -94,9 +104,26 @@ export class QueryCompileError extends Schema.TaggedError<
         return `Operator "${this.detail}" has no SQL meaning`
       case "NoTextColumns":
         return "Free text needs textColumns"
+      case "TooManyParams":
+        return `The query needs more than ${this.detail} SQL parameters`
     }
   }
 }
+
+const DEFAULT_MAX_PARAMS = 256
+
+const sum = (counts: ReadonlyArray<number>): number =>
+  counts.reduce((total, count) => total + count, 0)
+
+/** How many parameters `node` compiles to. */
+const countParams = (node: QueryNode, textColumns: number): number =>
+  foldQuery<number>(node, {
+    Filter: () => 1,
+    Text: () => textColumns,
+    Operator: (_operator, operand) => operand,
+    And: sum,
+    Or: sum
+  })
 
 // `!` needs no escaping in a string literal in any dialect, unlike `\`,
 // which MySQL reads as an escape.
@@ -112,6 +139,7 @@ const escapeLike = (value: string) => value.replaceAll(/[!%_]/g, "!$&")
  * with `LIKE '%text%'`, its wildcards escaped. Every value is a parameter.
  * Negation is `(...) IS NOT TRUE`, so a row whose column is NULL counts as
  * not matching, as it does without the operator, rather than dropping out.
+ * A query that needs more than `maxParams` parameters fails.
  *
  * **Example** (A D1 query)
  *
@@ -132,6 +160,10 @@ export const toSqlWhere = Effect.fnUntraced(function* (
 ): Effect.fn.Return<SqlFragment, QueryCompileError> {
   if (node === null) {
     return { sql: "1 = 1", params: [] }
+  }
+  const maxParams = options.maxParams ?? DEFAULT_MAX_PARAMS
+  if (countParams(node, options.textColumns?.length ?? 0) > maxParams) {
+    return yield* new QueryCompileError({ reason: "TooManyParams", detail: String(maxParams) })
   }
   const negate = options.negate ?? ["-"]
   const placeholder = options.placeholder ?? (() => "?")

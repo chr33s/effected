@@ -226,13 +226,21 @@ const typing = (issue: QueryIssue, caret: number): boolean =>
 // remounting them.
 const highlightTokens = (parsed: ParsedQuery, caret: number): ReadonlyArray<HighlightToken> => {
   const live = parsed.issues.filter((issue) => !typing(issue, caret))
-  return parsed.tokens.map((token, index) => ({
-    ...token,
-    key: String(index),
-    invalid:
-      token.kind !== "whitespace" &&
-      live.some((issue) => issue.start < token.end && token.start < issue.end)
-  }))
+  // Tokens and issues are both in start order, so one sweep finds the
+  // overlaps: `reach` is how far the issues starting before a token's end go.
+  let next = 0
+  let reach = 0
+  return parsed.tokens.map((token, index) => {
+    for (let issue = live[next]; issue !== undefined && issue.start < token.end;) {
+      reach = Math.max(reach, issue.end)
+      issue = live[++next]
+    }
+    return {
+      ...token,
+      key: String(index),
+      invalid: token.kind !== "whitespace" && token.start < reach
+    }
+  })
 }
 
 /**

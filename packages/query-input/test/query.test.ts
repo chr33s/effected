@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
-import { Effect, Exit, Schema } from "effect"
+import { Effect, Exit, Result, Schema } from "effect"
 import {
   Filter,
   Operator,
@@ -55,6 +55,17 @@ const compile = (text: string, placeholder?: (n: number) => string) =>
       textColumns: ["title", "artist"],
       placeholder
     })
+  )
+
+const compileTerms = (terms: number, maxParams?: number) =>
+  Effect.runPromise(
+    Effect.result(
+      toSqlWhere(parseQuery(Array.from({ length: terms }, (_, i) => `t${i}`).join(" OR ")).ast, {
+        columns: {},
+        textColumns: ["title", "artist"],
+        maxParams
+      })
+    )
   )
 
 describe("tokenize", () => {
@@ -396,5 +407,19 @@ describe("toSqlWhere", () => {
       Effect.flip(toSqlWhere(parseQuery("year:1").ast, { columns: {} }))
     )
     assert.equal(error.reason, "UnmappedKeyword")
+  })
+
+  it("fails on queries that need more than maxParams parameters", async () => {
+    const allowed = await compileTerms(128)
+    assert.ok(Result.isSuccess(allowed))
+    assert.equal(allowed.success.params.length, 256)
+
+    const denied = await compileTerms(129)
+    assert.ok(Result.isFailure(denied))
+    assert.equal(denied.failure.reason, "TooManyParams")
+    assert.equal(denied.failure.message, "The query needs more than 256 SQL parameters")
+
+    assert.ok(Result.isSuccess(await compileTerms(2000, 4000)))
+    assert.ok(Result.isFailure(await compileTerms(2, 3)))
   })
 })

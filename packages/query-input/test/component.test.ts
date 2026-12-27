@@ -91,6 +91,26 @@ const Search = Html.component({
     )
 })
 
+// Counts the tokens instead of drawing them, so its time is the component's own.
+const Counted = Html.component({
+  name: "Counted",
+  props: Schema.Struct({ value: Schema.String }),
+  model: Schema.Null,
+  message: UiSchema.TaggedEnum({ Ignored: {} })
+}).make({
+  init: () => null,
+  update: ($) => $.model,
+  view: (h) =>
+    QueryInput(h, {
+      props: { value: h.props.value, fields },
+      onEmit: { Updated: () => undefined, Picked: () => undefined },
+      view: (queryInput) =>
+        h.output.children(
+          `${queryInput.tokens.filter((t) => t.invalid).length}/${queryInput.tokens.length}`
+        )
+    })
+})
+
 const runPlay = <A, E>(effect: Effect.Effect<A, E, TestHost.TestHost | Scope.Scope>) =>
   effect.pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise)
 
@@ -110,6 +130,27 @@ describe("QueryInput", () => {
     assert.match(html, /<span data-token="keyword" data-keyword="label">label<\/span>/)
     assert.match(html, /<span data-token="operator">-<\/span>/)
     assert.match(html, /<span data-token="value" data-keyword="year" data-invalid>x<\/span>/)
+  })
+
+  it("marks exactly the tokens inside an issue's span", async () => {
+    const { html } = await Effect.runPromise(
+      HtmlServer.renderToHtml(Search, { initial: ") a () label:Dial year:x b ) c" })
+    )
+    const invalid = [...html.matchAll(/<span data-token="[^"]*"[^>]* data-invalid>([^<]*)</g)]
+    assert.deepEqual(
+      invalid.map(([, text]) => text),
+      [")", "(", ")", "x", ")"]
+    )
+  })
+
+  it("highlights a long run of issues in linear time", async () => {
+    const length = 100_000
+    const started = performance.now()
+    const { html } = await Effect.runPromise(
+      HtmlServer.renderToHtml(Counted, { value: ")".repeat(length) })
+    )
+    assert.ok(html.includes(`${length}/${length}`))
+    assert.ok(performance.now() - started < 3000)
   })
 
   it("suggests keywords, then the picked keyword's values, then emits the query", () =>
