@@ -588,6 +588,31 @@ export function createRuntime<M = never>(options: RuntimeOptions): FbteeRuntime<
     b: readonly [string, TokenValue]
   ): Rich => fbt._(pattern, [fbt._param(a[0], a[1]), fbt._param(b[0], b[1])], { hk })
 
+  /**
+   * Joins neighbours pairwise until one value is left. Each `pair` rescans
+   * its whole text, so appending items one at a time would be quadratic.
+   */
+  const joinItems = (items: ReadonlyArray<TokenValue>, delimiter: Delimiter): TokenValue => {
+    const [pattern, hk] = listSeparators[delimiter]
+    let parts = items
+    while (parts.length > 1) {
+      const joined: Array<TokenValue> = []
+      for (let i = 0; i < parts.length; i += 2) {
+        const previous = parts[i]
+        const following = parts[i + 1]
+        if (previous !== undefined) {
+          joined.push(
+            following === undefined
+              ? previous
+              : pair(pattern, hk, ["previous items", previous], ["following items", following])
+          )
+        }
+      }
+      parts = joined
+    }
+    return parts[0] ?? ""
+  }
+
   function list(
     input: ReadonlyArray<TokenValue | null | undefined>,
     conjunction: Conjunction = "and",
@@ -605,15 +630,7 @@ export function createRuntime<M = never>(options: RuntimeOptions): FbteeRuntime<
     if (items.length === 1) {
       return toFbt([first])
     }
-    let output: TokenValue = first
-    for (const item of items.slice(1, -1)) {
-      const args = [
-        ["previous items", output],
-        ["following items", item]
-      ] as const
-      const [pattern, hk] = listSeparators[delimiter]
-      output = pair(pattern, hk, ...args)
-    }
+    const output = joinItems(items.slice(0, -1), delimiter)
     const serial = opts?.serialComma === true && delimiter === "comma" && items.length > 2
     const head = ["list of items", output] as const
     const tail = ["last item", last] as const

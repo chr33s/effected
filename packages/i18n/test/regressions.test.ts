@@ -435,3 +435,31 @@ describe("code review regressions", () => {
     assert.equal(calls, 2)
   })
 })
+
+describe("list", () => {
+  it("joins every length in order, with each delimiter and conjunction", () => {
+    const { list } = runtime({ locale: tag("en-US") })
+    const names = ["a", "b", "c", "d", "e", "f", "g"]
+    for (let n = 2; n <= names.length; n++) {
+      const items = names.slice(0, n)
+      const head = items.slice(0, -1)
+      const last = items.at(-1)
+      assert.equal(list(items), `${head.join(", ")} and ${last}`)
+      assert.equal(list(items, "or", "semicolon"), `${head.join("; ")} or ${last}`)
+      assert.equal(list(items, "none", "bullet"), items.join(" • "))
+    }
+    assert.equal(list(["a", null, "", 2, undefined, "c"]), "a, 2 and c")
+    assert.equal(list([]), "")
+    assert.equal(list(["a"]), "a")
+  })
+
+  it("joins a long list without rescanning it for every item", () => {
+    const items = Array.from({ length: 40_000 }, () => "ab")
+    const expected = `${items.slice(1).join(", ")} and ab`
+    for (const locale of ["en-US", "tr-TR"]) {
+      const started = performance.now()
+      assert.ok(runtime({ locale: tag(locale) }).list(items) === expected)
+      assert.ok(performance.now() - started < 3000, locale)
+    }
+  })
+})
