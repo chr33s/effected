@@ -6,7 +6,8 @@ import { describe, it } from "node:test"
 import { Effect, Exit, Layer, Option, Schema } from "effect"
 import type { Scope } from "effect"
 import { Router } from "effect/ui"
-import { HtmlLocator, HtmlPlay } from "effect/ui/html/testing"
+import type { HtmlHead } from "effect/ui/html"
+import { HtmlLocator, HtmlPlay, TestMediaQueries } from "effect/ui/html/testing"
 import { Locator, TestHost } from "effect/ui/testing"
 import {
   HolocronApp,
@@ -752,6 +753,86 @@ describe("interactive HolocronApp behavior (effect/ui/testing)", () => {
         yield* play.expect(Locator.text("Nested Callout")).toHaveCount(1)
       })
     )
+  })
+})
+
+describe("theme", () => {
+  const DARK_QUERY = "(prefers-color-scheme: dark)"
+
+  it("follows live system color-scheme changes only while `system` is selected", async () => {
+    const site = await Effect.runPromise(
+      buildSite({ configSource: SAMPLE_CONFIG, files: SAMPLE_FILES })
+    )
+
+    await Effect.gen(function* () {
+      const play = yield* HtmlPlay.make(HolocronApp, { site, initialPathname: "/" })
+      const htmlClasses = () => play.root.head<HtmlHead.HtmlHead>().html.class
+
+      assert.equal(play.root.model()?.theme, "system")
+      assert.deepEqual(htmlClasses(), [])
+
+      yield* TestMediaQueries.set(DARK_QUERY, true)
+      yield* TestHost.settle
+      assert.deepEqual(htmlClasses(), ["dark"])
+
+      yield* TestMediaQueries.set(DARK_QUERY, false)
+      yield* TestHost.settle
+      assert.deepEqual(htmlClasses(), [])
+
+      // An explicit preference wins over the system scheme.
+      yield* play.click(HtmlLocator.role("combobox", { name: "Color theme" }))
+      yield* play.click(HtmlLocator.role("option", { name: /Light/ }))
+      assert.equal(play.root.model()?.theme, "light")
+      yield* TestMediaQueries.set(DARK_QUERY, true)
+      yield* TestHost.settle
+      assert.deepEqual(htmlClasses(), [])
+
+      yield* play.click(HtmlLocator.role("combobox", { name: "Color theme" }))
+      yield* play.click(HtmlLocator.role("option", { name: /Dark/ }))
+      yield* TestMediaQueries.set(DARK_QUERY, false)
+      yield* TestHost.settle
+      assert.deepEqual(htmlClasses(), ["dark"])
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          TestHost.layer(),
+          TestMediaQueries.layer,
+          Router.memory({ routes: HolocronRoute, url: "/" })
+        )
+      ),
+      Effect.runPromise
+    )
+  })
+})
+
+describe("stylesheet", () => {
+  it("declares @media overrides after the base rule they override", () => {
+    const css = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "styles.css"), "utf8")
+    // Single-class selectors have equal specificity in and out of a media
+    // block, so an override only wins when it comes later in the file.
+    const overrides = new Map<string, number>()
+    const shadowed: Array<string> = []
+    let inMedia = false
+    css.split("\n").forEach((line, index) => {
+      if (line.startsWith("@media")) {
+        inMedia = true
+      } else if (line === "}") {
+        inMedia = false
+      }
+      const selector = /^\s*(\.[\w-]+) \{$/.exec(line)?.[1]
+      if (selector === undefined) {
+        return
+      }
+      if (inMedia) {
+        overrides.set(selector, index + 1)
+      } else if (overrides.has(selector)) {
+        shadowed.push(
+          `${selector} (media rule line ${overrides.get(selector)}, base line ${index + 1})`
+        )
+      }
+    })
+    assert.deepEqual(shadowed, [])
   })
 })
 

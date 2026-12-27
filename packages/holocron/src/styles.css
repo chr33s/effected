@@ -357,20 +357,6 @@
   .hc-header-left .hc-nav-select {
     display: none;
   }
-  .hc-search-trigger {
-    padding: 6px 8px;
-    gap: 0;
-  }
-  .hc-search-trigger-icon {
-    display: inline-block;
-  }
-  .hc-search-trigger-label {
-    display: none;
-  }
-  .hc-theme-trigger {
-    padding: 5px 8px;
-    gap: 4px;
-  }
 }
 
 /* ── Sidebar nav ───────────────────────────────────────────────────────── */
@@ -1141,6 +1127,24 @@
   font-size: 12.5px;
   white-space: nowrap;
   cursor: pointer;
+}
+
+/* Kept below the base trigger rules: equal specificity, so source order decides. */
+@media (max-width: 640px) {
+  .hc-search-trigger {
+    padding: 6px 8px;
+    gap: 0;
+  }
+  .hc-search-trigger-icon {
+    display: inline-block;
+  }
+  .hc-search-trigger-label {
+    display: none;
+  }
+  .hc-theme-trigger {
+    padding: 5px 8px;
+    gap: 4px;
+  }
 }
 
 .hc-select-popup {

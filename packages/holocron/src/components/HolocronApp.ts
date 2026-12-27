@@ -105,6 +105,7 @@ export type HolocronAppProps = typeof HolocronAppProps.Type
 const HolocronAppModel = Schema.Struct({
   pathname: Schema.String,
   theme: ThemePreference,
+  systemDark: Schema.Boolean,
   searchOpen: Schema.Boolean,
   drawerOpen: Schema.Boolean,
   bannerDismissed: Schema.Boolean
@@ -115,6 +116,7 @@ const HolocronAppMessage = UiSchema.TaggedEnum({
   RouteChanged: { pathname: Schema.String },
   ChangedTheme: { theme: ThemePreference },
   SyncedTheme: { theme: ThemePreference },
+  ChangedSystemScheme: { dark: Schema.Boolean },
   SetSearchOpen: { open: Schema.Boolean },
   ToggledSearch: {},
   SetDrawerOpen: { open: Schema.Boolean },
@@ -159,13 +161,6 @@ const PersistTheme = Command.make(
       } catch {
         // ignore storage errors in private mode
       }
-      const root = document.documentElement
-      const isDark =
-        theme === "dark" ||
-        (theme === "system" &&
-          typeof window.matchMedia === "function" &&
-          window.matchMedia("(prefers-color-scheme: dark)").matches)
-      root.classList.toggle("dark", isDark)
       return Component.noop
     })
 )
@@ -186,6 +181,15 @@ const ReadStoredTheme = Command.make("Holocron.ReadStoredTheme", {}, () =>
     return Component.noop
   })
 )
+
+const SYSTEM_DARK_QUERY = "(prefers-color-scheme: dark)"
+
+// The `dark` class on `<html>` is derived from the model, so it follows both the
+// picked preference and live OS scheme changes while `system` is selected.
+const isDarkModel = (model: {
+  readonly theme: ThemePreference
+  readonly systemDark: boolean
+}): boolean => model.theme === "dark" || (model.theme === "system" && model.systemDark)
 
 const resolveActiveVersion = (
   versions: ReadonlyArray<NavVersionItem>,
@@ -269,6 +273,7 @@ export const HolocronApp = Html.component({
     $.set({
       pathname: normalizePathname($.props.initialPathname),
       theme: $.props.site.config.appearance.default,
+      systemDark: false,
       searchOpen: false,
       drawerOpen: false,
       bannerDismissed: false
@@ -276,6 +281,9 @@ export const HolocronApp = Html.component({
   subscriptions: ($) => [
     Router.subscription(HolocronRoute, pathnameToRoute($.model.pathname), (route) =>
       HolocronAppMessage.RouteChanged({ pathname: routeToPathname(route) })
+    ),
+    HtmlSubscription.onMediaQuery(SYSTEM_DARK_QUERY, (dark) =>
+      HolocronAppMessage.ChangedSystemScheme({ dark })
     ),
     HtmlSubscription.shortcuts([
       {
@@ -356,7 +364,7 @@ export const HolocronApp = Html.component({
         ? [HtmlHead.meta({ name: "twitter:site", content: config.seo.twitterHandle })]
         : []),
       ...(Option.isNone(pageOpt) ? [HtmlHead.meta({ name: "robots", content: "noindex" })] : []),
-      ...($.model.theme === "dark" ? [HtmlHead.htmlClass("dark")] : [])
+      ...(isDarkModel($.model) ? [HtmlHead.htmlClass("dark")] : [])
     ]
 
     for (const [key, value] of Object.entries(config.seo.metatags)) {
@@ -408,6 +416,7 @@ export const HolocronApp = Html.component({
       $.evolve({ pathname: normalizePathname(pathname), searchOpen: false, drawerOpen: false }),
     ChangedTheme: ($, { theme }) => $.evolve({ theme }).run(PersistTheme.make({ theme })),
     SyncedTheme: ($, { theme }) => $.evolve({ theme }),
+    ChangedSystemScheme: ($, { dark }) => $.evolve({ systemDark: dark }),
     SetSearchOpen: ($, { open }) => $.evolve({ searchOpen: open }),
     ToggledSearch: ($) => $.evolve({ searchOpen: !$.model.searchOpen }),
     SetDrawerOpen: ($, { open }) => $.evolve({ drawerOpen: open }),
