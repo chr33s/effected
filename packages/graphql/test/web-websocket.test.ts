@@ -16,6 +16,7 @@ const isMessageEvent = Schema.is(Schema.Struct({ data: Schema.String }))
 // An in-memory WebSocket pair, like Cloudflare's `WebSocketPair`.
 class FakeSocket extends EventTarget {
   readyState = 1
+  bufferedAmount = 0
   accepted = false
   peer: FakeSocket | undefined
   accept() {
@@ -69,9 +70,9 @@ const connect = (client: FakeSocket) => {
   return { messages, send: (message: Message) => client.send(JSON.stringify(message)), until }
 }
 
-const upgradeRequest = (protocol = "graphql-transport-ws") =>
+const upgradeRequest = (protocol = "graphql-transport-ws", headers?: Record<string, string>) =>
   new Request("http://localhost/graphql", {
-    headers: { upgrade: "websocket", "sec-websocket-protocol": protocol }
+    headers: { upgrade: "websocket", "sec-websocket-protocol": protocol, ...headers }
   })
 
 // A custom upgrade, as for a runtime without a built-in adapter.
@@ -87,6 +88,126 @@ const fakeUpgrade = () => {
   }
   return { pairs, upgrade }
 }
+
+// Runs `f` with a client connected to a server with these options.
+const withClient = async (
+  websocket: GraphQLServer.WebSocketOptions,
+  f: (client: ReturnType<typeof connect>, pair: FakePair, closed: Promise<unknown>) => Promise<void>
+) => {
+  const { pairs, upgrade } = fakeUpgrade()
+  const { dispose, handler } = GraphQLServer.toWebHandler(ServerLive, {
+    disableLogger: true,
+    upgradeWebSocket: upgrade,
+    websocket
+  })
+  try {
+    await handler(upgradeRequest())
+    const pair = pairs[0]
+    assert.ok(pair !== undefined)
+    const closed = new Promise<unknown>((resolve) => {
+      pair[0].addEventListener("close", (event) => {
+        resolve("code" in event ? event.code : undefined)
+      })
+    })
+    await f(connect(pair[0]), pair, closed)
+  } finally {
+    await dispose()
+  }
+}
+
+const init: Message = { type: "connection_init", payload: { authorization: "ada" } }
+const subscribe = (id: string, query: string): Message => ({
+  type: "subscribe",
+  id,
+  payload: { query }
+})
+
+const large = (size: number): Message => ({ type: "ping", payload: "x".repeat(size) })
+
+describe("WebSocket limits", () => {
+  it("rejects handshakes from other origins before upgrading", async () => {
+    const { pairs, upgrade } = fakeUpgrade()
+    const { dispose, handler } = GraphQLServer.toWebHandler(ServerLive, {
+      disableLogger: true,
+      upgradeWebSocket: upgrade,
+      websocket: { allowedOrigins: ["https://app.example"] }
+    })
+    const status = async (origin: string) =>
+      (await handler(upgradeRequest("graphql-transport-ws", { origin }))).status
+    try {
+      assert.equal(await status("https://evil.example"), 403)
+      assert.equal(await status("http://localhost.evil.example"), 403)
+      assert.equal(pairs.length, 0)
+      assert.equal(await status("http://localhost"), 200)
+      assert.equal(await status("https://app.example"), 200)
+    } finally {
+      await dispose()
+    }
+  })
+
+  it("closes on messages over the limits, which are lower before connection_init", async () => {
+    await withClient({}, async (client, _, closed) => {
+      client.send({ type: "connection_init", payload: "x".repeat(64 * 1024) })
+      assert.equal(await closed, 4400)
+      assert.deepEqual(client.messages, [])
+    })
+    await withClient({}, async (client, _, closed) => {
+      client.send(init)
+      client.send(large(64 * 1024))
+      await client.until((m) => m.length === 2)
+      client.send(large(1024 * 1024))
+      assert.equal(await closed, 4400)
+    })
+    await withClient({ maxMessageLength: 100 }, async (client, _, closed) => {
+      client.send(init)
+      client.send(large(100))
+      assert.equal(await closed, 4400)
+    })
+  })
+
+  it("answers operations over maxOperations with an error", () =>
+    withClient({ maxOperations: 2 }, async (client) => {
+      client.send(init)
+      for (const id of ["1", "2", "3"]) {
+        client.send(subscribe(id, "subscription{userCreated{name}}"))
+      }
+      const messages = await client.until((m) => m.some((x) => x.id === "3"))
+      assert.deepEqual(messages.at(-1), {
+        id: "3",
+        type: "error",
+        payload: [{ message: "A connection may run 2 operations at once." }]
+      })
+      // Ending one makes room for another.
+      client.send({ type: "complete", id: "1" })
+      client.send(subscribe("4", "{me}"))
+      await client.until((m) => m.some((x) => x.id === "4" && x.type === "complete"))
+    }))
+
+  it("does not repeat large ping payloads", () =>
+    withClient({}, async (client) => {
+      client.send({ type: "ping", payload: "x".repeat(5000) })
+      client.send({ type: "ping", payload: "small" })
+      assert.deepEqual(await client.until((m) => m.length === 2), [
+        { type: "pong" },
+        { type: "pong", payload: "small" }
+      ])
+    }))
+
+  it("closes connections whose client stops reading", () =>
+    withClient({}, async (client, pair, closed) => {
+      client.send(init)
+      client.send(subscribe("1", "subscription{ticks}"))
+      await client.until((m) => m.some((x) => x.type === "next"))
+      pair[1].bufferedAmount = 4 * 1024 * 1024 + 1
+      assert.equal(await closed, 4503)
+      const sent = client.messages.length
+      client.send({ type: "ping" })
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20)
+      })
+      assert.equal(client.messages.length, sent)
+    }))
+})
 
 describe("toWebHandler WebSockets", () => {
   it("speaks graphql-ws over the runtime's socket", async () => {

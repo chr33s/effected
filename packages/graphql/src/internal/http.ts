@@ -3,15 +3,15 @@
  * `application/graphql-response+json`, Server-Sent Events, incremental
  * delivery over `multipart/mixed`, and WebSocket upgrades.
  */
-import { Data, Effect, Layer, Option, Schema, Stream } from "effect"
+import { ByteSize, Data, Effect, Layer, Option, Schema, Stream } from "effect"
 import type { Duration } from "effect"
 import { Sse } from "effect/encoding"
-import { HttpRouter, HttpServerResponse } from "effect/http"
+import { HttpIncomingMessage, HttpRouter, HttpServerResponse } from "effect/http"
 import type { HttpServerRequest } from "effect/http"
 import type { Request } from "../GraphQLServerRequest.ts"
 import { GraphQLServer, RequestPayload, Response } from "./model.ts"
 import type { ExecutionResult } from "./model.ts"
-import { serve as serveWebSocket } from "./websocket.ts"
+import { isOriginAllowed, serve as serveWebSocket } from "./websocket.ts"
 import type { WebSocketOptions } from "./websocket.ts"
 
 /** Options of `GraphQLServer.layerHttp`. */
@@ -20,6 +20,11 @@ export interface HttpOptions {
   readonly path?: HttpRouter.PathInput | undefined
   /** Accept arrays of operations in one `POST`. Defaults to `false`. */
   readonly batching?: boolean | { readonly limit: number } | undefined
+  /**
+   * The largest `POST` body accepted, or `false` for no limit. Defaults to
+   * effect's `HttpIncomingMessage.MaxBodySize` when it is set, then to 1 MiB.
+   */
+  readonly maxBodySize?: ByteSize.Input | false | undefined
   /** Accept graphql-ws connections on the same path. Defaults to `true`. */
   readonly websocket?: boolean | WebSocketOptions | undefined
   /**
@@ -217,11 +222,43 @@ const readRequest = (request: HttpServerRequest.HttpServerRequest): Effect.Effec
         ? Parsed.Invalid({ response: malformed("POST body must be a JSON object.") })
         : Parsed.Single({ request: single })
     }),
+    Effect.catchReason("HttpServerError", "RequestParseError", ({ reason }) =>
+      Effect.succeed(
+        Parsed.Invalid({
+          response:
+            reason === "BodyTooLarge"
+              ? malformed("The POST body is too large.", 413)
+              : malformed("POST body sent invalid JSON.")
+        })
+      )
+    ),
     Effect.orElseSucceed(() =>
       Parsed.Invalid({ response: malformed("POST body sent invalid JSON.") })
     )
   )
 }
+
+const defaultMaxBodySize = ByteSize.mebibytes(1)
+
+// Reads the request, with `maxBodySize` or else the limit set around the server.
+const readLimited = (
+  request: HttpServerRequest.HttpServerRequest,
+  maxBodySize: ByteSize.ByteSize | false | undefined
+): Effect.Effect<Parsed> =>
+  Effect.flatMap(HttpIncomingMessage.MaxBodySize, (inherited) => {
+    const limit = maxBodySize ?? inherited ?? defaultMaxBodySize
+    return Effect.provideService(
+      readRequest(request),
+      HttpIncomingMessage.MaxBodySize,
+      limit === false ? undefined : limit
+    )
+  })
+
+/** The answer to a WebSocket handshake from a page on another origin. */
+export const forbiddenOrigin = {
+  status: 403,
+  message: "WebSocket connections from this origin are not allowed."
+} as const
 
 /** The HTTP handler of a `GraphQLServer`. */
 export const httpHandler = (server: GraphQLServer["Service"], options?: HttpOptions) => {
@@ -233,13 +270,19 @@ export const httpHandler = (server: GraphQLServer["Service"], options?: HttpOpti
         ? 0
         : options.batching.limit
   const websocket = options?.websocket ?? true
+  const maxBodySize =
+    options?.maxBodySize === undefined || options.maxBodySize === false
+      ? options?.maxBodySize
+      : ByteSize.fromInputUnsafe(options.maxBodySize)
 
   return Effect.fnUntraced(function* (request: HttpServerRequest.HttpServerRequest) {
     if (websocket !== false && request.headers.upgrade?.toLowerCase() === "websocket") {
+      const websocketOptions = websocket === true ? undefined : websocket
+      if (!isOriginAllowed(request.headers.origin, request.headers.host, websocketOptions)) {
+        return malformed(forbiddenOrigin.message, forbiddenOrigin.status)
+      }
       const socket = yield* Effect.orDie(request.upgrade)
-      yield* Effect.scoped(
-        serveWebSocket(server, socket, request.headers, websocket === true ? undefined : websocket)
-      )
+      yield* Effect.scoped(serveWebSocket(server, socket, request.headers, websocketOptions))
       return HttpServerResponse.empty()
     }
     if (request.method !== "GET" && request.method !== "POST") {
@@ -258,7 +301,7 @@ export const httpHandler = (server: GraphQLServer["Service"], options?: HttpOpti
         406
       )
     }
-    const parsed = yield* readRequest(request)
+    const parsed = yield* readLimited(request, maxBodySize)
     if (Parsed.$is("Invalid")(parsed)) {
       return parsed.response
     }

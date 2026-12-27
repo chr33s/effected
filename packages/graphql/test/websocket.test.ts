@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { request } from "node:http"
 import { describe, it } from "node:test"
 import { NodeHttpServer, NodeSocket } from "@effect/platform-node"
 import { Effect, Layer, Predicate, Stream } from "effect"
@@ -67,7 +68,60 @@ const raw = (
     }
   )
 
+// The status of a handshake with these headers.
+const handshake = (url: string, headers: Readonly<Record<string, string>>) =>
+  Effect.callback<number | undefined>((resume) => {
+    const req = request(url.replace("ws:", "http:"), {
+      headers: {
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "sec-websocket-protocol": "graphql-transport-ws",
+        ...headers
+      }
+    })
+    req.on("response", (response) => {
+      response.resume()
+      resume(Effect.succeed(response.statusCode))
+    })
+    req.on("upgrade", (response, socket) => {
+      socket.destroy()
+      resume(Effect.succeed(response.statusCode))
+    })
+    req.end()
+  })
+
 describe("graphql-ws", () => {
+  it("upgrades only handshakes from its own origin", async () => {
+    const statuses = await withServer((url) =>
+      Effect.forEach(
+        [
+          {},
+          { origin: new URL(url).origin.replace("ws:", "http:") },
+          { origin: "https://evil.example" },
+          { origin: "null" },
+          { origin: "https://app.example", host: "app.example:443" }
+        ],
+        (headers) => handshake(url, headers)
+      )
+    )
+    assert.deepEqual(statuses, [101, 101, 403, 403, 101])
+  })
+
+  it("answers a POST body over the limit with 413", async () => {
+    const status = await withServer((url) =>
+      Effect.promise(() =>
+        fetch(url.replace("ws:", "http:"), {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "ada" },
+          body: JSON.stringify({ query: "{me}", variables: { a: "x".repeat(3 * 1024 * 1024) } })
+        }).then((response) => response.status)
+      )
+    )
+    assert.equal(status, 413)
+  })
+
   it("runs queries and subscriptions with effect/graphql's WebSocket transport", async () => {
     const [user, countdown] = await withServer((url) =>
       Effect.gen(function* () {

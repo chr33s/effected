@@ -4,8 +4,9 @@
  *
  * **Details**
  *
- * A middleware attached to a `GraphQLApi` wraps the execution of each
- * operation, so it runs once per request: use it for authentication, and
+ * A middleware attached to a `GraphQLApi` wraps each operation, from parsing
+ * and validation to execution, so it runs once per request, also for invalid
+ * documents: use it for authentication, and
  * `provides` services such as the current user to every handler. A
  * middleware attached to a `GraphQLObject` or `GraphQLField` wraps each
  * handler call: use it for authorization or caching.

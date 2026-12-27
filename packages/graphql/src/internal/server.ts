@@ -45,6 +45,8 @@ import { GraphQLServerRequest } from "../GraphQLServerRequest.ts"
 import type { Request } from "../GraphQLServerRequest.ts"
 import { GraphQLServer, Response } from "./model.ts"
 import type { ExecutionResult, RunOptions } from "./model.ts"
+import { checkLimits, documentSize } from "./limits.ts"
+import type { OperationLimits } from "./limits.ts"
 import { build, stripNulls } from "./schema.ts"
 import type { ExecutionContextValue, MakeResolvers } from "./schema.ts"
 
@@ -63,8 +65,35 @@ export interface Options {
   readonly validationRules?: ReadonlyArray<ValidationRule> | undefined
   /** How many parsed documents to cache. Defaults to `1000`. */
   readonly documentCacheSize?: number | undefined
+  /**
+   * How much memory parsed documents may hold in the cache in all, in bytes,
+   * estimated from their length and tokens. Defaults to `33_554_432` (32 MiB).
+   */
+  readonly documentCacheMaxSize?: number | undefined
   /** The longest document text accepted, in characters. Defaults to `100_000`. */
   readonly maxDocumentLength?: number | undefined
+  /**
+   * The most lexical tokens a document may have. Defaults to `20_000`.
+   *
+   * This and the limits below do not apply to trusted documents, when
+   * `GraphQLPersistedDocuments` has `allowArbitraryOperations: false`. Set a
+   * limit to `Infinity` to turn it off.
+   */
+  readonly maxDocumentTokens?: number | undefined
+  /** How deep an operation may nest fields, not counting introspection. Defaults to `20`. */
+  readonly maxDepth?: number | undefined
+  /**
+   * The most fields an operation may select, with the fields of a fragment
+   * counted each time it is spread. Defaults to `10_000`.
+   */
+  readonly maxFields?: number | undefined
+  /** The most aliases an operation may use, counted like `maxFields`. Defaults to `200`. */
+  readonly maxAliases?: number | undefined
+  /**
+   * The most fields an operation may select under `__schema` and `__type`,
+   * counted like `maxFields`. Defaults to `1_000`; GraphiQL selects about 230.
+   */
+  readonly maxIntrospectionFields?: number | undefined
 }
 
 /** A handler with its types erased. */
@@ -460,6 +489,9 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
       }
       return Effect.runPromiseWith(Context.merge(group.context, ctx.context))(
         effect.pipe(
+          // Without its own scope, a call would add its finalizers to the scope
+          // of the connection or of the handlers' Layer.
+          Effect.scoped,
           Effect.provideService(GraphQLServerRequest, ctx.request),
           Effect.withSpan("GraphQLServer.resolve", {
             attributes: {
@@ -498,7 +530,9 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
                   : Effect.fail(error)
               )
             )
-          )
+          ),
+          // The scope of the call is closed by the time the stream runs.
+          Stream.scoped
         )
         return Stream.toAsyncIterableWith(events, Context.merge(group.context, streamContext))
       })
@@ -547,13 +581,27 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
     ...(options?.validationRules ?? [])
   ]
 
+  // With an allowlist, every document that gets this far is a stored one.
+  const trusted = Option.isSome(persisted) && !persisted.value.allowArbitraryOperations
+  const limits: OperationLimits | undefined = trusted
+    ? undefined
+    : {
+        maxDepth: options?.maxDepth ?? 20,
+        maxFields: options?.maxFields ?? 10_000,
+        maxAliases: options?.maxAliases ?? 200,
+        maxIntrospectionFields: options?.maxIntrospectionFields ?? 1000
+      }
+  const maxLexicalTokens = trusted ? undefined : (options?.maxDocumentTokens ?? 20_000)
+
   // Parsed and validated documents, keyed by text, least recently used first.
   type Prepared =
-    | { readonly document: DocumentNode; readonly errors?: undefined }
+    | { readonly document: DocumentNode; readonly size: number; readonly errors?: undefined }
     | { readonly document?: undefined; readonly errors: ReadonlyArray<GraphQLError> }
   const cacheSize = options?.documentCacheSize ?? 1000
+  const cacheMaxSize = options?.documentCacheMaxSize ?? 32 * 1024 * 1024
+  let cachedSize = 0
   const maxDocumentLength = options?.maxDocumentLength ?? 100_000
-  const documents = new Map<string, Prepared>()
+  const documents = new Map<string, Extract<Prepared, { readonly document: DocumentNode }>>()
   const prepare = (query: string): Prepared => {
     const cached = documents.get(query)
     if (cached !== undefined) {
@@ -562,25 +610,36 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
       return cached
     }
     const parsed = Result.try({
-      try: () => parse(query),
+      try: () => {
+        const document = parse(query, { maxLexicalTokens })
+        return { document, exceeded: limits === undefined ? [] : checkLimits(document, limits) }
+      },
       catch: (error) => new GraphQLError(Predicate.isError(error) ? error.message : String(error))
     })
     if (Result.isFailure(parsed)) {
       return { errors: [parsed.failure] }
     }
-    const document = parsed.success
-    const errors = validate(schema, document, rules, { hideSuggestions: maskedErrors })
+    const { document, exceeded } = parsed.success
+    const errors =
+      exceeded.length > 0
+        ? exceeded
+        : validate(schema, document, rules, { hideSuggestions: maskedErrors })
     // Only valid documents are cached, so invalid ones cannot fill the cache.
     if (errors.length > 0) {
       return { errors }
     }
-    const entry: Prepared = { document }
+    const entry = { document, size: documentSize(query, document) }
+    if (entry.size > cacheMaxSize) {
+      return entry
+    }
     documents.set(query, entry)
-    for (const oldest of documents.keys()) {
-      if (documents.size <= cacheSize) {
+    cachedSize += entry.size
+    for (const [oldest, { size }] of documents) {
+      if (documents.size <= cacheSize && cachedSize <= cacheMaxSize) {
         break
       }
       documents.delete(oldest)
+      cachedSize -= size
     }
     return entry
   }
@@ -681,6 +740,7 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
 
   const run = (request: Request, runOptions?: RunOptions): Effect.Effect<Response> =>
     Effect.gen(function* () {
+      const span = yield* Effect.orDie(Effect.currentSpan)
       const variables = Predicate.isNullish(request.variables) ? undefined : request.variables
       if (variables !== undefined && !isJsonObject(variables)) {
         return requestError("Variables must be an object.")
@@ -698,57 +758,61 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
       if (!("query" in resolvedDocument)) {
         return resolvedDocument
       }
-      const prepared = prepare(resolvedDocument.query)
-      if (prepared.errors !== undefined) {
-        return Response.Result({
-          result: { errors: prepared.errors.map((e) => e.toJSON()) },
-          status: 400,
-          wellFormed: true,
-          executed: false
+      // Middleware wraps parsing and validation too, so a caller it rejects
+      // learns nothing about the schema from validation errors.
+      const operationEffect: Effect.Effect<Response> = Effect.gen(function* () {
+        const prepared = prepare(resolvedDocument.query)
+        if (prepared.errors !== undefined) {
+          return Response.Result({
+            result: { errors: prepared.errors.map((e) => e.toJSON()) },
+            status: 400,
+            wellFormed: true,
+            executed: false
+          })
+        }
+        const { document } = prepared
+        const operation = getOperationAST(document, operationName)
+        if (Predicate.isNullish(operation)) {
+          return requestError(
+            operationName === undefined
+              ? "Must provide operation name if query contains multiple operations."
+              : `Unknown operation named "${operationName}".`
+          )
+        }
+        if (
+          runOptions?.allowIncremental === false &&
+          usesIncremental(document, operation, variables)
+        ) {
+          return requestError(
+            "@defer and @stream need multipart/mixed, an event stream or a WebSocket.",
+            {
+              status: 406
+            }
+          )
+        }
+        if (
+          operation.operation === OperationTypeNode.MUTATION &&
+          runOptions?.allowMutations === false
+        ) {
+          return requestError("Mutations need a POST request.", { status: 405 })
+        }
+        span.attribute("graphql.operation.type", operation.operation)
+        span.attribute("graphql.operation.name", operation.name?.value ?? "")
+        const isSubscription = operation.operation === OperationTypeNode.SUBSCRIPTION
+        if (isSubscription && runOptions?.allowSubscriptions === false) {
+          return requestError("Subscriptions need an event stream or a WebSocket.", { status: 406 })
+        }
+
+        const args = (signal: AbortSignal, context: Context.Context<never>): ExecutionArgs => ({
+          schema,
+          document,
+          operationName,
+          variableValues: variables,
+          contextValue: { context, request, signal } satisfies ExecutionContextValue,
+          abortSignal: signal,
+          hideSuggestions: maskedErrors
         })
-      }
-      const { document } = prepared
-      const operation = getOperationAST(document, operationName)
-      if (Predicate.isNullish(operation)) {
-        return requestError(
-          operationName === undefined
-            ? "Must provide operation name if query contains multiple operations."
-            : `Unknown operation named "${operationName}".`
-        )
-      }
-      if (
-        runOptions?.allowIncremental === false &&
-        usesIncremental(document, operation, variables)
-      ) {
-        return requestError(
-          "@defer and @stream need multipart/mixed, an event stream or a WebSocket.",
-          {
-            status: 406
-          }
-        )
-      }
-      if (
-        operation.operation === OperationTypeNode.MUTATION &&
-        runOptions?.allowMutations === false
-      ) {
-        return requestError("Mutations need a POST request.", { status: 405 })
-      }
-      const isSubscription = operation.operation === OperationTypeNode.SUBSCRIPTION
-      if (isSubscription && runOptions?.allowSubscriptions === false) {
-        return requestError("Subscriptions need an event stream or a WebSocket.", { status: 406 })
-      }
 
-      const args = (signal: AbortSignal, context: Context.Context<never>): ExecutionArgs => ({
-        schema,
-        document,
-        operationName,
-        variableValues: variables,
-        contextValue: { context, request, signal } satisfies ExecutionContextValue,
-        abortSignal: signal,
-        hideSuggestions: maskedErrors
-      })
-
-      const execution: Effect.Effect<Response> = Effect.gen(function* () {
         yield* resolvedDocument.register
         const context = yield* Effect.context<never>()
         // Event streams outlive this effect, so they are aborted when the
@@ -799,14 +863,7 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
         return single(outcome)
       })
 
-      return yield* withOperationMiddleware(request, execution).pipe(
-        Effect.withSpan("GraphQLServer.run", {
-          attributes: {
-            "graphql.operation.type": operation.operation,
-            "graphql.operation.name": operation.name?.value ?? ""
-          }
-        })
-      )
+      return yield* withOperationMiddleware(request, operationEffect)
     }).pipe(
       // `run` never fails: a defect, such as a failing persisted document
       // store, is a masked error response.
@@ -821,7 +878,8 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
               executed: false
             })
           )
-      )
+      ),
+      Effect.withSpan("GraphQLServer.run")
     )
 
   const execute = (request: Request): Effect.Effect<ExecutionResult> =>

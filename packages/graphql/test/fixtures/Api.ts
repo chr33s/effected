@@ -335,9 +335,10 @@ export const UserLive = GraphQLBuilder.group(Api, "User", (handlers) =>
 )
 
 export const layerServer = (options?: {
+  readonly builder?: GraphQLBuilder.Options | undefined
   readonly persisted?: Layer.Layer<GraphQLPersistedDocuments.GraphQLPersistedDocuments> | undefined
 }) =>
-  GraphQLBuilder.layer(Api).pipe(
+  GraphQLBuilder.layer(Api, options?.builder).pipe(
     Layer.provide([
       QueryLive,
       MutationLive,

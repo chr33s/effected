@@ -36,7 +36,8 @@ export interface GraphQLApi<
   /**
    * Returns a copy of this API with `objects` added. Interfaces that an
    * added object implements are included in the schema; add them here too
-   * when they have fields resolved by handlers.
+   * when they have fields resolved by handlers. Both must be the same value,
+   * or have the same middleware.
    */
   add<const O extends ReadonlyArray<GraphQLObject.Any>>(
     ...objects: O

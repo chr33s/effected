@@ -33,6 +33,7 @@ import { httpHandler, layerHttp as internalLayerHttp } from "./internal/http.ts"
 import type { HttpOptions } from "./internal/http.ts"
 import {
   isUpgrade,
+  rejectOrigin,
   webApp,
   requestsSubprotocol,
   subprotocol,
@@ -232,6 +233,11 @@ export interface WebHandlerOptions extends HttpOptions {
   readonly upgradeWebSocket?: WebSocketUpgrade | undefined
 }
 
+const hasBufferedAmount = (
+  socket: Socket.WebSocketLike
+): socket is Socket.WebSocketLike & { readonly bufferedAmount: number } =>
+  "bufferedAmount" in socket && Predicate.isNumber(socket.bufferedAmount)
+
 /**
  * Builds a fetch handler, `(request: Request) => Promise<Response>`, for
  * Cloudflare Workers, Deno, Bun and other runtimes with web `Request`s.
@@ -239,7 +245,8 @@ export interface WebHandlerOptions extends HttpOptions {
  * **Details**
  *
  * With `upgradeWebSocket`, requests with `Upgrade: websocket` on any path
- * speak graphql-ws over the socket the runtime returns. On Bun, serve with
+ * speak graphql-ws over the socket the runtime returns, with the limits and
+ * `allowedOrigins` of the `websocket` option. On Bun, serve with
  * `layerHttp` and `BunHttpServer`, which upgrades requests itself.
  *
  * **Example** (A Cloudflare Worker)
@@ -269,6 +276,10 @@ export const toWebHandler = <E>(
       if (upgrade === undefined || !isUpgrade(request)) {
         return app.handle(request)
       }
+      const rejected = rejectOrigin(request, websocketOptions)
+      if (rejected !== undefined) {
+        return rejected
+      }
       const service = await app.server
       const { response, socket } = await upgrade(request)
       const connection = Socket.fromWebSocket(
@@ -282,7 +293,9 @@ export const toWebHandler = <E>(
               service,
               effectSocket,
               Headers.fromInput(request.headers),
-              websocketOptions
+              websocketOptions,
+              // Writes to a standard WebSocket only queue, and never wait.
+              () => (hasBufferedAmount(socket) ? socket.bufferedAmount : 0)
             )
           )
         )

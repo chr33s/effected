@@ -4,9 +4,11 @@
  */
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { HttpRouter } from "effect/http"
-import { layerHttp } from "./http.ts"
+import { forbiddenOrigin, layerHttp } from "./http.ts"
 import type { HttpOptions } from "./http.ts"
 import { GraphQLServer } from "./model.ts"
+import { isOriginAllowed } from "./websocket.ts"
+import type { WebSocketOptions } from "./websocket.ts"
 
 export const subprotocol = "graphql-transport-ws"
 
@@ -21,6 +23,22 @@ export const requestsSubprotocol = (request: globalThis.Request): boolean =>
 /** The headers a handshake response sends back for `request`. */
 export const subprotocolHeaders = (request: globalThis.Request): Readonly<Record<string, string>> =>
   requestsSubprotocol(request) ? { "sec-websocket-protocol": subprotocol } : {}
+
+/** A 403 for a handshake from a page on another origin, or `undefined` to go on. */
+export const rejectOrigin = (
+  request: globalThis.Request,
+  options?: WebSocketOptions
+): globalThis.Response | undefined =>
+  isOriginAllowed(
+    request.headers.get("origin") ?? undefined,
+    request.headers.get("host") ?? new URL(request.url).host,
+    options
+  )
+    ? undefined
+    : globalThis.Response.json(
+        { errors: [{ message: forbiddenOrigin.message }] },
+        { status: forbiddenOrigin.status }
+      )
 
 export interface WebApp<E> {
   readonly handle: (request: globalThis.Request) => Promise<globalThis.Response>

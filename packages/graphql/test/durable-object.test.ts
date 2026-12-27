@@ -23,10 +23,15 @@ const decodeAttachment = Schema.decodeUnknownSync(Attachment)
 
 // A hibernatable Workers WebSocket: `sent` is what the client receives.
 class FakeWebSocket {
+  bufferedAmount = 0
+  stalled = false
   attachment: unknown = undefined
   readonly sent: Array<Message> = []
   closed: { readonly code: number | undefined; readonly reason: string | undefined } | undefined
   send(message: string) {
+    if (this.stalled) {
+      this.bufferedAmount += message.length
+    }
     this.sent.push(decodeMessage(message))
   }
   close(code?: number, reason?: string) {
@@ -85,8 +90,12 @@ const until = async (done: () => boolean) => {
   assert.ok(done(), "timed out")
 }
 
-const make = (state: FakeState) =>
-  GraphQLDurableObject.make(state, ServerLive, { WebSocketPair: FakePair, disableLogger: true })
+const make = (state: FakeState, options?: Partial<GraphQLDurableObject.Options<FakeWebSocket>>) =>
+  GraphQLDurableObject.make(state, ServerLive, {
+    WebSocketPair: FakePair,
+    disableLogger: true,
+    ...options
+  })
 
 const upgrade = (object: ReturnType<typeof make>, state: FakeState) =>
   object
@@ -312,6 +321,78 @@ describe("GraphQLDurableObject", () => {
         type: "next",
         payload: { data: { me: "ada" } }
       })
+    } finally {
+      await object.dispose()
+    }
+  })
+
+  it("rejects handshakes from other origins", async () => {
+    const state = new FakeState()
+    const object = make(state)
+    try {
+      const response = await object.fetch(
+        new Request("http://localhost/graphql", {
+          headers: { upgrade: "websocket", origin: "https://evil.example" }
+        })
+      )
+      assert.equal(response.status, 403)
+      assert.equal(state.sockets.length, 0)
+    } finally {
+      await object.dispose()
+    }
+  })
+
+  it("does not serialize large connection params again for each message", async () => {
+    const state = new FakeState()
+    const object = make(state, { maxConnectionInitLength: Infinity, maxMessageLength: Infinity })
+    try {
+      const ws = await upgrade(object, state)
+      const payload = Array.from({ length: 400_000 }, (_, i) => i)
+      await send(object, ws, { type: "connection_init", payload })
+      const started = performance.now()
+      for (let i = 0; i < 1000; i++) {
+        await send(object, ws, { type: "subscribe", id: "s", payload: { query: "{wait}" } })
+        await send(object, ws, { type: "complete", id: "s" })
+      }
+      assert.ok(performance.now() - started < 5000)
+      assert.equal(ws.closed, undefined)
+    } finally {
+      await object.dispose()
+    }
+  })
+
+  it("closes on a connection_init over the limit", async () => {
+    const state = new FakeState()
+    const object = make(state)
+    try {
+      const ws = await upgrade(object, state)
+      await send(object, ws, { type: "connection_init", payload: "x".repeat(64 * 1024) })
+      assert.deepEqual(ws.closed, { code: 4400, reason: "Message too large" })
+      assert.equal(decodeAttachment(ws.attachment).graphql.initialised, false)
+    } finally {
+      await object.dispose()
+    }
+  })
+
+  it("closes connections whose client stops reading", async () => {
+    const state = new FakeState()
+    const object = make(state, { maxBufferedAmount: 10_000 })
+    try {
+      const ws = await upgrade(object, state)
+      ws.stalled = true
+      await send(object, ws, { type: "connection_init" })
+      await send(object, ws, {
+        type: "subscribe",
+        id: "s",
+        payload: { query: "subscription{ticks}" }
+      })
+      await until(() => ws.closed !== undefined)
+      assert.deepEqual(ws.closed, { code: 4503, reason: "Client reads too slowly" })
+      const sent = ws.sent.length
+      assert.ok(ws.bufferedAmount < 11_000)
+      ws.bufferedAmount = 0
+      await send(object, ws, { type: "ping", payload: "x" })
+      assert.equal(ws.sent.length, sent)
     } finally {
       await object.dispose()
     }

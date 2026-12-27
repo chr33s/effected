@@ -8,7 +8,8 @@
  * checks at compile time that every field is handled, that results match
  * `success`, and that handlers only fail with the declared `error` or a
  * `GraphQLApiError`. Services the handlers use are required by the Layer,
- * except those middleware provide.
+ * except those middleware provide. Each handler call has its own `Scope`,
+ * closed when its Effect or Stream ends.
  *
  * {@link layer} builds the `GraphQLServer` from the group Layers. Serve it
  * with `GraphQLServer.layerHttp`, or call it in-process with

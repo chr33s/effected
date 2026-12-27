@@ -41,19 +41,21 @@
  * @since 0.1.0
  */
 import { Effect, Exit, FiberMap, Option, Predicate, Schema, Scope } from "effect"
-import type { Duration, Layer } from "effect"
+import type { Layer } from "effect"
 import { Headers } from "effect/http"
 import type { HttpOptions } from "./internal/http.ts"
 import { GraphQLServer } from "./internal/model.ts"
-import { isUpgrade, webApp, subprotocolHeaders } from "./internal/web.ts"
+import { isUpgrade, rejectOrigin, webApp, subprotocolHeaders } from "./internal/web.ts"
 import {
   initialState,
   initTimeout,
+  limitsOf,
   receive,
   restore,
+  slowClient,
   SubscribePayload
 } from "./internal/websocket.ts"
-import type { Connection, ConnectionState } from "./internal/websocket.ts"
+import type { Connection, ConnectionState, WebSocketOptions } from "./internal/websocket.ts"
 
 /**
  * The members of a Workers `WebSocket` the adapter uses.
@@ -62,6 +64,8 @@ import type { Connection, ConnectionState } from "./internal/websocket.ts"
  * @since 0.1.0
  */
 export interface HibernatableWebSocket {
+  /** The bytes sent but not yet transmitted, checked against `maxBufferedAmount`. */
+  readonly bufferedAmount?: number | undefined
   send(message: string): void
   close(code?: number, reason?: string): void
   serializeAttachment(value: unknown): void
@@ -86,13 +90,12 @@ export interface DurableObjectState<WS extends HibernatableWebSocket> {
  * @category models
  * @since 0.1.0
  */
-export interface Options<WS extends HibernatableWebSocket> extends Omit<HttpOptions, "websocket"> {
+export interface Options<WS extends HibernatableWebSocket>
+  extends Omit<HttpOptions, "websocket">, WebSocketOptions {
   /** The runtime's `WebSocketPair`. */
   readonly WebSocketPair: new () => { readonly 0: unknown; readonly 1: WS }
   /** Request headers kept for operations that run after the object wakes. Defaults to `["authorization"]`. */
   readonly persistHeaders?: ReadonlyArray<string> | undefined
-  /** How long a client has to send `connection_init`. Defaults to 3 seconds. */
-  readonly connectionInitTimeout?: Duration.Input | undefined
   readonly disableLogger?: boolean | undefined
 }
 
@@ -128,59 +131,71 @@ const decodeAttachment = Schema.decodeUnknownOption(Attachment)
 
 const byteLength = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength
 
-// The attachment for `state`, within the size limit. Operation payloads go
-// first, which only stops those operations resuming; then connection params,
-// headers and operations, which marks the attachment incomplete so the
-// connection restarts instead of running without them after a wake.
-const toAttachment = (
-  headers: Readonly<Record<string, string>>,
-  state: ConnectionState
-): Attachment => {
-  const make = (
-    options: {
-      readonly operations: ConnectionState["operations"]
-      readonly connectionParams?: unknown
-      readonly headers?: Readonly<Record<string, string>>
-    },
-    complete: boolean
-  ): Attachment => ({
-    graphql: {
-      headers: options.headers ?? {},
-      initialised: state.initialised,
-      complete,
-      connectionParams: options.connectionParams,
-      operations: options.operations
-    }
-  })
-  const operations = new Map(Object.entries(state.operations))
-  let attachment = make(
-    { operations: state.operations, connectionParams: state.connectionParams, headers },
-    true
-  )
-  for (const id of Object.keys(state.operations).toReversed()) {
-    if (byteLength(attachment) <= attachmentLimit) {
-      return attachment
-    }
-    operations.set(id, null)
-    attachment = make(
-      {
-        operations: Object.fromEntries(operations),
-        connectionParams: state.connectionParams,
-        headers
-      },
-      true
-    )
+// Makes the attachment for a connection's state, within the size limit.
+// Operation payloads go first, which only stops those operations resuming;
+// then connection params, headers and operations, which marks the attachment
+// incomplete so the connection restarts instead of running without them after
+// a wake. Each value is serialized once to learn its size, so saving the state
+// again does not cost more the larger the values clients sent.
+const attachments = (
+  headers: Readonly<Record<string, string>>
+): ((state: ConnectionState) => Attachment) => {
+  const headerBytes = byteLength(headers)
+  const payloadBytes = new WeakMap<SubscribePayload, number>()
+  const bytesOf = (payload: SubscribePayload): number => {
+    const bytes = payloadBytes.get(payload) ?? byteLength(payload)
+    payloadBytes.set(payload, bytes)
+    return bytes
   }
-  for (const candidate of [
-    make({ operations: Object.fromEntries(operations), headers }, false),
-    make({ operations: Object.fromEntries(operations) }, false)
-  ]) {
-    if (byteLength(attachment) <= attachmentLimit) {
-      return attachment
+  let params = { value: undefined as unknown, bytes: 0 }
+  const paramBytes = (value: unknown): number => {
+    if (params.value !== value) {
+      params = { value, bytes: byteLength(value) + ',"connectionParams":'.length }
     }
-    attachment = candidate
+    return params.bytes
   }
-  return byteLength(attachment) <= attachmentLimit ? attachment : make({ operations: {} }, false)
+
+  return (state) => {
+    const make = (
+      complete: boolean,
+      operations: Attachment["graphql"]["operations"],
+      kept: Partial<Pick<Attachment["graphql"], "headers" | "connectionParams">>
+    ): Attachment => ({
+      graphql: { headers: {}, initialised: state.initialised, complete, ...kept, operations }
+    })
+    const emptyBytes = byteLength(make(false, {}, {}))
+    // Every operation as `"id":null,`, stopping once they cannot fit.
+    let idBytes = 0
+    for (const id of state.operations.keys()) {
+      idBytes += Math.max(id.length, id.length > attachmentLimit ? 0 : byteLength(id)) + 6
+      if (emptyBytes + idBytes > attachmentLimit + 2) {
+        return make(false, {}, {})
+      }
+    }
+    // The last operation has no comma after it.
+    const minimum = emptyBytes + Math.max(idBytes - 1, 0)
+    const operations = new Map(state.operations)
+    let total = minimum - 1 + headerBytes - 2 + paramBytes(state.connectionParams)
+    for (const payload of operations.values()) {
+      total += payload === null ? 0 : bytesOf(payload) - 4
+    }
+    for (const [id, payload] of [...operations].toReversed()) {
+      if (total <= attachmentLimit) {
+        break
+      }
+      if (payload !== null) {
+        operations.set(id, null)
+        total -= bytesOf(payload) - 4
+      }
+    }
+    const saved = Object.fromEntries(operations)
+    if (total <= attachmentLimit) {
+      return make(true, saved, { headers, connectionParams: state.connectionParams })
+    }
+    return minimum + headerBytes - 2 <= attachmentLimit
+      ? make(false, saved, { headers })
+      : make(false, minimum <= attachmentLimit ? saved : {}, {})
+  }
 }
 
 /**
@@ -205,12 +220,21 @@ export const make = <WS extends HibernatableWebSocket, E>(
     WS,
     { readonly connection: Connection; readonly scope: Scope.Closeable }
   >()
+  const limits = limitsOf(options)
+  // Sockets closed by the server, whose late messages are ignored.
+  const closed = new WeakSet<WS>()
 
   const forget = (ws: WS) =>
     Effect.suspend(() => {
       const entry = connections.get(ws)
       connections.delete(ws)
       return entry === undefined ? Effect.void : Scope.close(entry.scope, Exit.void)
+    })
+
+  const closeSocket = (ws: WS, code: number, reason: string) =>
+    Effect.suspend(() => {
+      closed.add(ws)
+      return Effect.ignore(Effect.try(() => ws.close(code, reason)))
     })
 
   // The connection of `ws`, from memory or, after waking, its attachment.
@@ -225,6 +249,9 @@ export const make = <WS extends HibernatableWebSocket, E>(
       if (existing !== undefined) {
         return existing.connection
       }
+      if (closed.has(ws)) {
+        return undefined
+      }
       const saved = Option.map(decodeAttachment(ws.deserializeAttachment()), (a) => a.graphql)
       const kept = Option.match(saved, {
         onNone: () =>
@@ -236,32 +263,39 @@ export const make = <WS extends HibernatableWebSocket, E>(
           ),
         onSome: (a) => a.headers
       })
-      let state: ConnectionState = Option.match(saved, {
-        onNone: () => initialState,
+      const state: ConnectionState = Option.match(saved, {
+        onNone: initialState,
         onSome: (a) => ({
           initialised: a.initialised,
           connectionParams: a.connectionParams,
-          operations: a.operations
+          operations: new Map(Object.entries(a.operations))
         })
       })
+      const toAttachment = attachments(kept)
       const scope = yield* Scope.make()
       const fibers = yield* Scope.provide(FiberMap.make<string>(), scope)
       const connection: Connection = {
         headers: requestHeaders ?? Headers.fromInput(kept),
         send: (message) =>
-          Effect.sync(() => {
-            ws.send(JSON.stringify(message))
-          }).pipe(Effect.ignore),
-        close: (code, reason) =>
-          Effect.sync(() => {
-            ws.close(code, reason)
-          }).pipe(Effect.ignore, Effect.andThen(forget(ws))),
-        state: Effect.sync(() => state),
-        setState: (next) =>
-          Effect.sync(() => {
-            state = next
-            ws.serializeAttachment(toAttachment(kept, next))
+          Effect.suspend(() => {
+            if (closed.has(ws)) {
+              return Effect.void
+            }
+            if ((ws.bufferedAmount ?? 0) > limits.maxBufferedAmount) {
+              // Detached, as `send` may run in a fiber that `forget` interrupts.
+              return closeSocket(ws, slowClient.code, slowClient.reason).pipe(
+                Effect.andThen(Effect.forkDetach(forget(ws), { startImmediately: true })),
+                Effect.asVoid
+              )
+            }
+            return Effect.ignore(Effect.try(() => ws.send(JSON.stringify(message))))
           }),
+        close: (code, reason) => Effect.andThen(closeSocket(ws, code, reason), forget(ws)),
+        state,
+        save: Effect.sync(() => {
+          ws.serializeAttachment(toAttachment(state))
+        }),
+        limits,
         fibers
       }
       connections.set(ws, { connection, scope })
@@ -270,7 +304,7 @@ export const make = <WS extends HibernatableWebSocket, E>(
         return undefined
       }
       if (Option.isNone(saved)) {
-        yield* connection.setState(state)
+        yield* connection.save
         yield* Effect.forkIn(initTimeout(connection, options), scope)
       }
       return connection
@@ -285,9 +319,12 @@ export const make = <WS extends HibernatableWebSocket, E>(
     runtime.runPromise(
       Effect.gen(function* () {
         const service = yield* GraphQLServer
+        const woke = !connections.has(ws)
         const connection = yield* connectionFor(ws)
         if (connection !== undefined) {
-          yield* restore(service, connection)
+          if (woke) {
+            yield* restore(service, connection)
+          }
           yield* f(service, connection)
         }
       })
@@ -314,6 +351,10 @@ export const make = <WS extends HibernatableWebSocket, E>(
     fetch: async (request) => {
       if (!isUpgrade(request)) {
         return app.handle(request)
+      }
+      const rejected = rejectOrigin(request, options)
+      if (rejected !== undefined) {
+        return rejected
       }
       const pair = new options.WebSocketPair()
       const ws = pair[1]

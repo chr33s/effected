@@ -67,6 +67,25 @@ const sseEvents = (body: string) =>
     .filter((frame) => frame.startsWith("event: next"))
     .map((frame) => decodePayload(frame.slice(frame.indexOf("data: ") + 6)))
 
+// A request body of at least `size` bytes.
+const sized = (size: number) => ({ query: "{me}", variables: { a: "x".repeat(size) } })
+
+// The statuses of a small body and of one over the default limit.
+const statuses = async (options: GraphQLServer.WebHandlerOptions) => {
+  const { dispose, handler } = GraphQLServer.toWebHandler(ServerLive, {
+    disableLogger: true,
+    ...options
+  })
+  try {
+    const send: Fetch = (input, init) => handler(new Request(input, init))
+    const small = await post(send, sized(1000), "application/json")
+    const large = await post(send, sized(1024 * 1024), "application/json")
+    return [small.status, large.status]
+  } finally {
+    await dispose()
+  }
+}
+
 describe("http", () => {
   it("answers POST with application/graphql-response+json", () =>
     withHandler(async (fetch) => {
@@ -116,6 +135,13 @@ describe("http", () => {
       })
       assert.equal(text.status, 415)
     }))
+
+  it("rejects bodies over maxBodySize", async () => {
+    assert.deepEqual(await statuses({}), [200, 413])
+    assert.deepEqual(await statuses({ maxBodySize: 100 }), [413, 413])
+    assert.deepEqual(await statuses({ maxBodySize: "2 MiB" }), [200, 200])
+    assert.deepEqual(await statuses({ maxBodySize: false }), [200, 200])
+  })
 
   it("runs batches up to the limit", () =>
     withHandler(async (fetch) => {

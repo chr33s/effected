@@ -31,6 +31,10 @@ const htmlEntities = new Map([
 
 const escapeHtml = (text: string) => text.replaceAll(/[&<>"']/g, (c) => htmlEntities.get(c) ?? c)
 
+// The `integrity` hashes are of the files in the published npm packages:
+// recompute them with `openssl dgst -sha384 -binary <file> | openssl base64 -A`
+// when changing a version.
+
 /**
  * Renders the GraphiQL page. Every request asks for an event stream, so
  * queries, `@defer`, `@stream` and subscriptions share one path.
@@ -45,13 +49,13 @@ export const render = (options?: Omit<Options, "path">): string => `<!doctype ht
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(options?.title ?? "GraphiQL")}</title>
 <style>body{margin:0;height:100vh;overflow:hidden}#graphiql{height:100vh}</style>
-<link rel="stylesheet" href="https://unpkg.com/graphiql@3.9.0/graphiql.min.css">
+<link rel="stylesheet" crossorigin="anonymous" integrity="sha384-QMux00XgRtwRLSYIY3kw2rj1ovk5AuuliAchk+HSQbqdbGFnz9GYuqIlOqxhwCE2" href="https://unpkg.com/graphiql@3.9.0/graphiql.min.css">
 </head>
 <body>
 <div id="graphiql">Loading…</div>
-<script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
-<script crossorigin src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
-<script crossorigin src="https://unpkg.com/graphiql@3.9.0/graphiql.min.js"></script>
+<script crossorigin="anonymous" integrity="sha384-DGyLxAyjq0f9SPpVevD6IgztCFlnMF6oW/XQGmfe+IsZ8TqEiDrcHkMLKI6fiB/Z" src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script crossorigin="anonymous" integrity="sha384-gTGxhz21lVGYNMcdJOyq01Edg0jhn/c22nsx0kyqP0TxaV5WVdsSH1fSDUf5YJj1" src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script crossorigin="anonymous" integrity="sha384-8NGfVj4CVlqHajlZj+bPJT4thxPMHMJYn7DWK2CvtopLd02E7qsPHazniBYvVjOO" src="https://unpkg.com/graphiql@3.9.0/graphiql.min.js"></script>
 <script>
 const endpoint = ${JSON.stringify(options?.endpoint ?? "/graphql").replaceAll("<", String.raw`\u003c`)}
 async function* fetcher(params) {

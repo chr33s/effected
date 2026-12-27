@@ -43,6 +43,7 @@ import type {
   GraphQLOutputType
 } from "graphql"
 import type { Any as AnyApi } from "../GraphQLApi.ts"
+import type { AnyService } from "../GraphQLApiMiddleware.ts"
 import type { Any as AnyField } from "../GraphQLField.ts"
 import type { Any as AnyObject } from "../GraphQLObject.ts"
 import type { Annotation as ScalarAnnotation } from "../GraphQLScalar.ts"
@@ -278,6 +279,27 @@ const groupByName = (objects: ReadonlyArray<AnyObject>): Map<string, Array<AnyOb
   return groups
 }
 
+/**
+ * `add` and `middleware` return copies, so the interface added to an API and
+ * the one an object implements can differ. Which copy's middleware should run
+ * is then ambiguous, and picking one could drop an authorization check.
+ */
+const checkCopies = (copies: ReadonlyArray<AnyObject>): void => {
+  const chains = new Map<string, ReadonlyArray<AnyService>>()
+  for (const copy of copies) {
+    for (const field of Object.values(copy.fields)) {
+      const chain = [...copy.middlewares, ...field.middlewares]
+      const other = chains.get(field.name) ?? chain
+      if (other.length !== chain.length || other.some((tag, i) => tag !== chain[i])) {
+        throw new Error(
+          `GraphQLBuilder: "${copy.name}.${field.name}" has different middleware in two copies of the interface "${copy.name}". Use the same value in GraphQLApi.add and in \`implements\``
+        )
+      }
+      chains.set(field.name, chain)
+    }
+  }
+}
+
 export const build = (
   api: AnyApi,
   makeResolvers: MakeResolvers,
@@ -290,6 +312,9 @@ export const build = (
   const roots = groupByName(all.filter((o) => o.kind !== "Object" && o.kind !== "Interface"))
   const objectTypes = groupByName(all.filter((o) => o.kind === "Object"))
   const interfaceTypes = groupByName(all.filter((o) => o.kind === "Interface"))
+  for (const owners of interfaceTypes.values()) {
+    checkCopies(owners)
+  }
   const registered = new Map<SchemaAST.AST, string>()
   for (const object of all) {
     if (object.schema !== undefined) {
