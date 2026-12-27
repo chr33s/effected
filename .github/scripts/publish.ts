@@ -1,7 +1,8 @@
 /**
  * Publishes every workspace package (from the root package.json#workspaces) whose
  * version is not yet on npm. Internal dependencies publish first.
- * Versions already staged and awaiting approval on npm are skipped.
+ * Versions already staged and awaiting approval on npm are skipped, as are versions
+ * published by an earlier run that `npm view` does not list yet, so reruns are safe.
  * Pass --dry-run to only report what would publish.
  */
 import { execFileSync, spawnSync } from "node:child_process"
@@ -88,8 +89,11 @@ const isPublished = ({ name, version }: Workspace): boolean => {
   }
 }
 
-/** Returns false when the version is already staged, which `npm view` cannot see. */
-const publish = ({ name, version, dir }: Workspace): boolean => {
+/**
+ * Returns why the version was skipped, or undefined when it was published.
+ * `npm view` cannot see staged versions, and lags behind recent publishes.
+ */
+const publish = ({ name, version, dir }: Workspace): string | undefined => {
   const { error, signal, status, stderr } = spawnSync("npm", ["publish", "--access", "public"], {
     cwd: join(root, dir),
     encoding: "utf8",
@@ -100,10 +104,13 @@ const publish = ({ name, version, dir }: Workspace): boolean => {
   }
   process.stderr.write(stderr)
   if (status === 0) {
-    return true
+    return undefined
   }
   if (stderr.includes("E409") && stderr.includes("previously staged version")) {
-    return false
+    return "already staged, awaiting approval on npm"
+  }
+  if (stderr.includes("E403") && stderr.includes("previously published version")) {
+    return "already on npm, not yet visible to npm view"
   }
   throw new Error(`npm publish failed for ${name}@${version} (${signal ?? `exit ${status}`})`)
 }
@@ -116,8 +123,9 @@ for (const pkg of ordered) {
     continue
   }
   process.stdout.write(`publish  ${id} (${pkg.dir})\n`)
-  if (!dryRun && !publish(pkg)) {
-    process.stdout.write(`skip     ${id} (already staged, awaiting approval on npm)\n`)
+  const skipped = dryRun ? undefined : publish(pkg)
+  if (skipped !== undefined) {
+    process.stdout.write(`skip     ${id} (${skipped})\n`)
     continue
   }
   results.push(id)
