@@ -4,7 +4,7 @@ Effect declarations for Cloudflare Worker-platform resources.
 
 `runStack` defaults to `plan` (read-only diff). `apply` locks the app/stage, creates/updates/deletes **R2 buckets (with CORS), KV namespaces, D1 databases, queues, Hyperdrive configs, and Vectorize indexes** via the `cloudflare` SDK, records state in a `StateStore` (local files or D1), and writes `cloudflare.config.ts` per Worker. Workers are deployed only when `deploy: "apply"` is set.
 
-Not managed: D1 migrations, container builds, runtime binding clients, zones, DNS, and WAF. Secrets store names only; Hyperdrive origins are never persisted.
+Not managed: D1 migrations, container builds, runtime binding clients, zones, DNS, and WAF. Secrets store names only; Hyperdrive origins are never persisted, only a salted PBKDF2-SHA256 hash used to notice changes.
 
 ## Install
 
@@ -75,6 +75,17 @@ Use `D1StateStore.layer({ database? })` instead of `FileStateStore.layer()` (def
 - `forceUnlock({ app, stage })` clears a stale state lock.
 - `importState(FileStateStore.layer(cwd), { app, stage })` migrates file state once.
 - Permissions: D1 Read + Workers Scripts Read for `plan`; D1 Edit + managed resource edits (+ Workers Scripts Edit for deploy/delete) for `apply`.
+
+## What apply trusts in state
+
+Whoever can write state must not be able to turn apply's broader token on other resources, so apply checks entries before it changes anything and fails with `ResourceRejected` when:
+
+- a resource to delete is not named `<app>-<logicalName lowercased>-<stage>`, or another stage in the store holds its name. After calling `reconcile` with physical names of your own, list those to delete in `allowDelete: ["my-bucket"]`.
+- the recorded id of a D1 database, Hyperdrive config, KV namespace, or queue it would delete, update, or bind belongs to a resource with another name. This lists each such kind, so the token needs read access to it. Rename a resource you renamed by hand back first.
+
+A removed resource whose id is no longer listed is dropped from state with a warning. Plan and apply log the kind, name, and id of each delete. `plan` and `writeConfig` do not look ids up. State can still cause the deletion of an undeclared resource that has this stack's own name pattern, so limit who can write it.
+
+State files are written with mode `0600`. State from 0.5.1 and earlier holds an unsalted SHA-256 of each Hyperdrive origin. The next apply replaces it without updating the config, but old copies and backups keep it, so rotate a guessable database password.
 
 ## Key resource constraints
 

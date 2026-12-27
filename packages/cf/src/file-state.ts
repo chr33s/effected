@@ -36,7 +36,8 @@ const makeFileStateStore = Effect.fnUntraced(function* (cwd: string) {
   const stateFile = (key: StageKey) => path.join(root, key.app, `${key.stage}.json`)
   const lockFile = (key: StageKey) => path.join(root, key.app, `${key.stage}.lock`)
 
-  const writeAtomic = (file: string, body: string) => writeFileAtomic(fs, path, file, body)
+  // Only for its owner: state names every resource and holds hashes of Hyperdrive origins.
+  const writeAtomic = (file: string, body: string) => writeFileAtomic(fs, path, file, body, 0o600)
 
   const readSnapshot = Effect.fnUntraced(function* (key: StageKey) {
     const text = yield* readFileOptional(fs, stateFile(key)).pipe(Effect.mapError(ioError))

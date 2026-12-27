@@ -1,8 +1,13 @@
 import { Array as Arr, Duration, Effect, Option, Order, Path, Ref, Schedule, Schema } from "effect"
-import { Digest } from "effect/crypto"
 import { Account } from "./account.ts"
-import type { AccountApi } from "./account.ts"
-import { apiPropsHash, createdPropsHash, resourceKey } from "./canonical.ts"
+import type { AccountApi, ListedKind } from "./account.ts"
+import {
+  apiPropsHash,
+  createdPropsHash,
+  layerHashing,
+  matchesLegacyHash,
+  resourceKey
+} from "./canonical.ts"
 import {
   checkConfigTargets,
   configDirectory,
@@ -55,6 +60,7 @@ import type {
   StateSnapshot,
   StateStoreApi
 } from "./state-model.ts"
+import { physicalNameOf } from "./stage.ts"
 import { WorkerScripts } from "./workers.ts"
 import type { LiveWorker, WorkerScriptsApi } from "./workers.ts"
 
@@ -100,6 +106,11 @@ export interface ReconcileOptions {
    * deployed outside apply.
    */
   readonly force?: boolean
+  /**
+   * Physical names apply may delete although they are not `<app>-<logical name>-<stage>`. Only
+   * needed after `reconcile` was given resources with names of their own.
+   */
+  readonly allowDelete?: ReadonlyArray<string>
   /** How long apply waits for a new deployment to be listed after `cf deploy`. Default 30 seconds. */
   readonly deploymentTimeout?: Duration.Input
 }
@@ -198,8 +209,8 @@ const diffAccount = Effect.fnUntraced(function* (
       })
     }
     names.set(nameKey(resource), resource.logicalName)
-    const hash = yield* apiPropsHash(resource, declarations[index])
     const existing = previous.get(key)
+    const hash = yield* apiPropsHash(resource, declarations[index], existing?.propsHash)
     if (existing === undefined || existing.pending === true) {
       create.push({ resource, hash })
       continue
@@ -228,6 +239,10 @@ const diffAccount = Effect.fnUntraced(function* (
         update.push({ id: existing.cloudflareId, resource, hash })
         break
       case "hyperdrive":
+        if (yield* matchesLegacyHash(resource, declarations[index], existing.propsHash)) {
+          keep.push({ ...existing, propsHash: hash })
+          break
+        }
         update.push({ id: existing.cloudflareId, resource, hash })
         break
       case "d1":
@@ -242,7 +257,7 @@ const diffAccount = Effect.fnUntraced(function* (
   const forget = gone.filter((resource) => reserved.has(nameKey(resource)))
   const diff: AccountDiff = { create, update, keep, remove, forget }
   return diff
-}, Effect.provide(Digest.layerWebCrypto))
+}, Effect.provide(layerHashing))
 
 /** A declared Worker and its entry in state, if any. */
 interface PlannedWorker {
@@ -519,11 +534,154 @@ const checkClaims = Effect.fnUntraced(function* (
   }
 })
 
-/** Resources that will be new in state: account creates and Workers not yet recorded. */
+/** Recorded resources apply deletes. A pending one is only dropped from state. */
+const deletions = (diff: AccountDiff, workers: WorkerDiff): ReadonlyArray<StateResource> => [
+  ...workers.remove,
+  ...diff.remove.filter((entry) => entry.pending !== true)
+]
+
+/**
+ * Resources whose names no other stage may hold: those that will be new in state, meaning account
+ * creates and Workers not yet recorded, and those apply deletes.
+ */
 const claimants = (diff: AccountDiff, workers: WorkerDiff): ReadonlyArray<Claimant> => [
   ...diff.create.map(({ resource }) => resource),
-  ...workers.declared.filter(({ existing }) => existing === undefined).map(({ worker }) => worker)
+  ...workers.declared.filter(({ existing }) => existing === undefined).map(({ worker }) => worker),
+  ...deletions(diff, workers)
 ]
+
+const isListedKind = (kind: AccountKind): kind is ListedKind =>
+  kind !== "r2" && kind !== "vectorize"
+
+const notOwned = (entry: Claimant, problem: string) =>
+  new ResourceRejected({
+    kind: entry.kind,
+    logicalName: entry.logicalName,
+    message: `${problem}. State may have been changed outside apply, so nothing was changed. Correct or remove the ${entry.kind} entry ${JSON.stringify(entry.logicalName)} in state.`
+  })
+
+/**
+ * State can be written by people who may not touch the resources it names, so a delete needs more
+ * than an entry: the name this stack gives the resource, and an id that agrees with it. This
+ * covers what can be told without Cloudflare. {@link checkLiveNames} covers the rest.
+ */
+const checkRecordedNames = Effect.fnUntraced(function* (
+  diff: AccountDiff,
+  workers: WorkerDiff,
+  key: StageKey,
+  allowDelete: ReadonlyArray<string>
+) {
+  const removed = deletions(diff, workers)
+  for (const entry of removed) {
+    const expected = physicalNameOf(key, entry.logicalName)
+    if (entry.physicalName !== expected && !allowDelete.includes(entry.physicalName)) {
+      return yield* notOwned(
+        entry,
+        `refusing to delete ${entry.kind} ${JSON.stringify(entry.physicalName)}, which is not named ${JSON.stringify(expected)} as this stack would name it. If it is this stack's, pass allowDelete with its name`
+      )
+    }
+  }
+  const recorded = [
+    ...removed,
+    ...diff.keep,
+    ...diff.update.map(({ id, resource }) => ({ ...resource, cloudflareId: id }))
+  ]
+  for (const entry of recorded) {
+    const idIsName = !isAccountKind(entry.kind) || !isListedKind(entry.kind)
+    if (idIsName && entry.cloudflareId !== entry.physicalName) {
+      return yield* notOwned(
+        entry,
+        `state records ${entry.kind} ${JSON.stringify(entry.physicalName)} with the id of another, ${JSON.stringify(entry.cloudflareId)}`
+      )
+    }
+  }
+  yield* Effect.forEach(
+    removed,
+    (entry) =>
+      Effect.logInfo(
+        `To delete: ${entry.kind} ${JSON.stringify(entry.physicalName)}, id ${JSON.stringify(entry.cloudflareId)}`
+      ),
+    { discard: true }
+  )
+})
+
+/**
+ * Looks up every recorded id apply would delete, update, or write into a binding, and refuses one
+ * whose live name is not the recorded name. Returns the keys of the removed entries whose id was
+ * not listed, which are already gone.
+ */
+const checkLiveNames = Effect.fnUntraced(function* (diff: AccountDiff, client: AccountApi) {
+  type Use = "delete" | "update" | "bind"
+  type Target = Claimant & { readonly id: string; readonly use: Use }
+  const byKind = new Map<ListedKind, Array<Target>>()
+  const add = (entry: Claimant, id: string, use: Use) => {
+    // A queue is bound by name, so the id of a kept one is not used.
+    if (
+      !isAccountKind(entry.kind) ||
+      !isListedKind(entry.kind) ||
+      (use === "bind" && entry.kind === "queue")
+    ) {
+      return
+    }
+    const targets = byKind.get(entry.kind) ?? []
+    targets.push({
+      kind: entry.kind,
+      logicalName: entry.logicalName,
+      physicalName: entry.physicalName,
+      id,
+      use
+    })
+    byKind.set(entry.kind, targets)
+  }
+  for (const entry of diff.remove.filter(({ pending }) => pending !== true)) {
+    add(entry, entry.cloudflareId, "delete")
+  }
+  for (const { id, resource } of diff.update) {
+    add(resource, id, "update")
+  }
+  for (const entry of diff.keep) {
+    add(entry, entry.cloudflareId, "bind")
+  }
+  const gone = new Set<string>()
+  for (const [kind, targets] of byKind) {
+    const [first] = targets
+    if (first === undefined) {
+      continue
+    }
+    if (client.names === undefined) {
+      return yield* notOwned(
+        first,
+        `cannot check which ${kind} the recorded id ${JSON.stringify(first.id)} is, because the Account service has no names method`
+      )
+    }
+    const live = yield* client.names(kind, first.logicalName)
+    for (const target of targets) {
+      const name = live.get(target.id)
+      const what = `${kind} ${JSON.stringify(target.physicalName)}`
+      if (name !== undefined && name !== target.physicalName) {
+        return yield* notOwned(
+          target,
+          `refusing to ${target.use} ${what}: its recorded id ${JSON.stringify(target.id)} is ${JSON.stringify(name)}. If it was renamed, rename it back`
+        )
+      }
+      if (name === undefined && target.use === "update") {
+        return yield* notOwned(
+          target,
+          `refusing to update ${what}: its recorded id ${JSON.stringify(target.id)} is not in the account`
+        )
+      }
+      if (name === undefined) {
+        yield* Effect.logWarning(
+          `The recorded id ${JSON.stringify(target.id)} of ${what} is not in the account.`
+        )
+        if (target.use === "delete") {
+          gone.add(resourceKey(target))
+        }
+      }
+    }
+  }
+  return gone
+})
 
 /** In state and not only claimed, so a live script with its name is this stack's. */
 const ours = (existing: StateResource | undefined) =>
@@ -932,6 +1090,7 @@ const inspect = Effect.fnUntraced(function* (
   const state = yield* store.read(key)
   const diff = yield* diffAccount(declared, declarations, state, store)
   const workers = yield* diffWorkers(layout, state)
+  yield* checkRecordedNames(diff, workers, key, options.allowDelete ?? [])
   yield* checkClaims(claimants(diff, workers), key, store)
   yield* checkConfigTargets(options.cwd, layout)
   const changesWorkers =
@@ -1077,6 +1236,8 @@ const applyChanges = Effect.fn("effected-cf/applyChanges")(function* (
   const deployer = workers.declared.some(({ worker }) => isManaged(worker))
     ? yield* Effect.fromOption(services.deployer).pipe(Effect.mapError(missingDeployer))
     : undefined
+  // Before any change, so an id that is not this stack's stops apply before it starts.
+  const gone = yield* checkLiveNames(diff, client)
   const path = yield* Path.Path
   const recorded = state.resources.filter(isWorkerEntry)
   // Configs a Worker left behind, other than a path a Worker writes now. 0.2 wrote the config to
@@ -1231,7 +1392,7 @@ const applyChanges = Effect.fn("effected-cf/applyChanges")(function* (
       yield* Effect.logWarning(
         `Dropped ${entry.kind} ${entry.physicalName} from state. Its create did not finish, so check whether it exists.`
       )
-    } else {
+    } else if (!gone.has(resourceKey(entry))) {
       yield* client.remove(entry.kind, entry.cloudflareId, entry.logicalName)
     }
     yield* dropEntry(resourceKey(entry))

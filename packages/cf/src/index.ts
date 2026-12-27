@@ -1,5 +1,5 @@
 export { Account } from "./account.ts"
-export type { AccountApi, CreateOutcome } from "./account.ts"
+export type { AccountApi, CreateOutcome, ListedKind } from "./account.ts"
 export { CloudflareClient } from "./client.ts"
 export type { CloudflareApi, CloudflareClientConfigOptions, RequestOptions } from "./client.ts"
 export {

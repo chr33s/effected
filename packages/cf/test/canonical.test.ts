@@ -4,8 +4,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { describe, it } from "node:test"
 import { Effect, Option, Schema } from "effect"
-import { Digest } from "effect/crypto"
-import { apiPropsHash, canonicalProps } from "../src/canonical.ts"
+import { apiPropsHash, canonicalProps, layerHashing, matchesLegacyHash } from "../src/canonical.ts"
 import { DnsName, MessageRetention, Origin, R2Name, decodeResource } from "../src/props.ts"
 import type { Resource } from "../src/resource.ts"
 import type { StateResource } from "../src/state-model.ts"
@@ -63,6 +62,28 @@ const parseOrigin = (value: string) => Option.getOrUndefined(Schema.decodeOption
 const isR2Name = Schema.is(R2Name)
 const isDnsName = Schema.is(DnsName)
 const outOfRange = (value: number) => !Schema.is(MessageRetention)(value)
+
+const declarePg = (password: string): Resource => ({
+  kind: "hyperdrive",
+  logicalName: "Pg",
+  physicalName: "shop-pg-staging",
+  props: { origin: `postgres://user:${password}@db.internal/app` }
+})
+
+const hashPg = (declaration: Resource, previous?: string) =>
+  Effect.runPromise(
+    decodeResource(declaration).pipe(
+      Effect.flatMap((resource) =>
+        resource.kind === "hyperdrive"
+          ? Effect.all({
+              hash: apiPropsHash(resource, declaration, previous),
+              legacy: matchesLegacyHash(resource, declaration, previous ?? "")
+            })
+          : Effect.die("not hyperdrive")
+      ),
+      Effect.provide(layerHashing)
+    )
+  )
 
 describe("canonical properties", () => {
   it("Origin round-trips percent-encoded credentials, databases, schemes, and ports", () => {
@@ -228,26 +249,22 @@ describe("canonical properties", () => {
     assert.deepEqual(files, ["staging.json"])
   })
 
-  it("hashes a Hyperdrive origin as 0.1.0 did", async () => {
-    const declaration: Resource = {
-      kind: "hyperdrive",
-      logicalName: "Pg",
-      physicalName: "shop-pg-staging",
-      props: { origin: "postgres://user:secret@db.internal/app" }
-    }
-    const hash = await Effect.runPromise(
-      decodeResource(declaration).pipe(
-        Effect.flatMap((resource) =>
-          resource.kind === "hyperdrive"
-            ? apiPropsHash(resource, declaration)
-            : Effect.die("not hyperdrive")
-        ),
-        Effect.provide(Digest.layerWebCrypto)
-      )
-    )
-    assert.equal(
-      hash,
-      '{"origin":"32fda8e17b47849d88503202436bf4857b35f0416ac6f3170f108b2769a82211"}'
-    )
+  it("salts and stretches a Hyperdrive origin's hash, and still recognizes the 0.1.0 one", async () => {
+    const old = '{"origin":"32fda8e17b47849d88503202436bf4857b35f0416ac6f3170f108b2769a82211"}'
+
+    const first = await hashPg(declarePg("secret"))
+    assert.match(first.hash, /^\{"origin":"\$pbkdf2-sha256\$i=600000,l=32\$/)
+    assert.notEqual((await hashPg(declarePg("secret"))).hash, first.hash)
+    assert.equal((await hashPg(declarePg("secret"), first.hash)).hash, first.hash)
+    assert.notEqual((await hashPg(declarePg("rotated"), first.hash)).hash, first.hash)
+
+    const upgraded = await hashPg(declarePg("secret"), old)
+    assert.equal(upgraded.legacy, true)
+    assert.match(upgraded.hash, /pbkdf2/)
+    assert.equal((await hashPg(declarePg("rotated"), old)).legacy, false)
+
+    // A cost state names is not run: this one would take hours.
+    const costly = first.hash.replace("i=600000", "i=2147483647")
+    assert.match((await hashPg(declarePg("secret"), costly)).hash, /i=600000/)
   })
 })

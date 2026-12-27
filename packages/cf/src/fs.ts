@@ -21,16 +21,17 @@ export const removeFileOptional = (
 ): Effect.Effect<void, PlatformError> =>
   fs.remove(file).pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.void))
 
-/** Writes through a temp file and a rename, so readers never see half a file. */
+/** Writes through a temp file and a rename, so readers never see half a file. `mode` is the new file's. */
 export const writeFileAtomic = Effect.fnUntraced(function* (
   fs: FileSystem.FileSystem,
   path: Path.Path,
   file: string,
-  body: string
+  body: string,
+  mode?: number
 ) {
   yield* fs.makeDirectory(path.dirname(file), { recursive: true })
   const temp = `${file}.${yield* randomId}.tmp`
-  yield* fs.writeFileString(temp, body).pipe(
+  yield* fs.writeFileString(temp, body, { mode }).pipe(
     Effect.andThen(fs.rename(temp, file)),
     Effect.onError(() => removeFileOptional(fs, temp).pipe(Effect.ignore))
   )

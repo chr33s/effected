@@ -1,6 +1,6 @@
-import { Effect, Predicate, Schema } from "effect"
-import { Digest } from "effect/crypto"
-import type { AccountResource } from "./props.ts"
+import { Effect, Layer, Option, Predicate, Schema } from "effect"
+import { Digest, Kdf, Password, SecureRandom } from "effect/crypto"
+import type { AccountResource, HyperdriveResource } from "./props.ts"
 import { resourceKinds } from "./resource.ts"
 import type { Resource } from "./resource.ts"
 
@@ -76,6 +76,14 @@ export const sha256 = (input: string | Uint8Array) =>
     )
   )
 
+/** What {@link apiPropsHash} needs, on WebCrypto. Origins are hashed with PBKDF2 at 600,000 iterations. */
+export const layerHashing = Layer.merge(
+  Digest.layerWebCrypto,
+  Password.layer({ algorithm: Kdf.pbkdf2Sha256 }).pipe(
+    Layer.provide([Kdf.layerWebCrypto, SecureRandom.layerWebCrypto])
+  )
+)
+
 /** The origin string as declared. 0.1.0 hashed it before decoding, so saved hashes depend on it. */
 const declaredOrigin = (declaration: Resource | undefined): string | undefined => {
   const props: unknown = declaration?.props
@@ -93,10 +101,59 @@ export const createdPropsHash = (resource: AccountResource): string =>
     ? JSON.stringify({ locationHint: resource.props.locationHint ?? null })
     : ""
 
-/** Hashes only props the API sees. A Hyperdrive origin is digested, never stored. Needs `Digest`. */
+const hyperdriveHash = (resource: HyperdriveResource, origin: string | null): string => {
+  const hashed: MutablePropMap = { origin }
+  if (resource.props.caching !== undefined) {
+    hashed["caching"] = canonicalize(resource.props.caching)
+  }
+  return JSON.stringify(hashed)
+}
+
+const decodeOriginHash = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ origin: Schema.String }))
+)
+
+/**
+ * A salted PBKDF2 hash of the origin, since it holds the database password and state may be read
+ * by people who must not learn it. `previous` is returned when it is a hash of the same origin.
+ */
+const originHash = Effect.fnUntraced(function* (origin: string, previous: string | undefined) {
+  const passwords = yield* Password.Password
+  const stored = Option.getOrUndefined(decodeOriginHash(previous))?.origin
+  if (stored !== undefined) {
+    // State is untrusted, and verify runs any cost a hash names, so only the current one counts.
+    const current = yield* passwords.needsRehash(stored).pipe(
+      Effect.map((stale) => !stale),
+      Effect.orElseSucceed(() => false)
+    )
+    if (current && (yield* Effect.orDie(passwords.verify(origin, stored)))) {
+      return stored
+    }
+  }
+  return yield* Effect.orDie(passwords.hash(origin))
+})
+
+/**
+ * Whether `propsHash` is what versions up to 0.5.1 wrote for these props, with an unsalted
+ * SHA-256 of the origin. Such an entry needs its hash replaced, but no update. Needs `Digest`.
+ */
+export const matchesLegacyHash = Effect.fnUntraced(function* (
+  resource: HyperdriveResource,
+  declaration: Resource | undefined,
+  propsHash: string
+) {
+  const origin = declaredOrigin(declaration)
+  return origin !== undefined && propsHash === hyperdriveHash(resource, yield* sha256(origin))
+})
+
+/**
+ * Hashes only props the API sees. A Hyperdrive origin is salted and hashed, never stored, so pass
+ * the recorded hash as `previous` to get it back when nothing changed. Needs `Password`.
+ */
 export const apiPropsHash = Effect.fnUntraced(function* (
   resource: AccountResource,
-  declaration: Resource | undefined
+  declaration: Resource | undefined,
+  previous?: string
 ) {
   switch (resource.kind) {
     case "r2": {
@@ -126,13 +183,10 @@ export const apiPropsHash = Effect.fnUntraced(function* (
       })
     case "hyperdrive": {
       const origin = declaredOrigin(declaration)
-      const hashed: MutablePropMap = {
-        origin: origin === undefined ? null : yield* sha256(origin)
-      }
-      if (resource.props.caching !== undefined) {
-        hashed["caching"] = canonicalize(resource.props.caching)
-      }
-      return JSON.stringify(hashed)
+      return hyperdriveHash(
+        resource,
+        origin === undefined ? null : yield* originHash(origin, previous)
+      )
     }
     case "d1":
     case "kv":

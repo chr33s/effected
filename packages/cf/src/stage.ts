@@ -10,6 +10,12 @@ export class Stage extends Context.Service<
   }
 }
 
+/** The name a stack gives a resource. Apply deletes only what has it. */
+export const physicalNameOf = (
+  key: { readonly app: string; readonly stage: string },
+  logicalName: string
+): string => `${key.app}-${logicalName.toLowerCase()}-${key.stage}`
+
 const AppName = Schema.String.check(
   Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/, {
     message:

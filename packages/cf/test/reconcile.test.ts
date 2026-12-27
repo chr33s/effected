@@ -1,16 +1,18 @@
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises"
+import { createHash } from "node:crypto"
+import { mkdir, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { describe, it } from "node:test"
 import { Effect, Layer, Predicate, Schema, Tracer } from "effect"
+import { Account } from "../src/account.ts"
 import type { CloudflareApi } from "../src/client.ts"
 import { Cloudflare } from "../src/cloudflare.ts"
 import { ApiError, ImmutableProp } from "../src/errors.ts"
 import { reconcile } from "../src/reconcile.ts"
 import { runStack } from "../src/stack.ts"
 import { Stage } from "../src/stage.ts"
-import { account, fakeApi, files, httpError } from "./fake-api.ts"
+import { account, fakeApi, fileStore, files, httpError } from "./fake-api.ts"
 import { StateResources } from "../src/state-model.ts"
 import type { StateResource } from "../src/state-model.ts"
 
@@ -841,5 +843,216 @@ describe("reconcile", () => {
     ]) {
       assert.equal(spans.includes(name), true, name)
     }
+  })
+})
+
+const kvEntry = (cloudflareId: string, logicalName: string): StateResource => ({
+  kind: "kv",
+  logicalName,
+  physicalName: `shop-${logicalName}-staging`,
+  cloudflareId,
+  propsHash: "{}"
+})
+
+const boundStack = (password: string) =>
+  Effect.gen(function* () {
+    const cache = yield* Cloudflare.KV.namespace("Cache")
+    const pg = yield* Cloudflare.Hyperdrive.of("Pg", {
+      origin: `postgres://user:${password}@db.internal:5432/app`
+    })
+    yield* Cloudflare.Worker.of("Api", {
+      entrypoint: "./src/index.ts",
+      bindings: { Cache: cache, Pg: pg }
+    })
+  })
+
+describe("recorded resources", () => {
+  const key = { app: "shop", stage: "staging" }
+  const stage = Stage.layer({ app: "shop", name: "staging" })
+
+  /** Changes state the way someone with only write access to the store could. */
+  const tamper = async (
+    cwd: string,
+    change: (entries: ReadonlyArray<StateResource>) => ReadonlyArray<StateResource>
+  ) => {
+    const store = await fileStore(cwd)
+    const { resources, version } = await Effect.runPromise(store.read(key))
+    await Effect.runPromise(store.write(key, change(resources), version))
+  }
+
+  const setup = async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    const api = fakeApi()
+    const layer = Layer.mergeAll(files(cwd), account(api.client), stage)
+    return { cwd, api, layer }
+  }
+
+  const theirs = {
+    database: "theirs",
+    host: "theirs.internal",
+    password: "theirs",
+    port: 5432,
+    scheme: "postgres" as const,
+    user: "theirs"
+  }
+
+  it("refuses to delete a resource state names but this stack does not own", async () => {
+    const { cwd, api, layer } = await setup()
+    const params = { account_id: "account" }
+    const kv = await api.client.kv.namespaces.create({ ...params, title: "billing" })
+    const d1 = await api.client.d1.database.create({ ...params, name: "billing" })
+    const queue = await api.client.queues.create({ ...params, queue_name: "billing" })
+    const pg = await api.client.hyperdrive.configs.create({
+      ...params,
+      name: "billing",
+      origin: theirs
+    })
+    await api.client.r2.buckets.create({ ...params, name: "billing" })
+    await api.client.vectorize.indexes.create({
+      ...params,
+      name: "billing",
+      config: { dimensions: 3, metric: "cosine" }
+    })
+    const targets = [
+      ["kv", kv.id],
+      ["d1", d1.uuid ?? ""],
+      ["queue", queue.queue_id ?? ""],
+      ["hyperdrive", pg.id ?? ""],
+      ["r2", "billing"],
+      ["vectorize", "billing"]
+    ] as const
+    for (const [kind, cloudflareId] of targets) {
+      for (const physicalName of ["x", "billing", "shop-old-staging"]) {
+        await tamper(cwd, () => [
+          { kind, logicalName: "Old", physicalName, cloudflareId, propsHash: "{}" }
+        ])
+        const error = await Effect.runPromise(
+          runStack(Effect.void, { cwd, mode: "apply" }).pipe(Effect.provide(layer), Effect.flip)
+        )
+        assert.equal(error._tag, "@chr33s/effected-cf/ResourceRejected", `${kind} ${physicalName}`)
+        assert.match(error.message, /state/)
+      }
+    }
+    assert.deepEqual(api.deleted, [])
+  })
+
+  it("refuses a name another stage holds, and drops an id that is gone", async () => {
+    const { cwd, api, layer } = await setup()
+    const other = Stage.layer({ app: "shop-a", name: "staging" })
+    await Effect.runPromise(
+      runStack(Cloudflare.KV.namespace("Cache"), { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), account(api.client), other))
+      )
+    )
+    await tamper(cwd, () => [kvEntry("kv-shop-a-cache-staging", "a-cache")])
+    const error = await Effect.runPromise(
+      runStack(Effect.void, { cwd, mode: "apply" }).pipe(Effect.provide(layer), Effect.flip)
+    )
+    assert.match(error.message, /managed by app shop-a, stage staging/)
+
+    await tamper(cwd, () => [kvEntry("kv-gone", "old")])
+    await Effect.runPromise(
+      runStack(Effect.void, { cwd, mode: "apply" }).pipe(Effect.provide(layer))
+    )
+    assert.deepEqual(api.deleted, [])
+    assert.deepEqual((await Effect.runPromise((await fileStore(cwd)).read(key))).resources, [])
+  })
+
+  it("refuses to bind or update a declared resource whose recorded id was changed", async () => {
+    const { cwd, api, layer } = await setup()
+    const foreignKv = await api.client.kv.namespaces.create({
+      account_id: "account",
+      title: "billing"
+    })
+    const foreignPg = await api.client.hyperdrive.configs.create({
+      account_id: "account",
+      name: "billing",
+      origin: theirs
+    })
+    const apply = (password: string) =>
+      runStack(boundStack(password), { cwd, mode: "apply" }).pipe(Effect.provide(layer))
+    await Effect.runPromise(apply("one"))
+    const config = await readFile(path.join(cwd, "cloudflare.config.ts"), "utf8")
+    const setId = (kind: string, cloudflareId: string) =>
+      tamper(cwd, (entries) =>
+        entries.map((entry) => (entry.kind === kind ? { ...entry, cloudflareId } : entry))
+      )
+
+    await setId("kv", foreignKv.id)
+    const bound = await Effect.runPromise(apply("one").pipe(Effect.flip))
+    assert.match(bound.message, /refusing to bind kv/)
+    await setId("kv", "kv-shop-cache-staging")
+
+    await setId("hyperdrive", foreignPg.id ?? "")
+    const updated = await Effect.runPromise(apply("two").pipe(Effect.flip))
+    assert.match(updated.message, /refusing to update hyperdrive/)
+    assert.deepEqual(api.configs.get(foreignPg.id ?? "")?.origin, theirs)
+    assert.equal(await readFile(path.join(cwd, "cloudflare.config.ts"), "utf8"), config)
+  })
+
+  it("refuses to delete a recorded id an Account without names cannot check", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "effected-cf-"))
+    await tamper(cwd, () => [kvEntry("kv-old", "old")])
+    const withoutNames = Layer.succeed(
+      Account,
+      Account.of({
+        create: () => Effect.die("unused"),
+        adopt: () => Effect.die("unused"),
+        update: () => Effect.die("unused"),
+        remove: () => Effect.die("unused")
+      })
+    )
+    const error = await Effect.runPromise(
+      runStack(Effect.void, { cwd, mode: "apply" }).pipe(
+        Effect.provide(Layer.mergeAll(files(cwd), withoutNames, stage)),
+        Effect.flip
+      )
+    )
+    assert.match(error.message, /no names method/)
+  })
+
+  it("deletes a resource reconcile named itself only with allowDelete", async () => {
+    const { cwd, api, layer } = await setup()
+    const run = (resources: Parameters<typeof reconcile>[0], allowDelete?: ReadonlyArray<string>) =>
+      reconcile(resources, key, {
+        cwd,
+        mode: "apply",
+        ...(allowDelete === undefined ? null : { allowDelete })
+      }).pipe(Effect.provide(layer))
+    await Effect.runPromise(run([bucket("my-uploads")]))
+    const error = await Effect.runPromise(run([]).pipe(Effect.flip))
+    assert.match(error.message, /allowDelete/)
+    assert.equal(api.buckets.has("my-uploads"), true)
+    assert.equal((await Effect.runPromise(run([], ["my-uploads"]))).deleted, 1)
+    assert.deepEqual(api.deleted, ["r2:my-uploads"])
+  })
+
+  it("replaces a legacy Hyperdrive hash without updating the config, in an owner-only file", async () => {
+    const { cwd, api, layer } = await setup()
+    const apply = (value: string) =>
+      Effect.runPromise(
+        runStack(Cloudflare.Hyperdrive.of("Pg", { origin: value }), { cwd, mode: "apply" }).pipe(
+          Effect.provide(layer)
+        )
+      )
+    await apply(origin)
+    const digest = createHash("sha256").update(origin).digest("hex")
+    await tamper(cwd, (entries) =>
+      entries.map((entry) => ({ ...entry, propsHash: JSON.stringify({ origin: digest }) }))
+    )
+    const untouched = api.configs.get("hyperdrive-shop-pg-staging")?.origin
+    assert.equal((await apply(origin)).report.updated, 0)
+    assert.equal(api.configs.get("hyperdrive-shop-pg-staging")?.origin, untouched)
+
+    const stateFile = path.join(cwd, ".effected-cf", "shop", "staging.json")
+    const upgraded = await readFile(stateFile, "utf8")
+    assert.equal(upgraded.includes(digest), false)
+    assert.match(upgraded, /pbkdf2-sha256/)
+    if (process.platform !== "win32") {
+      assert.equal((await stat(stateFile)).mode & 0o777, 0o600)
+    }
+    assert.equal((await apply(origin)).report.updated, 0)
+    assert.equal(await readFile(stateFile, "utf8"), upgraded)
+    assert.equal((await apply(origin.replace("secret", "rotated"))).report.updated, 1)
   })
 })

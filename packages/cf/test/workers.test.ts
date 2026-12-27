@@ -174,6 +174,39 @@ describe("workers", () => {
     assert.deepEqual(await readState(cwd), [])
   })
 
+  it("refuses to delete a script state names but this stack does not own", async () => {
+    const cwd = await tempDir()
+    const fake = fakeApi()
+    const layer = Layer.mergeAll(files(cwd), account(fake.client), stage)
+    fake.deploy("billing-api")
+    const store = await Effect.runPromise(
+      Effect.service(StateStore).pipe(Effect.provide(files(cwd)))
+    )
+    const key = { app: "shop", stage: "staging" }
+    let version: string | undefined
+    for (const [physicalName, cloudflareId] of [
+      ["billing-api", "billing-api"],
+      ["shop-old-staging", "billing-api"]
+    ] as const) {
+      version = await Effect.runPromise(
+        store.write(
+          key,
+          [{ kind: "worker", logicalName: "Old", physicalName, cloudflareId, propsHash: "x" }],
+          version
+        )
+      )
+      for (const mode of ["plan", "apply"] as const) {
+        const error = await Effect.runPromise(
+          runStack(Effect.void, { cwd, mode }).pipe(Effect.provide(layer), Effect.flip)
+        )
+        assert.equal(error._tag, "@chr33s/effected-cf/ResourceRejected")
+        assert.match(error.message, /billing-api/)
+      }
+    }
+    assert.deepEqual(fake.deleted, [])
+    assert.equal(fake.scripts.has("billing-api"), true)
+  })
+
   it("keeps a Worker in state when Cloudflare refuses to delete it", async () => {
     const cwd = await tempDir()
     const fake = fakeApi()

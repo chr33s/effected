@@ -23,7 +23,7 @@ import type {
 } from "./props.ts"
 import type { Mutable, Resource, ResourceKind } from "./resource.ts"
 import { Registry } from "./stack.ts"
-import { Stage } from "./stage.ts"
+import { Stage, physicalNameOf } from "./stage.ts"
 
 export type {
   AdoptProps,
@@ -91,7 +91,7 @@ const declareResource = Effect.fnUntraced(function* <Kind extends ResourceKind, 
   const resource: Resource<Kind, Props> = {
     logicalName,
     kind,
-    physicalName: `${stage.app}-${logicalName.toLowerCase()}-${stage.name}`,
+    physicalName: physicalNameOf({ app: stage.app, stage: stage.name }, logicalName),
     props
   }
   return yield* registry.register(resource)

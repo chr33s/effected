@@ -34,6 +34,9 @@ export type CreateOutcome =
     }
   | { readonly exists: true }
 
+/** Kinds whose id is not their name, so only a listing tells which resource an id is. */
+export type ListedKind = Exclude<AccountKind, "r2" | "vectorize">
+
 export interface AccountApi {
   /** Never modifies an existing resource. */
   readonly create: (
@@ -50,6 +53,15 @@ export interface AccountApi {
     id: string,
     logicalName?: string
   ) => Effect.Effect<void, AccountOperationFailed>
+  /**
+   * The live name of each listed resource of a kind, by id. Apply uses it to check that a
+   * recorded id is the resource state says it is. Without it, apply refuses to update, delete, or
+   * bind a recorded D1 database, Hyperdrive config, KV namespace, or queue.
+   */
+  readonly names?: (
+    kind: ListedKind,
+    logicalName: string
+  ) => Effect.Effect<ReadonlyMap<string, string>, AccountOperationFailed>
 }
 
 interface Target {
@@ -562,7 +574,42 @@ const makeAccount = Effect.gen(function* () {
     )
   })
 
-  const service: AccountApi = { create, adopt, update, remove }
+  const listNamed = async (kind: ListedKind, options: RequestOptions) => {
+    const found = new Map<string, string>()
+    const add = (id: string | undefined, name: string | undefined) => {
+      if (id !== undefined && name !== undefined) {
+        found.set(id, name)
+      }
+    }
+    switch (kind) {
+      case "kv":
+        for await (const item of api.kv.namespaces.list(account, options)) {
+          add(item.id, item.title)
+        }
+        break
+      case "d1":
+        for await (const item of api.d1.database.list(account, options)) {
+          add(item.uuid, item.name)
+        }
+        break
+      case "queue":
+        for await (const item of api.queues.list(account, options)) {
+          add(item.queue_id, item.queue_name)
+        }
+        break
+      case "hyperdrive":
+        for await (const item of api.hyperdrive.configs.list(account, options)) {
+          add(item.id, item.name)
+        }
+    }
+    return found
+  }
+
+  const names = Effect.fn("Account.names")(function* (kind: ListedKind, logicalName: string) {
+    return yield* call({ kind, logicalName }, "list", (options) => listNamed(kind, options))
+  })
+
+  const service: AccountApi = { create, adopt, update, remove, names }
   return service
 })
 
