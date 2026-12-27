@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process"
 import { DatabaseSync } from "node:sqlite"
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -58,6 +59,33 @@ export function tempProject(
       rmSync(dir, { recursive: true, force: true })
     }
   }
+}
+
+/** Runs `tsc --runExternalCode` over every query and module of `dir`, with `env` added. */
+export function compileProject(dir: string, env: Readonly<Record<string, string>>) {
+  writeFileSync(
+    join(dir, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        noEmit: true,
+        module: "nodenext",
+        moduleResolution: "nodenext",
+        target: "es2023",
+        skipLibCheck: true
+      },
+      contentMappers: [{ package: "@chr33s/effected-reylo", extensions: [".sql"] }],
+      include: ["**/*.ts", "**/*.sql"]
+    })
+  )
+
+  const result = spawnSync(
+    process.execPath,
+    [resolveNodeModule("typescript/bin/tsc"), "--runExternalCode", "--pretty", "false"],
+    { cwd: dir, encoding: "utf8", timeout: 60_000, env: { ...process.env, ...env } }
+  )
+
+  return { code: result.status, output: result.stdout + result.stderr }
 }
 
 export async function loadModule(dir: string, code: string, file = "query.js") {

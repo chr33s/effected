@@ -4,7 +4,7 @@
  */
 import { execSync, spawn, spawnSync } from "node:child_process"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import type { SQLInputValue } from "node:sqlite"
@@ -1146,16 +1146,56 @@ function realOr(path: string): string {
 }
 
 /**
+ * Whether a file found while searching up from `from` may configure it: it exists, and another
+ * local user cannot have put it there. Above `from`, the file must belong to this user, to root
+ * or to the owner of `from`, and neither it nor its directory may be writable by everyone (a
+ * sticky directory such as `/tmp` keeps the owner's files). A `from` that is itself writable by
+ * everyone, as on a mounted Windows drive, has no permissions to go by. Windows has no owner ids.
+ */
+export function trustedFrom(from: string): (path: string) => boolean {
+  const base = resolve(from)
+  const user = process.getuid?.()
+
+  if (user === undefined) {
+    return existsSync
+  }
+
+  const start = statSync(base, { throwIfNoEntry: false })
+  const owners = new Set([user, 0, ...(start ? [start.uid] : [])])
+  const open = start !== undefined && (start.mode & 0o002) !== 0
+
+  return (path) => {
+    if (dirname(path) === base) {
+      return existsSync(path)
+    }
+
+    try {
+      const file = statSync(path)
+      const dir = statSync(dirname(path))
+
+      if (!owners.has(file.uid) || !owners.has(lstatSync(path).uid)) {
+        return false
+      }
+
+      return open || ((file.mode & 0o002) === 0 && (dir.mode & 0o1002) !== 0o002)
+    } catch {
+      return false
+    }
+  }
+}
+
+/**
  * The nearest directory at or above `from`, below `$HOME` / `%USERPROFILE%`, that holds a
  * `package.json`, else `from`. Stopping at the home directory prevents a stray `~/package.json`
- * from hijacking projects underneath it.
+ * from hijacking projects underneath it; {@link trustedFrom} passes over another user's.
  */
 export function packageDir(from: string, env: Env = process.env): string {
   const home = process.platform === "win32" ? env.USERPROFILE : env.HOME
   const stops = home ? [resolve(home), realOr(home)] : []
+  const trusted = trustedFrom(from)
 
   for (let dir = resolve(from); !stops.includes(dir); dir = dirname(dir)) {
-    if (existsSync(join(dir, "package.json"))) {
+    if (trusted(join(dir, "package.json"))) {
       return dir
     }
 
@@ -1174,7 +1214,7 @@ function findProjectFile(from: string, env: Env): string | undefined {
 
   const dir = packageDir(from, env)
 
-  return PROJECT_FILES.map((name) => join(dir, name)).find((path) => existsSync(path))
+  return PROJECT_FILES.map((name) => join(dir, name)).find(trustedFrom(from))
 }
 
 function dialectOf(url: string): Dialect | undefined {
@@ -1519,15 +1559,51 @@ function expandDirectUrl(
   return { ok: true, value, hasCommand, sources }
 }
 
+/** What the analysis needs `direct_url` for: a connection, only its dialect, or nothing. */
+export type UrlUse = "connect" | "dialect" | "none"
+
+/** `$(command)` runs only on an opt-in from the process environment, never a project's `.env`. */
+function commandsAllowed(env: Env): boolean {
+  const value = env.REYLO_ALLOW_COMMANDS?.trim().toLowerCase()
+
+  return value === "1" || value === "true"
+}
+
+/** The dialect named before the first `$(command)`; undefined when `template` runs none. */
+function commandUrl(
+  template: string,
+  lookup: (name: string) => { readonly value: string } | undefined
+): { readonly dialect: Dialect | undefined } | undefined {
+  const parsed = parseDirectUrl(template)
+
+  if (!parsed.ok) {
+    return undefined
+  }
+
+  let prefix = ""
+
+  for (const part of parsed.parts) {
+    if (part.kind === "command") {
+      return { dialect: dialectOf(prefix) }
+    }
+
+    prefix += part.kind === "text" ? part.value : (lookup(part.name)?.value ?? "")
+  }
+
+  return undefined
+}
+
 /**
  * The project of `projectDir`: its file read by the engine, its URL and dialect. `configText`
- * sees the file's text before the engine does, so a caller can take keys the engine rejects.
+ * sees the file's text before the engine does, so a caller can take keys the engine rejects;
+ * `urlUse` is asked after it. A `$(command)` the use does not need is never run.
  */
 export function resolveNativeProject(
   host: Engine | MissingEngine,
   projectDir: string,
   env: Env = process.env,
-  configText: (text: string) => string = (text) => text
+  configText: (text: string) => string = (text) => text,
+  urlUse: () => UrlUse = () => (offlineFrom(env) ? "none" : "connect")
 ): NativeProject {
   const file = findProjectFile(projectDir, env)
   const root = file ? dirname(file) : packageDir(projectDir, env)
@@ -1617,13 +1693,36 @@ export function resolveNativeProject(
   let url: string | undefined
   let urlSource = "DATABASE_URL"
   let refreshUrl: (() => string | undefined) | undefined
+  let commandDialect: Dialect | undefined
 
   if (hasDirectUrlOverride) {
     url = directUrlOverride
     urlSource = "REYLO_DIRECT_URL"
   } else if (config.direct_url !== undefined) {
     const template = config.direct_url
-    const expanded = expandDirectUrl(template, root, env, lookup, false)
+    const use = urlUse()
+    const command = commandUrl(template, lookup)
+
+    const skipped =
+      command !== undefined &&
+      (use === "none" || (use === "dialect" && command.dialect !== undefined))
+
+    commandDialect = command?.dialect
+
+    const expanded: ReturnType<typeof expandDirectUrl> =
+      command === undefined || (!skipped && commandsAllowed(env))
+        ? expandDirectUrl(template, root, env, lookup, false)
+        : {
+            ok: false,
+            missing: [],
+            sources: [],
+            ...(skipped
+              ? null
+              : {
+                  error:
+                    '"direct_url" holds a $(...) command, which runs only with REYLO_ALLOW_COMMANDS=1 in the environment (.env files do not count). Set it only where you trust every .reylo.yaml in the project.'
+                })
+          }
 
     urlSource = `"direct_url" in ${fileName}${expanded.sources.length > 0 ? `, ${expanded.sources.join(", ")}` : ""}`
 
@@ -1655,7 +1754,7 @@ export function resolveNativeProject(
     }
   }
 
-  let dialect = url ? dialectOf(url) : "postgres"
+  let dialect = url ? dialectOf(url) : (commandDialect ?? "postgres")
 
   if (url && !dialect) {
     error ??= `Cannot tell the database from the URL (${urlSource}): reylo reads postgres://, postgresql://, mysql://, file: and sqlite: URLs.`
@@ -1663,7 +1762,7 @@ export function resolveNativeProject(
 
   const watched = [...new Set([...(file ? [file] : []), ...both]), ...envFiles]
 
-  if (!url) {
+  if (!url && commandDialect === undefined) {
     dialect = offlineDialect(root) ?? dialect
   }
 

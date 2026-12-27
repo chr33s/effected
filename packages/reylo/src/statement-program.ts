@@ -18,6 +18,14 @@ export interface StatementRecord {
   readonly [column: string]: StatementValue
 }
 
+/**
+ * Whether a record carries a key an `@effect/sql-*` driver brands its own objects with, such as
+ * sql-pg's typed `Parameter`. The brand is a plain string, so parsed JSON can forge one and pick
+ * the parameter's OID and codec.
+ */
+export const hasDriverBrand = (value: object): boolean =>
+  Object.keys(value).some((key) => key.startsWith("~@effect/sql"))
+
 const isList = (value: StatementValue): value is ReadonlyArray<StatementValue> =>
   Array.isArray(value)
 

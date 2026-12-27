@@ -18,7 +18,7 @@ import * as SqlClient from "effect/sql/SqlClient"
 import type { SqlError } from "effect/sql/SqlError"
 import type * as Statement from "effect/sql/Statement"
 import { CardinalityError, SchemaDriftError } from "./cardinality.ts"
-import { statementCompiler } from "./statement-program.ts"
+import { hasDriverBrand, statementCompiler } from "./statement-program.ts"
 import type {
   StatementProgram,
   StatementValue as DriverValue,
@@ -87,12 +87,82 @@ class CacheKey implements Equal.Equal {
   }
 }
 
+/**
+ * Estimated bytes of the completed entries, oldest first. An entry `Cache` itself evicts by count
+ * stays listed until its turn, so the total may run high but never low.
+ */
+class CacheSizes {
+  readonly #capacity: number
+  readonly #maxBytes: number
+  readonly #entries = new Map<string, { readonly key: CacheKey; readonly bytes: number }>()
+  #total = 0
+
+  constructor(capacity: number, maxBytes: number) {
+    this.#capacity = capacity
+    this.#maxBytes = maxBytes
+  }
+
+  has(key: CacheKey): boolean {
+    return this.#entries.has(key.id)
+  }
+
+  /** Lists a completed entry and returns the older ones to evict for it. */
+  add(key: CacheKey, rows: DriverRows): ReadonlyArray<CacheKey> {
+    this.remove(key)
+
+    const bytes = key.id.length * 2 + byteSize(rows)
+
+    if (bytes > this.#maxBytes) {
+      return []
+    }
+
+    this.#entries.set(key.id, { key, bytes })
+    this.#total += bytes
+
+    const evicted: Array<CacheKey> = []
+
+    for (const [id, entry] of this.#entries) {
+      if (
+        id === key.id ||
+        (this.#total <= this.#maxBytes && this.#entries.size <= this.#capacity)
+      ) {
+        break
+      }
+
+      this.remove(entry.key)
+      evicted.push(entry.key)
+    }
+
+    return evicted
+  }
+
+  remove(key: CacheKey): void {
+    this.#total -= this.#entries.get(key.id)?.bytes ?? 0
+    this.#entries.delete(key.id)
+  }
+
+  clear(): void {
+    this.#entries.clear()
+    this.#total = 0
+  }
+}
+
 export type QueryCacheOptions = {
   /** Most entries retained before the oldest is evicted. Default 1024. */
   readonly capacity?: number
-  /** How long a successful result stays fresh. Default forever. */
+  /**
+   * Most bytes of parameters and rows retained, estimated, before the oldest entries are evicted.
+   * A result larger than this is returned but not kept. Default 64 MiB.
+   */
+  readonly maxBytes?: number
+  /**
+   * How long a successful result stays fresh. Default forever. An expired entry still counts
+   * against `capacity` and `maxBytes` until it is read again or evicted.
+   */
   readonly timeToLive?: Duration.Input
 }
+
+const DEFAULT_CACHE_BYTES = 64 * 1024 * 1024
 
 /**
  * Successful reads outside transactions memoized by client, contract, codecs, and parameters.
@@ -102,21 +172,48 @@ export type QueryCacheOptions = {
 export class QueryCacheStore {
   static make(options?: QueryCacheOptions): Effect.Effect<QueryCacheStore> {
     const timeToLive = options?.timeToLive ?? Duration.infinity
+    const capacity = options?.capacity ?? 1024
+    let cache: Cache.Cache<CacheKey, DriverRows, SqlError, SqlClient.SqlClient>
+
+    const sizes = new CacheSizes(capacity, options?.maxBytes ?? DEFAULT_CACHE_BYTES)
 
     return Effect.map(
-      Cache.makeWith((key: CacheKey) => key.run(), {
-        capacity: options?.capacity ?? 1024,
-        timeToLive: (exit) => (Exit.isSuccess(exit) ? timeToLive : Duration.zero),
-        requireServicesAt: "lookup"
-      }),
-      (cache) => new QueryCacheStore(cache)
+      Cache.makeWith(
+        (key: CacheKey): Effect.Effect<DriverRows, SqlError, SqlClient.SqlClient> => {
+          sizes.remove(key)
+
+          return Effect.tap(key.run(), (rows) =>
+            Effect.forEach(sizes.add(key, rows), (oldest) => Cache.invalidate(cache, oldest), {
+              discard: true
+            })
+          )
+        },
+        {
+          capacity,
+          // A result `sizes` did not keep is too large to retain.
+          timeToLive: (exit, key) =>
+            Exit.isSuccess(exit) && sizes.has(key) ? timeToLive : Duration.zero,
+          requireServicesAt: "lookup"
+        }
+      ),
+      (made) => {
+        cache = made
+
+        return new QueryCacheStore(made, sizes)
+      }
     )
   }
 
   readonly #cache: Cache.Cache<CacheKey, DriverRows, SqlError, SqlClient.SqlClient>
 
-  private constructor(cache: Cache.Cache<CacheKey, DriverRows, SqlError, SqlClient.SqlClient>) {
+  readonly #sizes: CacheSizes
+
+  private constructor(
+    cache: Cache.Cache<CacheKey, DriverRows, SqlError, SqlClient.SqlClient>,
+    sizes: CacheSizes
+  ) {
     this.#cache = cache
+    this.#sizes = sizes
   }
 
   /** @internal Run `execute` once per `id` while its entry is fresh. */
@@ -125,7 +222,10 @@ export class QueryCacheStore {
   }
 
   get invalidateAll(): Effect.Effect<void> {
-    return Cache.invalidateAll(this.#cache)
+    return Effect.andThen(
+      Effect.sync(() => this.#sizes.clear()),
+      Cache.invalidateAll(this.#cache)
+    )
   }
 }
 
@@ -808,7 +908,7 @@ function isDriverValueSeen(value: unknown, seen: WeakSet<object>): value is Driv
   }
 
   if (isPlainRecord(value)) {
-    if (seen.has(value)) {
+    if (seen.has(value) || hasDriverBrand(value)) {
       return false
     }
     seen.add(value)
@@ -864,6 +964,27 @@ function cellText(value: DriverValue): string {
   }
 
   return JSON.stringify(value)
+}
+
+/** A driver value's heap size, estimated: two bytes a character and a flat cost for each value. */
+function byteSize(value: DriverValue): number {
+  if (Predicate.isString(value)) {
+    return 16 + value.length * 2
+  }
+
+  if (Predicate.isUint8Array(value) || value instanceof ArrayBuffer) {
+    return 64 + value.byteLength
+  }
+
+  if (isDriverList(value)) {
+    return value.reduce<number>((total, entry) => total + byteSize(entry), 16)
+  }
+
+  if (isDriverRecord(value)) {
+    return Object.values(value).reduce<number>((total, entry) => total + byteSize(entry), 32)
+  }
+
+  return 16
 }
 
 /** Isolate cached driver rows before a decoder can mutate them. */

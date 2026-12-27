@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0 — 2026-12-27
+
+### Security
+
+- `$(command)` in `direct_url` runs only with `REYLO_ALLOW_COMMANDS=1` in the process environment. It is never run for a `.reylo.yaml` that no query uses, nor when cache-only or schema-file analysis does not need it.
+- Project and workspace files in parent directories are ignored when another user owns them, or everyone can write or replace them.
+- `NativePgJsonArgument` and the bind check refuse records that forge an `@effect/sql-*` driver object, such as sql-pg's typed `Parameter`.
+- `QueryCacheStore` holds at most `maxBytes` (default 64 MiB, estimated) besides `capacity` entries.
+- Connection diagnostics no longer show parts of a database password that holds an unencoded `/`, `?` or `#`.
+
 ## 0.12.2 — 2026-12-27
 
 ### Changed

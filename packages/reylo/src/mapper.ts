@@ -87,14 +87,14 @@ const list = (fs: FileSystem.FileSystem, projectDir: string, pattern: string) =>
   )
 
 /**
- * Directories with their own `.reylo.yaml` (sorted, for a stable `configIdentity`), and the project
+ * Directories whose `.reylo.yaml` configures a query (sorted, for a stable `configIdentity`), and the project
  * files that would reconfigure a query if written, so a nested one added later reopens the project.
  */
 const configDirectories = Effect.fn("Mapper.configDirectories")(function* (projectDir: string) {
   const root = projectDirectory(projectDir)
 
   if (process.env.REYLO_CONFIG) {
-    return { dirs: [root], candidates: [] }
+    return { dirs: [root], unused: [], candidates: [] }
   }
   const fs = yield* FileSystem.FileSystem
 
@@ -106,13 +106,21 @@ const configDirectories = Effect.fn("Mapper.configDirectories")(function* (proje
     { concurrency: "unbounded" }
   )
 
-  const dirs = new Set([root, ...nested.flat().map((file) => dirname(file))])
+  const configured = new Set([root, ...nested.flat().map((file) => dirname(file))])
+  // A project file no query uses (a vendored sample's, say) is neither resolved nor connected to.
+  const dirs = new Set([root])
   const candidates = new Set<string>()
 
   // Each directory from a query up to the one configuring it, which watches its own files. That
   // can sit above `projectDir`: a workspace member without a project file uses its root's.
-  for (const query of queries) {
-    for (let dir = dirname(query); !dirs.has(dir) && dirname(dir) !== dir;) {
+  for (const from of new Set(queries.map((query) => dirname(query)))) {
+    const used = projectDirectory(from)
+
+    if (configured.has(used)) {
+      dirs.add(used)
+    }
+
+    for (let dir = from; !configured.has(dir) && dirname(dir) !== dir;) {
       for (const name of PROJECT_FILES) {
         candidates.add(join(dir, name))
       }
@@ -121,7 +129,11 @@ const configDirectories = Effect.fn("Mapper.configDirectories")(function* (proje
     }
   }
 
-  return { dirs: [...dirs].sort(), candidates: [...candidates] }
+  return {
+    dirs: [...dirs].sort(),
+    unused: [...configured].filter((dir) => !dirs.has(dir)).sort(),
+    candidates: [...candidates]
+  }
 })
 
 /** A Deferred that already holds `session`, so waiters and `closeSessions` treat it like any other. */
@@ -187,6 +199,20 @@ const configOf = Effect.fn("Mapper.config")(function* (
   }
 })
 
+/** The schema files of a project file no query uses: they are still not queries. */
+const unusedConfig = Effect.fn("Mapper.unusedConfig")(function* (dir: string) {
+  const resolved = yield* exclusive(
+    Effect.map(anyEngineFor(dir), (hostEngine) =>
+      resolveProject(hostEngine, dir, { checkOnly: true })
+    )
+  )
+
+  const found =
+    resolved.schema === undefined ? undefined : yield* schemaFiles(resolved.root, resolved.schema)
+
+  return { schemaFiles: found?.files ?? [], watchedFiles: resolved.watched }
+})
+
 const openProject = Effect.fn("Mapper.openProject")(function* ({
   projectHandle,
   configFileName,
@@ -204,7 +230,7 @@ const openProject = Effect.fn("Mapper.openProject")(function* ({
 
   yield* closeProject(projectHandle)
 
-  const { dirs, candidates } = yield* configDirectories(projectDir)
+  const { dirs, unused, candidates } = yield* configDirectories(projectDir)
   const sessions = new Map<string, Deferred.Deferred<Session, ReyloError>>()
 
   // Every directory resolves before the project is registered, so a transform never waits on a
@@ -213,9 +239,15 @@ const openProject = Effect.fn("Mapper.openProject")(function* ({
     concurrency: "unbounded"
   }).pipe(Effect.onError(() => closeSessions(sessions.values())))
 
+  const others = yield* Effect.forEach(unused, unusedConfig, { concurrency: "unbounded" }).pipe(
+    Effect.onError(() => closeSessions(sessions.values()))
+  )
+
+  const known = [...configs, ...others]
+
   projects.set(projectHandle, {
     sessions,
-    schemaFiles: new Set(configs.flatMap((config) => config.schemaFiles).map(normalizePath))
+    schemaFiles: new Set(known.flatMap((config) => config.schemaFiles).map(normalizePath))
   })
 
   const configIdentity = createHash("sha1")
@@ -223,7 +255,7 @@ const openProject = Effect.fn("Mapper.openProject")(function* ({
     .digest("hex")
 
   const watchedFiles = [
-    ...new Set([...configs.flatMap((config) => config.watchedFiles), ...candidates])
+    ...new Set([...known.flatMap((config) => config.watchedFiles), ...candidates])
   ]
 
   return { configIdentity, watchedFiles, optionDiagnostics }
@@ -257,7 +289,9 @@ const transform = Effect.fn("Mapper.transform")(function* ({
   ) {
     const resolved = yield* exclusive(
       Effect.map(anyEngineFor(dirname(fileName)), (hostEngine) =>
-        resolveProject(hostEngine, dirname(fileName))
+        resolveProject(hostEngine, dirname(fileName), {
+          checkOnly: !project.sessions.has(dirname(fileName))
+        })
       )
     )
 

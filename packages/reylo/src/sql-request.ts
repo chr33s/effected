@@ -24,9 +24,14 @@ export function sqlLocation(text: string, bytes: number): SqlLocation {
   return { line, column }
 }
 
-/** Replace `scheme://user:password@` so diagnostics and emitted failures can be shown. */
+/**
+ * Replace `scheme://user:password@` so diagnostics and emitted failures can be shown. A database
+ * URL's password may hold an unencoded `/`, so there the last `@` ends it.
+ */
 export function redactSecrets(text: string): string {
-  return text.replaceAll(/([a-z][a-z0-9+.-]*:\/\/)([^/\s]+)@/giu, "$1redacted@")
+  return text
+    .replaceAll(/\b((?:postgres(?:ql)?|mysql|mariadb):\/\/)\S+@/giu, "$1redacted@")
+    .replaceAll(/([a-z][a-z0-9+.-]*:\/\/)([^/\s]+)@/giu, "$1redacted@")
 }
 
 /**

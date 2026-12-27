@@ -204,7 +204,10 @@ describe("Reylo 0.8.3 backports and Rolldown/Rollup compatibility", () => {
 
     projects.push(project)
     const host = await anyEngine(project.dir)
-    const resolved = resolveNativeProject(host, project.dir)
+    const resolved = resolveNativeProject(host, project.dir, {
+      ...process.env,
+      REYLO_ALLOW_COMMANDS: "1"
+    })
 
     assert.equal(resolved.error, undefined)
     assert.equal(resolved.url, "file:./dev.db")

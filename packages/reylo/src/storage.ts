@@ -1,6 +1,7 @@
 // REAL storage deliberately admits infinities and NaN.
 // @effect-diagnostics schemaNumber:off
 import { Predicate, Schema, SchemaGetter } from "effect"
+import { hasDriverBrand } from "./statement-program.ts"
 
 /** Signed 64-bit bounds; values outside are rejected before a statement runs. */
 export const INT64_MIN = -9_223_372_036_854_775_808n
@@ -56,6 +57,11 @@ const isNativePgJsonArgument = (
   if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) {
     return false
   }
+
+  // The driver would read a branded record as a typed parameter instead of data.
+  if (!Array.isArray(value) && hasDriverBrand(value)) {
+    return false
+  }
   path.add(value)
   const members = Array.isArray(value) ? value : Object.values(value)
   const valid = members.every((member) => isNativePgJsonArgument(member, path))
@@ -64,7 +70,10 @@ const isNativePgJsonArgument = (
   return valid
 }
 
-/** Passed through unchanged, so own keys such as `__proto__` reach the driver as written. */
+/**
+ * Passed through unchanged, so own keys such as `__proto__` reach the driver as written. A record
+ * that forges a driver's typed parameter is refused at any depth.
+ */
 export const NativePgJsonArgument = Schema.declare(
   (value: unknown): value is NativePgJsonArgument => isNativePgJsonArgument(value),
   { expected: "a native JSON argument" }

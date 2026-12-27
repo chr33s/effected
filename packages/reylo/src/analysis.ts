@@ -28,9 +28,10 @@ import {
   offlineFrom,
   resolveNativeProject,
   packageDir,
-  PROJECT_FILES
+  PROJECT_FILES,
+  trustedFrom
 } from "./reylo.ts"
-import type { Analysis, Described, Engine, Lexed, NativeProject } from "./reylo.ts"
+import type { Analysis, Described, Engine, Lexed, NativeProject, UrlUse } from "./reylo.ts"
 import {
   describeCause,
   openSchemaDatabase,
@@ -114,7 +115,8 @@ type ProjectFile = { readonly dir: string; readonly file?: string | undefined }
 /**
  * The nearest project file at or above `from` (a nested one may select another dialect),
  * stopping at the package's `package.json`, or, for a workspace member, at its workspace root.
- * `REYLO_CONFIG` overrides the file, not the package that resolves the engine.
+ * `REYLO_CONFIG` overrides the file, not the package that resolves the engine. Files another
+ * local user could have planted in a shared parent are passed over ({@link trustedFrom}).
  */
 function findProject(from: string): ProjectFile {
   const configured = process.env.REYLO_CONFIG
@@ -137,17 +139,18 @@ function findProject(from: string): ProjectFile {
       ]
     : []
 
+  const trusted = trustedFrom(from)
   let owner: { readonly dir: string; readonly stop: string } | undefined
 
   for (let dir = resolve(from); !stops.includes(dir); dir = dirname(dir)) {
-    const file = PROJECT_FILES.map((name) => join(dir, name)).find((path) => existsSync(path))
+    const file = PROJECT_FILES.map((name) => join(dir, name)).find(trusted)
 
     if (file !== undefined) {
       return { dir, file }
     }
 
-    if (owner === undefined && existsSync(join(dir, "package.json"))) {
-      owner = { dir, stop: workspaceRoot(dir) ?? dir }
+    if (owner === undefined && trusted(join(dir, "package.json"))) {
+      owner = { dir, stop: workspaceRoot(dir, trusted) ?? dir }
     }
 
     if (dir === owner?.stop) {
@@ -172,10 +175,10 @@ const PackageWorkspaces = Schema.Struct({
 const PnpmWorkspace = Schema.Struct({ packages: WorkspacePatterns })
 
 /** The nearest workspace root above `member`, when its patterns list `member`. */
-function workspaceRoot(member: string): string | undefined {
+function workspaceRoot(member: string, trusted: (path: string) => boolean): string | undefined {
   for (let dir = member; dirname(dir) !== dir;) {
     dir = dirname(dir)
-    const patterns = workspacePatterns(dir)
+    const patterns = workspacePatterns(dir, trusted)
 
     if (patterns !== undefined) {
       return listed(relative(dir, member), patterns) ? dir : undefined
@@ -202,10 +205,13 @@ function listed(path: string, patterns: ReadonlyArray<string>): boolean {
  * A workspace root's member patterns: `pnpm-workspace.yaml`'s `packages` (none without them),
  * else `package.json`'s `workspaces`. A directory that declares neither is not a workspace root.
  */
-function workspacePatterns(dir: string): ReadonlyArray<string> | undefined {
+function workspacePatterns(
+  dir: string,
+  trusted: (path: string) => boolean
+): ReadonlyArray<string> | undefined {
   const pnpm = join(dir, "pnpm-workspace.yaml")
 
-  if (existsSync(pnpm)) {
+  if (trusted(pnpm)) {
     let parsed: unknown
 
     try {
@@ -222,7 +228,7 @@ function workspacePatterns(dir: string): ReadonlyArray<string> | undefined {
 
   const manifest = join(dir, "package.json")
 
-  if (!existsSync(manifest)) {
+  if (!trusted(manifest)) {
     return undefined
   }
   let parsed: unknown
@@ -244,10 +250,14 @@ export function projectDirectory(from: string): string {
   return findProject(from).dir
 }
 
-/** Reylo's settings resolve as Reylo reads them; this target's own keys are taken out first. */
+/**
+ * Reylo's settings resolve as Reylo reads them; this target's own keys are taken out first.
+ * `checkOnly` reads a project file no query uses, so no `$(command)` in it runs.
+ */
 export function resolveProject(
   host: Engine | InstanceType<typeof MissingEngine>,
-  dir: string
+  dir: string,
+  options: { readonly checkOnly?: boolean } = {}
 ): ResolvedProject {
   const found = findProject(dir)
 
@@ -348,16 +358,34 @@ export function resolveProject(
     return withoutOwnKeys(text, document)
   }
 
-  const project = resolveNativeProject(host, dir, env, configText)
+  const isOffline = () => offlineFrom(env) ?? offline ?? false
+
+  const urlUse = (): UrlUse => {
+    if (options.checkOnly) {
+      return "none"
+    }
+
+    // Schema files are analyzed without the URL, which still names their dialect.
+    if (schema !== undefined) {
+      return "dialect"
+    }
+
+    return isOffline() ? "none" : "connect"
+  }
+
+  const project = resolveNativeProject(host, dir, env, configText, urlUse)
+
+  // Without the URL nothing may name the dialect, so a mismatch cannot be told.
+  const dialectKnown = project.url !== undefined || urlUse() !== "none"
 
   // Reylo's own error explains a fallback dialect, so it outranks the SQLite-only check.
   const dialect =
-    integers !== undefined && project.dialect !== "sqlite"
+    dialectKnown && integers !== undefined && project.dialect !== "sqlite"
       ? `"integers: ${integers}" in .reylo.yaml applies to SQLite; this project is ${project.dialect}`
       : undefined
 
   const numbers =
-    postgresNumbers !== undefined && project.dialect !== "postgres"
+    dialectKnown && postgresNumbers !== undefined && project.dialect !== "postgres"
       ? '"postgres_numbers" in .reylo.yaml applies only to PostgreSQL'
       : undefined
 
@@ -369,7 +397,7 @@ export function resolveProject(
     retryReads,
     resultNames,
     // The environment decides over the file, so one checkout serves CI and production.
-    offline: offlineFrom(env) ?? offline ?? false,
+    offline: isOffline(),
     error: duplicate ?? error ?? project.error ?? dialect ?? numbers
   }
 }

@@ -296,7 +296,7 @@ export class NativeSession {
     } catch (error_) {
       if (error_ instanceof Error && isUnreachable(error_)) {
         await this.#release()
-        this.#schema = { value: null, at: Date.now(), error: reason(error_) }
+        this.#schema = { value: null, at: Date.now(), error: this.#reason(error_) }
 
         const hit = this.#offlineEntry(sql)
 
@@ -304,7 +304,7 @@ export class NativeSession {
           return { ok: true, analysis: hit.entry.analysis, source: "cache", entry: hit.file }
         }
 
-        return { ok: false, message: this.cannotConnect(reason(error_)), code: 5 }
+        return { ok: false, message: this.cannotConnect(this.#reason(error_)), code: 5 }
       }
 
       if (error_ instanceof Error && isNotMysql(error_)) {
@@ -316,7 +316,7 @@ export class NativeSession {
         return { ok: false, message: error, code: 5 }
       }
 
-      return { ok: false, message: reason(error_), code: 5 }
+      return { ok: false, message: this.#reason(error_), code: 5 }
     }
 
     writeEntry(this.project.root, file, {
@@ -362,14 +362,14 @@ export class NativeSession {
 
         const next: SchemaStatus & { readonly at: number } =
           error instanceof Error && isUnreachable(error)
-            ? { value: null, at: now, error: reason(error) }
+            ? { value: null, at: now, error: this.#reason(error) }
             : {
                 value: null,
                 at: now,
                 error:
                   error instanceof Error && isNotMysql(error)
                     ? this.notMysql(error)
-                    : reason(error),
+                    : this.#reason(error),
                 fatal: true
               }
 
@@ -400,7 +400,7 @@ export class NativeSession {
 
         if (error instanceof Error && isUnreachable(error)) {
           await this.#release()
-          next = { value: null, at: now, error: reason(error) }
+          next = { value: null, at: now, error: this.#reason(error) }
         } else {
           next = { value: `unverified ${process.pid} ${now}`, at: now }
         }
@@ -447,7 +447,20 @@ export class NativeSession {
       return `Cannot open the database ${sqlitePath(this.#url ?? "", root)} (${urlSource})${detail}`
     }
 
+    if (hasStrayCredentials(this.#url)) {
+      return `Cannot connect to the database (${urlSource}): its URL has an "@" after the host, so nothing more is shown. Percent-encode "/", "?", "#" and "@" in the user name and password.`
+    }
+
     return `Cannot connect to the database at ${this.where()} (${urlSource})${detail}`
+  }
+
+  /** A connection error's reason, without this session's URL or password. */
+  #reason(error: unknown): string {
+    const message = reason(error)
+
+    return this.project.dialect === "sqlite" || !this.#url
+      ? message
+      : withoutCredentials(message, this.#url)
   }
 
   notMysql(cause: NotMysql): string {
@@ -484,6 +497,10 @@ export class NativeSession {
 
     if (dialect === "sqlite") {
       return sqlitePath(url ?? "", root)
+    }
+
+    if (hasStrayCredentials(url)) {
+      return "the database"
     }
 
     try {
@@ -692,6 +709,47 @@ export async function freshnessOf(
     return { query, rows }
   } catch {
     return undefined
+  }
+}
+
+/**
+ * Whether an unencoded `/`, `?` or `#` ends the URL's host early and leaves an `@` after it: the
+ * parsed host, port and path then hold parts of the password.
+ */
+function hasStrayCredentials(url: string | undefined): boolean {
+  return /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*[/?#].*@/isu.test(url ?? "")
+}
+
+/**
+ * A driver's message with the URL and its password, as written or decoded, taken out. A password
+ * that ends the host early may be quoted in part, as a host or a port, so its pieces go too.
+ */
+function withoutCredentials(message: string, url: string): string {
+  const stray = hasStrayCredentials(url)
+  const userinfo = stray ? /^[^:]*:\/\/(.*)@/su : /^[^:]*:\/\/([^/?#]*)@/u
+  const [user = "", ...rest] = (userinfo.exec(url)?.[1] ?? "").split(":")
+  const password = rest.join(":")
+
+  const secrets = [
+    url,
+    password,
+    decoded(password),
+    ...(stray ? password.split(/[/?#@:]/u).filter((piece) => piece.length > 2) : [])
+  ]
+
+  return (
+    [...new Set(secrets)]
+      // A password equal to the user name gives nothing away that the name does not.
+      .filter((secret) => secret !== "" && secret !== user)
+      .reduce((text, secret) => text.replaceAll(secret, "redacted"), message)
+  )
+}
+
+function decoded(text: string): string {
+  try {
+    return decodeURIComponent(text)
+  } catch {
+    return text
   }
 }
 

@@ -52,7 +52,10 @@ describe("security and config expansion", () => {
     projects.push(project)
 
     const host = await anyEngine(project.dir)
-    const ok = resolveNativeProject(host, project.dir, process.env)
+    const ok = resolveNativeProject(host, project.dir, {
+      ...process.env,
+      REYLO_ALLOW_COMMANDS: "1"
+    })
 
     assert.equal(ok.error, undefined)
     assert.equal(ok.url, "file:a)b.db")
@@ -64,6 +67,7 @@ describe("security and config expansion", () => {
 
     const failed = resolveNativeProject(host, secretProject.dir, {
       ...process.env,
+      REYLO_ALLOW_COMMANDS: "1",
       API_SECRET: "super-secret-token-value"
     })
 
