@@ -775,15 +775,14 @@ export const normalizeConfig = (raw: unknown): Effect.Effect<HolocronConfig, Con
       }
     }
 
-    // If top-level tabs are empty and versions exist, lift the default version's tabs
+    // If top-level tabs are empty and versions exist, lift the default version's tabs.
+    // A hidden version is never lifted: its pages would become public navigation.
+    const visibleVersions = versions.filter((v) => v.hidden !== true)
+    const liftedVersion = visibleVersions.find((v) => v.default === true) ?? visibleVersions[0]
     const effectiveTabs =
-      baseNav.tabs.length > 0
-        ? baseNav.tabs
-        : ((versions.find((v) => v.default === true) ?? versions[0])?.navigation.tabs ?? [])
+      baseNav.tabs.length > 0 ? baseNav.tabs : (liftedVersion?.navigation.tabs ?? [])
     const effectiveAnchors =
-      baseNav.anchors.length > 0
-        ? baseNav.anchors
-        : ((versions.find((v) => v.default === true) ?? versions[0])?.navigation.anchors ?? [])
+      baseNav.anchors.length > 0 ? baseNav.anchors : (liftedVersion?.navigation.anchors ?? [])
 
     // Footer
     const rawFooter = isRecord(raw["footer"]) ? raw["footer"] : {}

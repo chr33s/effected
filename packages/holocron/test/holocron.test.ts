@@ -242,6 +242,24 @@ This page is not marked hidden in frontmatter, only placed in a hidden group.
 `
 }
 
+const versionEntry = (name: string, extra: object = {}) => ({
+  version: name,
+  groups: [{ group: name, pages: [`${name}/index`] }],
+  anchors: [{ anchor: name, href: `https://example.com/${name}` }],
+  ...extra
+})
+
+const buildTabs = (tabs: ReadonlyArray<object>) =>
+  Effect.runPromise(
+    buildSite({
+      configSource: JSON.stringify({ name: "Docs", navigation: { tabs } }),
+      files: {
+        "plan.md": "---\ntitle: Secret Plan\n---\n\nPlan.\n",
+        "index.md": "---\ntitle: Home\n---\n\nHome.\n"
+      }
+    })
+  )
+
 describe("config & normalization", () => {
   it("parses JSONC with comments, trailing commas, and unknown Mintlify fields", async () => {
     const config = await Effect.runPromise(parseConfigSource(SAMPLE_CONFIG, "docs.jsonc"))
@@ -344,6 +362,79 @@ describe("site compilation, navigation, TOC, and search", () => {
     const results = searchDocs(site.searchIndex, "installation vite")
     assert.ok(results.length > 0)
     assert.equal(results[0]?.href, "/guides/install")
+  })
+
+  it("never lifts a hidden version into the main navigation", async () => {
+    const files = {
+      "v3/index.md": "---\ntitle: Beta Page\n---\n\nUnreleased text.\n",
+      "v2/index.md": "---\ntitle: Stable Page\n---\n\nReleased text.\n"
+    }
+    const build = (versions: ReadonlyArray<object>) =>
+      Effect.runPromise(
+        buildSite({
+          configSource: JSON.stringify({ name: "Docs", navigation: { versions } }),
+          files
+        })
+      )
+    const get = async (site: Awaited<ReturnType<typeof build>>, pathname: string) => {
+      const request = new Request(`https://docs.example.com${pathname}`)
+      const response = await Effect.runPromise(handleHolocronRequest(site, request))
+      return response.text()
+    }
+
+    for (const extra of [{ hidden: true }, { hidden: true, default: true }]) {
+      const site = await build([versionEntry("v3", extra), versionEntry("v2")])
+      assert.deepEqual(
+        site.config.navigation.anchors.map((a) => a.anchor),
+        ["v2"]
+      )
+      assert.deepEqual(
+        site.searchIndex.map((e) => e.slug),
+        ["v2/index"]
+      )
+      for (const pathname of ["/llms.txt", "/llms-full.txt", "/sitemap.xml"]) {
+        const body = await get(site, pathname)
+        assert.ok(body.includes("/v2"), pathname)
+        assert.equal(body.includes("/v3"), false, pathname)
+      }
+      assert.equal((await get(site, "/llms-full.txt")).includes("Unreleased"), false)
+    }
+
+    const allHidden = await build([versionEntry("v3", { hidden: true })])
+    assert.deepEqual(allHidden.navigation, [])
+    assert.deepEqual(allHidden.config.navigation.anchors, [])
+  })
+
+  it("never falls back to a hidden tab", async () => {
+    const internal = {
+      tab: "Internal",
+      hidden: true,
+      groups: [{ group: "Internal", pages: ["plan"] }]
+    }
+    const guides = { tab: "Guides", groups: [{ group: "Guides", pages: ["index"] }] }
+    const sidebar = async (site: Awaited<ReturnType<typeof buildTabs>>, pathname: string) => {
+      const { html } = await Effect.runPromise(renderHolocronHtml(site, pathname))
+      return [...html.matchAll(/<nav[^>]*hc-sidenav.*?<\/nav>/gs)].join("")
+    }
+
+    const site = await buildTabs([internal, guides])
+    assert.equal(getActiveTab(site.navigation, "/missing").tab, "Guides")
+    assert.equal(getActiveTab(site.navigation, "/plan").tab, "Internal")
+    const nav = await sidebar(site, "/missing")
+    assert.ok(nav.includes("Home"))
+    assert.equal(nav.includes("Secret Plan"), false)
+
+    const onlyHidden = await buildTabs([internal])
+    assert.deepEqual(getActiveTab(onlyHidden.navigation, "/missing"), { tab: "", groups: [] })
+    assert.equal(getActiveTab(onlyHidden.navigation, "/plan").tab, "Internal")
+    assert.equal((await sidebar(onlyHidden, "/missing")).includes("Secret Plan"), false)
+
+    // A page in both a hidden and a visible tab shows the visible one.
+    const shared = await buildTabs([
+      { ...internal, groups: [{ group: "Internal", pages: ["plan", "index"] }] },
+      guides
+    ])
+    assert.equal(getActiveTab(shared.navigation, "/").tab, "Guides")
   })
 
   it("enforces strict mode when enabled", async () => {

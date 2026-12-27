@@ -20,6 +20,7 @@ import {
   NavTab,
   NavVersionItem,
   collectAllPages,
+  collectVisiblePages,
   isVisibleNavPage,
   normalizePathname,
   slugToHref
@@ -359,6 +360,24 @@ export const buildSite = (input: BuildSiteInput): Effect.Effect<HolocronSite, Co
       }
       for (const group of tab.groups) {
         walkGroupForSearch(group)
+      }
+    }
+    // Pages only reachable through a hidden version or dropdown (or a hidden tab
+    // or group inside one) are not standalone pages, so keep them out as well.
+    const switcherSlugs = new Set<string>()
+    const visibleSwitcherSlugs = new Set<string>()
+    for (const { hidden, navigation: nav } of [...versions, ...dropdowns]) {
+      const tabs = nav?.tabs ?? []
+      for (const page of collectAllPages(tabs)) {
+        switcherSlugs.add(page.slug)
+      }
+      for (const page of hidden === true ? [] : collectVisiblePages(tabs)) {
+        visibleSwitcherSlugs.add(page.slug)
+      }
+    }
+    for (const slug of switcherSlugs) {
+      if (!visibleSwitcherSlugs.has(slug)) {
+        hiddenNavSlugs.add(slug)
       }
     }
     for (const compiled of Object.values(pagesBySlug)) {

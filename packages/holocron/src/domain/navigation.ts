@@ -243,19 +243,21 @@ const groupsContainHref = (groups: ReadonlyArray<NavGroup>, href: string): boole
 }
 
 /**
- * Find the active tab for a pathname. Falls back to the first tab if none
- * contains the pathname directly.
+ * Find the active tab for a pathname, preferring a visible tab when several
+ * contain it. Falls back to the first visible tab if none contains the
+ * pathname directly, or to an empty tab if every tab is hidden.
  *
  * @since 0.1.0
  * @category lookup
  */
 export const getActiveTab = (nav: Navigation, pathname: string): NavTab => {
   const target = normalizePathname(pathname)
-  if (nav.length <= 1) {
-    return nav[0] ?? { tab: "", groups: [] }
-  }
-  const exact = nav.find((tab) => groupsContainHref(tab.groups, target))
-  return exact ?? nav[0] ?? { tab: "", groups: [] }
+  const matches = nav.filter((tab) => groupsContainHref(tab.groups, target))
+  return (
+    matches.find((tab) => tab.hidden !== true) ??
+    matches[0] ??
+    nav.find((tab) => tab.hidden !== true) ?? { tab: "", groups: [] }
+  )
 }
 
 /**
