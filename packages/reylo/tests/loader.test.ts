@@ -4,6 +4,7 @@ import { cpSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { it } from "node:test"
 import { pathToFileURL } from "node:url"
+import { TOOLING_VERSION } from "../src/tooling.ts"
 import { tempProject, workspace } from "./helpers.ts"
 
 it("uses Node resolution for escaped SQL URLs, package exports, and extensionless parents", async () => {
@@ -101,7 +102,9 @@ it("names @chr33s/effected-reylo-tooling when the compiler is not installed", as
     )
 
     assert.notEqual(result.status, 0)
-    assert.match(result.stderr, /npm install -D @chr33s\/effected-reylo-tooling@0\.12\.0/)
+    assert.ok(
+      result.stderr.includes(`npm install -D @chr33s/effected-reylo-tooling@${TOOLING_VERSION}`)
+    )
   } finally {
     await project.cleanup()
   }

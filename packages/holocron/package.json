@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/effected-holocron",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Mintlify-compatible documentation site engine, Markdown islands, editorial UI, SSR server, and Vite plugin built on Effect, effect/ui, and effect/ui/kit",
   "license": "MIT",
   "repository": {
@@ -69,9 +69,9 @@
     "@pierre/highlights": "0.7.0"
   },
   "devDependencies": {
-    "effect": "^4.2.1"
+    "effect": "^4.2.2"
   },
   "peerDependencies": {
-    "effect": "^4.2.1"
+    "effect": "^4.2.2"
   }
 }

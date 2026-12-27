@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/effected-jsonc",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "JSONC (JSON with Comments) for Effect: fault-tolerant scanner, parser, AST, formatter, comment-preserving edits, and Effect Schema codecs.",
   "license": "MIT",
   "repository": {
@@ -32,9 +32,9 @@
     "test": "node --test test/**/*.test.ts"
   },
   "devDependencies": {
-    "effect": "^4.2.1"
+    "effect": "^4.2.2"
   },
   "peerDependencies": {
-    "effect": "^4.2.1"
+    "effect": "^4.2.2"
   }
 }

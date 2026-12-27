@@ -105,8 +105,8 @@ const parseKeywords = (value: string | undefined): ReadonlyArray<string> | undef
  */
 export const normalizeFrontmatter = (
   raw:
-    | Option.Option<Readonly<Record<string, string>>>
-    | Readonly<Record<string, string>>
+    | Option.Option<Readonly<Record<string, string | undefined>>>
+    | Readonly<Record<string, string | undefined>>
     | undefined
 ): PageFrontmatter => {
   const record =

@@ -71,9 +71,9 @@ import {
   toggleWrap,
   unsetAllMarks,
   unsetMark,
+  DirectionSchema,
   unsetWrap
 } from "../domain/edit.ts"
-import { DirectionSchema } from "../domain/edit.ts"
 import type { InputRule } from "../domain/edit.ts"
 import { fromHTML } from "../domain/html.ts"
 import { element, isCollapsed, isElement, isSafeHref } from "../domain/node.ts"

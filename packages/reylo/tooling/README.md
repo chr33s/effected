@@ -5,7 +5,7 @@ Compiler host behind [`@chr33s/effected-reylo`](https://www.npmjs.com/package/@c
 `@chr33s/effected-reylo` depends only on `effect`. Install this package where `.sql` files are compiled (dev, CI, builds, or `register` deployments):
 
 ```sh
-npm install -D @chr33s/effected-reylo-tooling@0.12.1
+npm install -D @chr33s/effected-reylo-tooling@0.12.2
 ```
 
 Import entries from `@chr33s/effected-reylo` (`/register`, `/vite`, `/rolldown`, `/rollup`, `/esbuild`, and the content mapper); they forward here. Installs `@reylosql/engine-<platform>@0.13.0` automatically as an optional dependency. See the [`@chr33s/effected-reylo` README](../README.md) and [SPEC.md](../SPEC.md).

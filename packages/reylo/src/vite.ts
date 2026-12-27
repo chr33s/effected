@@ -180,8 +180,9 @@ export default function reyloEffect(options?: ReyloEffectViteOptions): Plugin & 
         this.error(rejected)
       }
 
-      const watch = this.environment.mode === "dev" || this.meta.watchMode
-      const owner = ownerFor(this.environment, watch && this.environment.mode !== "scan")
+      const mode: string = this.environment.mode
+      const watch = mode === "dev" || this.meta.watchMode
+      const owner = ownerFor(this.environment, watch && mode !== "scan")
 
       let compiled: Compilation
 

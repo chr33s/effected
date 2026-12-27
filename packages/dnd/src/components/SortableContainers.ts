@@ -22,8 +22,12 @@ import {
 import type { MultiContainerOptions, MultiContainerTransition } from "../domain/containers.ts"
 import { isActivePhase } from "../domain/drag.ts"
 import type { Modifier } from "../domain/modifiers.ts"
-import { DragSessionSchema, FeedbackModeSchema, RectSchema } from "../domain/schema.ts"
-import { ContainerSchema } from "../domain/schema.ts"
+import {
+  ContainerSchema,
+  DragSessionSchema,
+  FeedbackModeSchema,
+  RectSchema
+} from "../domain/schema.ts"
 import type { FeedbackMode, Phase, SortableItem } from "../domain/schema.ts"
 import { PointerSensor, matchSensor, multiContainerKeyboardCoordinates } from "../domain/sensors.ts"
 import type { SensorDescriptor } from "../domain/sensors.ts"

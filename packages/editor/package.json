@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/effected-editor",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "A rich text editor built on Effect and effect/ui",
   "license": "MIT",
   "repository": {
@@ -55,9 +55,9 @@
     "test": "node --test test/**/*.test.ts"
   },
   "devDependencies": {
-    "effect": "^4.2.1"
+    "effect": "^4.2.2"
   },
   "peerDependencies": {
-    "effect": "^4.2.1"
+    "effect": "^4.2.2"
   }
 }

@@ -112,11 +112,11 @@ const titleFromSlug = (slug: string): string => {
     .join(" ")
 }
 
-const parserOptions: MarkdownParser.Options = {
+const parserOptions = {
   islands: HolocronBlockIslandSchemas,
   inlineIslands: HolocronInlineIslandSchemas,
   frontmatter: RawPageFrontmatter
-}
+} satisfies MarkdownParser.Options<typeof RawPageFrontmatter>
 
 const collectHighlightedCode = (
   blocks: ReadonlyArray<Markdown.Block>,

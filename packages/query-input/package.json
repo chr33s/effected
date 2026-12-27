@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/effected-query-input",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Structured search input with typed query parsing, built on Effect and effect/ui",
   "license": "MIT",
   "repository": {
@@ -40,9 +40,9 @@
     "test": "node --test test/**/*.test.ts"
   },
   "devDependencies": {
-    "effect": "^4.2.1"
+    "effect": "^4.2.2"
   },
   "peerDependencies": {
-    "effect": "^4.2.1"
+    "effect": "^4.2.2"
   }
 }

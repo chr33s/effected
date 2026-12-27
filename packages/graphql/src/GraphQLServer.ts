@@ -27,9 +27,8 @@
 import { Effect, Predicate } from "effect"
 import type { Layer } from "effect"
 import { Headers } from "effect/http"
-import type { HttpRouter } from "effect/http"
+import type { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { Socket } from "effect/socket"
-import type { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { httpHandler, layerHttp as internalLayerHttp } from "./internal/http.ts"
 import type { HttpOptions } from "./internal/http.ts"
 import {

@@ -8,7 +8,7 @@ AWS Signature Version 4 for Effect's `HttpClient`, ported from [aws4fetch](https
 npm install @chr33s/effected-aws effect
 ```
 
-Requires `effect` (`^4.2.1`) as a peer dependency. Built on `effect/http` and `effect/crypto` (unstable in Effect 4.2).
+Requires `effect` (`^4.2.2`) as a peer dependency. Built on `effect/http` and `effect/crypto` (unstable in Effect 4.2).
 
 ## Usage
 

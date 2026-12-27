@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.2 — 2026-12-27
+
+### Changed
+
+- Updated `effect` and `@effect/*` dependencies to `^4.2.2`.
+
 ## 0.12.1 — 2026-12-26
 
 ### Added
