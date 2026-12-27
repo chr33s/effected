@@ -148,10 +148,13 @@ export function removeChildrenOf(
   if (collapsedIds.length === 0) {
     return items
   }
+  // One pass for all the ids: a row is hidden when its parent is collapsed or hidden.
   const hidden = new Set<string>()
-  for (const id of collapsedIds) {
-    for (const childId of getDescendantIds(items, id)) {
-      hidden.add(childId)
+  const closed = new Set<string>(collapsedIds)
+  for (const item of items) {
+    if (item.parentId !== null && closed.has(item.parentId)) {
+      hidden.add(item.id)
+      closed.add(item.id)
     }
   }
   return items.filter((item) => !hidden.has(item.id))

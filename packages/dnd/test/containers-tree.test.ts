@@ -293,4 +293,40 @@ describe("hierarchical tree engine", () => {
       ["collapsed-parent", "nested", "first"]
     )
   })
+
+  it("hides the rows under nested, sibling and unknown collapsed ids", () => {
+    const flat = flattenTree([
+      {
+        id: "a",
+        label: "A",
+        children: [{ id: "a1", label: "A1", children: [{ id: "a11", label: "A11", children: [] }] }]
+      },
+      { id: "b", label: "B", children: [{ id: "b1", label: "B1", children: [] }] }
+    ])
+    const ids = (collapsed: ReadonlyArray<string>) =>
+      removeChildrenOf(flat, collapsed).map((i) => i.id)
+    assert.deepEqual(ids(["a1"]), ["a", "a1", "b", "b1"])
+    assert.deepEqual(ids(["a1", "a"]), ["a", "b", "b1"])
+    assert.deepEqual(ids(["a", "b", "missing"]), ["a", "b"])
+  })
+
+  it("collapses a long chain of collapsed rows in linear time", () => {
+    const chain = Array.from({ length: 20_000 }, (_, i) => ({
+      id: `n${i}`,
+      label: "",
+      parentId: i === 0 ? null : `n${i - 1}`,
+      depth: i,
+      collapsed: true
+    }))
+    const started = performance.now()
+    const visible = removeChildrenOf(
+      chain,
+      chain.map((item) => item.id)
+    )
+    assert.deepEqual(
+      visible.map((i) => i.id),
+      ["n0"]
+    )
+    assert.ok(performance.now() - started < 1000)
+  })
 })
