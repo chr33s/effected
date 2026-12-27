@@ -1,6 +1,6 @@
 import { Option, Predicate } from "effect"
 import { format, isEOL } from "./format.ts"
-import { findNodeAtLocation, parseTreeWithErrors } from "./parser.ts"
+import { findNodeAtLocation, MAX_DEPTH, parseTreeWithErrors } from "./parser.ts"
 import { createScanner } from "./scanner.ts"
 import type {
   Edit,
@@ -19,21 +19,17 @@ export const applyEdits = (text: string, edits: ReadonlyArray<Edit>): string => 
     }
     return diff
   })
-  let result = text
-  let lastModifiedOffset = text.length
-  for (let i = sortedEdits.length - 1; i >= 0; i--) {
-    const e = sortedEdits[i]
-    if (e === undefined) {
-      continue
-    }
-    if (e.offset + e.length <= lastModifiedOffset) {
-      result = result.slice(0, e.offset) + e.content + result.slice(e.offset + e.length)
-    } else {
+  const parts: Array<string> = []
+  let end = 0
+  for (const e of sortedEdits) {
+    if (e.offset < end || e.offset + e.length > text.length) {
       throw new Error("Overlapping edit")
     }
-    lastModifiedOffset = e.offset
+    parts.push(text.slice(end, e.offset), e.content)
+    end = e.offset + e.length
   }
-  return result
+  parts.push(text.slice(end))
+  return parts.join("")
 }
 
 const withFormatting = (
@@ -64,11 +60,11 @@ const withFormatting = (
     if (formatEdit === undefined) {
       continue
     }
-    newText = applyEdits(newText, [formatEdit])
     begin = Math.min(begin, formatEdit.offset)
     end = Math.max(end, formatEdit.offset + formatEdit.length)
     end += formatEdit.content.length - formatEdit.length
   }
+  newText = applyEdits(newText, edits)
 
   const editLength = text.length - (newText.length - end) - begin
   return [{ offset: begin, length: editLength, content: newText.slice(begin, end) }]
@@ -208,7 +204,12 @@ export const modify = (
   value: unknown,
   options: ModificationOptions = {}
 ): ReadonlyArray<Edit> => {
-  const { root } = parseTreeWithErrors(text, { allowTrailingComma: true })
+  const { root, errors } = parseTreeWithErrors(text, { allowTrailingComma: true })
+
+  // The tree shows containers below the depth limit as empty, so nothing can be edited inside them
+  if (path.length > MAX_DEPTH && errors.some((e) => e.error === "NestingTooDeep")) {
+    return []
+  }
 
   if (path.length === 0) {
     if (value === undefined) {

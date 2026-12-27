@@ -84,3 +84,14 @@ if (Option.isSome(root)) {
   // Option.some({ type: "number", value: 2, ... })
 }
 ```
+
+## Limits
+
+The defaults keep untrusted documents from overflowing the stack or exhausting memory:
+
+| Option                                | Default                                                         | Beyond it                                                                                    |
+| ------------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `ParseOptions.maxDepth`               | 500 nested arrays and objects                                   | `NestingTooDeep` parse error; the fault-tolerant functions read the deeper value as empty    |
+| `FormattingOptions.maxInsertedLength` | 16,777,216 characters, or 16 times the document if that is more | `format` returns no edits, so `formatDocument`, `update` and `remove` leave text unformatted |
+
+`modify`, `update`, `remove` and `getLocation` always use the default `maxDepth`, and do not edit inside a value nested deeper than that.

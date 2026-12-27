@@ -55,6 +55,8 @@ const scanErrorToParseError = (error: ScanError): ParseErrorCode | undefined => 
 
 export const printParseErrorCode = (code: ParseErrorCode): string => code
 
+export const MAX_DEPTH = 500
+
 export const visit = (
   text: string,
   visitor: Visitor,
@@ -68,6 +70,8 @@ export const visit = (
   const disallowComments = options?.disallowComments ?? false
   const allowTrailingComma = options?.allowTrailingComma ?? false
   const allowEmptyContent = options?.allowEmptyContent ?? false
+  const maxDepth = options?.maxDepth ?? MAX_DEPTH
+  let depth = 0
 
   const isSuppressed = (): boolean =>
     suppressedCallbacks.length > 0 && suppressedCallbacks.at(-1) === true
@@ -287,10 +291,40 @@ export const visit = (
     return true
   }
 
+  const skipContents = (): void => {
+    let open = 1
+    while (open > 0 && !isStopped()) {
+      switch (scanner.scan()) {
+        case "OpenBraceToken":
+        case "OpenBracketToken":
+          open += 1
+          break
+        case "CloseBraceToken":
+        case "CloseBracketToken":
+          open -= 1
+          break
+        case "EOF":
+          return
+        default:
+          break
+      }
+    }
+  }
+
+  const enterContainer = (): void => {
+    depth += 1
+    if (depth > maxDepth) {
+      handleError("NestingTooDeep")
+      skipContents()
+    } else {
+      scanNext()
+    }
+  }
+
   const parseObject = (): boolean => {
     const beginResult = onObjectBegin()
     suppressedCallbacks.push(beginResult === false || isSuppressed())
-    scanNext()
+    enterContainer()
 
     let needsComma = false
     while (
@@ -314,6 +348,7 @@ export const visit = (
       needsComma = true
     }
 
+    depth -= 1
     suppressedCallbacks.pop()
     if (scanner.getToken() !== "CloseBraceToken") {
       handleError("CloseBraceExpected", ["CloseBraceToken"], [])
@@ -327,7 +362,7 @@ export const visit = (
   const parseArray = (): boolean => {
     const beginResult = onArrayBegin()
     suppressedCallbacks.push(beginResult === false || isSuppressed())
-    scanNext()
+    enterContainer()
 
     let isFirstElement = true
     let needsComma = false
@@ -366,6 +401,7 @@ export const visit = (
     if (!isFirstElement) {
       jsonPath.pop()
     }
+    depth -= 1
     suppressedCallbacks.pop()
     if (scanner.getToken() !== "CloseBracketToken") {
       handleError("CloseBracketExpected", ["CloseBracketToken"], [])

@@ -12,6 +12,14 @@ const parseError = (text: string, options?: Jsonc.ParseOptions) =>
 const parseTree = (text: string, options?: Jsonc.ParseOptions) =>
   Effect.runSync(Jsonc.parseTree(text, options))
 
+const timed = <A>(run: () => A): { readonly result: A; readonly ms: number } => {
+  const start = performance.now()
+  const result = run()
+  return { result, ms: performance.now() - start }
+}
+
+const spaces: Jsonc.FormattingOptions = { insertSpaces: true, tabSize: 2 }
+
 describe("scanner", () => {
   it("tokenizes punctuation, literals, and comments with line/column info", () => {
     const input = `// header\n{\n  "a": [1, -2.5e+2, true, false, null] /* tail */\n}`
@@ -124,6 +132,30 @@ describe("parse", () => {
     assert.deepEqual(res.value.value, { a: 1, b: 2 })
     assert.equal(res.errors.length, 1)
     assert.equal(res.errors[0]?.error, "CommaExpected")
+  })
+
+  it("reports nesting deeper than maxDepth instead of overflowing the stack", () => {
+    assert.ok(parse("[".repeat(500) + "]".repeat(500)))
+    for (const open of ["[", '{"a":']) {
+      const text = open.repeat(100_000)
+      assert.equal(parseError(text).errors[0]?.error, "NestingTooDeep")
+      assert.equal(Jsonc.parseWithErrors(text).errors[0]?.error, "NestingTooDeep")
+      assert.equal(Jsonc.parseTreeWithErrors(text).errors[0]?.error, "NestingTooDeep")
+      assert.equal(Jsonc.getLocation(text, text.length).path.length, 501)
+    }
+    assert.deepEqual(parse("[[1]]", { maxDepth: 2 }), [[1]])
+    assert.equal(parseError("[[1]]", { maxDepth: 1 }).message, "NestingTooDeep at line 1, column 2")
+  })
+
+  it("reads a value nested too deeply as empty and carries on after it", () => {
+    const { value, errors } = Jsonc.parseWithErrors('{"a": [{"x": [1]}, 2], "b": 3}', {
+      maxDepth: 2
+    })
+    assert.deepEqual(Option.getOrNull(value), { a: [{}, 2], b: 3 })
+    assert.deepEqual(
+      errors.map((e) => e.error),
+      ["NestingTooDeep"]
+    )
   })
 
   it("safely handles __proto__ keys without prototype pollution", () => {
@@ -279,6 +311,23 @@ describe("stripComments and format", () => {
     assert.equal(keptLeading, '\n\n{ "a": 1 }')
   })
 
+  it("formats large minified documents in linear time", () => {
+    const values = Array.from({ length: 200_000 }, () => 1)
+    const { result, ms } = timed(() => Jsonc.formatDocument(JSON.stringify(values), spaces))
+    assert.equal(result, JSON.stringify(values, null, 2))
+    assert.ok(ms < 3000, `took ${ms} ms`)
+  })
+
+  it("leaves a document unformatted when indenting it would insert too much", () => {
+    const deep = "[".repeat(30_000)
+    const { result, ms } = timed(() => Jsonc.formatDocument(deep))
+    assert.equal(result === deep, true)
+    assert.ok(ms < 3000, `took ${ms} ms`)
+
+    assert.equal(Jsonc.formatDocument("[1]", { ...spaces, maxInsertedLength: 4 }), "[\n  1\n]")
+    assert.equal(Jsonc.formatDocument("[1]", { ...spaces, maxInsertedLength: 3 }), "[1]")
+  })
+
   it("does not insert a final newline mid-document when formatting a sub-range", () => {
     const input = `{\n  "a":1,\n  "b":2\n}`
     const aStart = input.indexOf('"a"')
@@ -374,6 +423,33 @@ describe("modify and applyEdits", () => {
       Jsonc.modify(input, ["b"], () => {}),
       []
     )
+  })
+
+  it("edits large minified documents with formatting in linear time", () => {
+    const a = Array.from({ length: 200_000 }, () => 1)
+    const { result, ms } = timed(() =>
+      Jsonc.update(JSON.stringify({ a }), ["id"], 7, { formattingOptions: spaces })
+    )
+    assert.equal(result, JSON.stringify({ a, id: 7 }, null, 2))
+    assert.ok(ms < 3000, `took ${ms} ms`)
+  })
+
+  it("edits around a value nested too deeply without changing it", () => {
+    const deep = "[".repeat(10_000) + "]".repeat(10_000)
+    const text = `{"a":${deep},"b":1}`
+    assert.equal(Jsonc.update(text, ["b"], 2) === `{"a":${deep},"b":2}`, true)
+    assert.equal(Jsonc.update(text, ["c"], 3) === `{"a":${deep},"b":1,"c": 3}`, true)
+    const inside = ["a", ...Array.from({ length: 600 }, () => 0)]
+    assert.deepEqual(Jsonc.modify(text, inside, 1), [])
+  })
+
+  it("applies edits at the same offset in order", () => {
+    const edits = [
+      { offset: 1, length: 1, content: "X" },
+      { offset: 1, length: 0, content: "1" },
+      { offset: 1, length: 0, content: "2" }
+    ]
+    assert.equal(Jsonc.applyEdits("abc", edits), "a12Xc")
   })
 
   it("fails with EditError on overlapping edits via applyEditsEffect", () => {

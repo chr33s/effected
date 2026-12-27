@@ -51,7 +51,8 @@ export const ParseErrorCodeSchema = Schema.Literals([
   "UnexpectedEndOfNumber",
   "InvalidUnicode",
   "InvalidEscapeCharacter",
-  "InvalidCharacter"
+  "InvalidCharacter",
+  "NestingTooDeep"
 ])
 
 export type ParseErrorCode = typeof ParseErrorCodeSchema.Type
@@ -78,6 +79,11 @@ export interface ParseOptions {
   readonly disallowComments?: boolean
   readonly allowTrailingComma?: boolean
   readonly allowEmptyContent?: boolean
+  /**
+   * Deepest nesting of arrays and objects to read. A deeper one is reported as `NestingTooDeep` and
+   * read as empty. Parsing recurses, so a much higher limit can overflow the stack. Default 500.
+   */
+  readonly maxDepth?: number
 }
 
 export type NodeType = "object" | "array" | "property" | "string" | "number" | "boolean" | "null"
@@ -122,6 +128,12 @@ export interface FormattingOptions {
   readonly eol?: string
   readonly keepLines?: boolean
   readonly insertFinalNewline?: boolean
+  /**
+   * Most characters that formatting may insert. A document that needs more is left as it is, since
+   * indentation grows with the square of the nesting depth. Default 16,777,216, or 16 times the
+   * length of the document if that is more.
+   */
+  readonly maxInsertedLength?: number
 }
 
 export interface ModificationOptions {

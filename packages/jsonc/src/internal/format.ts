@@ -73,6 +73,9 @@ const computeIndentLevel = (content: string, options: FormattingOptions): number
   return Math.floor(nChars / tabSize)
 }
 
+const MAX_INSERTED_LENGTH = 16 * 1024 * 1024
+const MAX_INSERTED_RATIO = 16
+
 const repeat = (s: string, count: number): string => (count > 0 ? s.repeat(count) : "")
 
 export const format = (
@@ -122,8 +125,7 @@ export const format = (
     if (numberLineBreaks > 1) {
       return repeat(eol, numberLineBreaks) + repeat(indentValue, initialIndentLevel + indentLevel)
     }
-    const amountOfSpaces = indentValue.length * (initialIndentLevel + indentLevel)
-    return eol + repeat(indentValue, initialIndentLevel + indentLevel).slice(0, amountOfSpaces)
+    return eol + repeat(indentValue, initialIndentLevel + indentLevel)
   }
 
   const scanNext = (): SyntaxKind => {
@@ -143,6 +145,10 @@ export const format = (
   }
 
   const editOperations: Array<Edit> = []
+  const maxInsertedLength =
+    options.maxInsertedLength ??
+    Math.max(MAX_INSERTED_LENGTH, documentText.length * MAX_INSERTED_RATIO)
+  let insertedLength = 0
 
   const addEdit = (text: string, startOffset: number, endOffset: number): void => {
     if (
@@ -155,6 +161,7 @@ export const format = (
         length: endOffset - startOffset,
         content: text
       })
+      insertedLength += text.length
     }
   }
 
@@ -171,7 +178,7 @@ export const format = (
   }
   numberLineBreaks = 0
 
-  while (firstToken !== "EOF") {
+  while (firstToken !== "EOF" && insertedLength <= maxInsertedLength) {
     let firstTokenEnd = scanner.getTokenOffset() + scanner.getTokenLength() + formatTextStart
     let secondToken = scanNext()
     let replaceContent = ""
@@ -300,5 +307,5 @@ export const format = (
     numberLineBreaks = 0
   }
 
-  return editOperations
+  return insertedLength > maxInsertedLength ? [] : editOperations
 }
