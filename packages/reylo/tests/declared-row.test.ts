@@ -26,9 +26,13 @@ async function rows(project: Project, sql = QUERY) {
 
   const fields = (name: string) => {
     const body =
-      emitted.code.match(
-        new RegExp(`export const ${name} = Schema\\.Struct\\(\\{ (.*) \\}\\);`)
-      )?.[1] ?? ""
+      emitted.code
+        .match(
+          new RegExp(
+            `export const ${name} = /\\* @__PURE__ \\*/ Schema\\.Struct\\(\\{ (.*) \\}\\);`
+          )
+        )?.[1]
+        ?.replaceAll("/* @__PURE__ */ ", "") ?? ""
 
     return Object.fromEntries(body.split(/, (?=\w+: )/).map((field) => field.split(": ")))
   }

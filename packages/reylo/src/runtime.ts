@@ -16,6 +16,7 @@ export {
   type QueryDescriptor,
   type QueryError,
   type ReadRetryPolicy,
+  type SchemaSource,
   type SqlQuery
 } from "./query.ts"
 
@@ -50,3 +51,5 @@ export {
 } from "./storage.ts"
 
 export type { StatementProgram, StatementPart, ExpressionGroup } from "./statement-program.ts"
+
+export { FRESH_QUERY_MYSQL, FRESH_QUERY_POSTGRES } from "./fingerprint.ts"

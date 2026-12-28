@@ -153,7 +153,10 @@ describe("codegen and schema mapping", () => {
     assert.deepEqual(contract.value.order, ["id", "id"])
 
     const rendered = render("test.sql", contract.value)
-    assert.match(rendered, /export const Input = Schema\.Struct\(\{ id: Integer \}\);/u)
+    assert.match(
+      rendered,
+      /export const Input = \/\* @__PURE__ \*\/ Schema\.Struct\(\{ id: Integer \}\);/u
+    )
 
     const optionalContract = contractOf(
       "select",
@@ -315,7 +318,7 @@ describe("runtime and origins", () => {
     assert.equal(emitted.ok, true)
     assert.match(
       emitted.code,
-      /export const DeclaredRow = Schema\.Struct\(\{ src: Schema\.NullOr\(Integer\), dst: Schema\.NullOr\(Integer\) \}\);/u
+      /export const DeclaredRow = \/\* @__PURE__ \*\/ Schema\.Struct\(\{ src: \/\* @__PURE__ \*\/ Schema\.NullOr\(Integer\), dst: \/\* @__PURE__ \*\/ Schema\.NullOr\(Integer\) \}\);/u
     )
   })
 

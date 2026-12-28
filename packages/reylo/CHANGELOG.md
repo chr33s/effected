@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.1 — 2026-12-28
+
+### Performance
+
+- Deduplicated PostgreSQL and MySQL `fresh.query` catalog fingerprint strings via shared `FRESH_QUERY_POSTGRES` and `FRESH_QUERY_MYSQL` exports from `@chr33s/effected-reylo/runtime`.
+- Annotated emitted `Input`, `Row`, `DeclaredRow`, declarations, and `makeQuery` calls with `/* @__PURE__ */` so bundlers can tree-shake unused exports.
+- Precomputed `isSingleRead` at build time and emitted it on the query descriptor, avoiding SQL re-lexing on cold start.
+- Replaced `Effect.fn` in `makeQuery` with `Effect.fnUntraced` and `Effect.withSpan(..., { captureStackTrace: false })` (and `Stream.withSpan(..., { captureStackTrace: false })`), eliminating startup and per-query `new Error()` stack captures while preserving tracing spans.
+- Deferred schema and codec construction in `makeQuery` until first execution via lazy `SchemaSource` thunks, avoiding eager `Schema.Struct` / encoder / decoder construction at import time and for codecs immediately replaced with `.withCodecs(...)`.
+
 ## 0.13.0 — 2026-12-27
 
 ### Security

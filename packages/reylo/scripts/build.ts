@@ -139,7 +139,8 @@ declarations(
     "cardinality.ts",
     "migrate.ts",
     "split-sql.ts",
-    "sql-tokens.ts"
+    "sql-tokens.ts",
+    "fingerprint.ts"
   ],
   join(absWorkingDir, "dist")
 )

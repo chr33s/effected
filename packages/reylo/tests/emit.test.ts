@@ -200,7 +200,10 @@ describe("emission", () => {
     assert.equal(third.ok, true)
     assert.match(third.code, /cardinality: "maybeOne"/)
     assert.doesNotMatch(third.code, /extra:/)
-    assert.match(third.code, /export const Row = Schema\.Struct\(\{ name: Text \}\)/)
+    assert.match(
+      third.code,
+      /export const Row = \/\* @__PURE__ \*\/ Schema\.Struct\(\{ name: Text \}\)/
+    )
   })
 
   it("types queries from schema files without a second schema authority", async () => {

@@ -24,8 +24,7 @@ import type {
   StatementValue as DriverValue,
   StatementRecord as DriverRecord
 } from "./statement-program.ts"
-import { splitSql } from "./split-sql.ts"
-import { sqlTokens } from "./sql-tokens.ts"
+import { isSingleRead, splitSql } from "./split-sql.ts"
 
 export type Cardinality = "many" | "maybeOne" | "one" | "none"
 
@@ -326,6 +325,9 @@ export type FreshCatalog = {
   readonly rows: ReadonlyArray<ReadonlyArray<string>>
 }
 
+/** A schema or a thunk that constructs it lazily on first query execution. */
+export type SchemaSource<S extends Schema.Top> = S | (() => S)
+
 export type QueryDescriptor<
   ISchema extends Schema.Top,
   RSchema extends Schema.Top,
@@ -342,12 +344,14 @@ export type QueryDescriptor<
   readonly cardinality: C
   /** Parameter names in the order `sql` binds them. */
   readonly order: ReadonlyArray<string>
-  readonly input: ISchema
-  readonly row: RSchema
+  readonly input: SchemaSource<ISchema>
+  readonly row: SchemaSource<RSchema>
   /** Catalog rows the analysis depended on. Checked only when drift checks are enabled. */
   readonly fresh?: FreshCatalog
   /** Placeholder style for `stream`. Omitted descriptors are SQLite (`?`). */
   readonly dialect?: "sqlite" | "postgres" | "mysql"
+  /** Whether `sql` is a single read statement, precomputed at build time. */
+  readonly isSingleRead?: boolean
   /** `number` when the schemas expect INTEGER as a JS number (D1, Durable Objects). */
   readonly integers?: "number"
   /** `false` runs reads once, leaving retries to the caller. */
@@ -357,7 +361,7 @@ export type QueryDescriptor<
   /** Checked statement parts expanded from tagged expression lists at run time. */
   readonly program?: StatementProgram
   /** Original generated storage contract, retained across codec replacements. */
-  readonly inputContract?: Schema.Top
+  readonly inputContract?: SchemaSource<Schema.Top>
   /** @internal Set by `withCache`: replaces the ambient `QueryCache`. */
   readonly cache?: QueryCacheStore | false
 }
@@ -366,6 +370,25 @@ const isRetryable = (error: SqlError) => error.reason.isRetryable === true
 
 const cacheIds = new WeakMap<Schema.Top | SqlClient.SqlClient, number>()
 let nextCacheId = 1
+
+const resolvedSchemas = new WeakMap<() => Schema.Top, Schema.Top>()
+
+function resolveSchema<S extends Schema.Top>(source: SchemaSource<S>): S {
+  if (Schema.isSchema(source)) {
+    return source
+  }
+
+  const cached = resolvedSchemas.get(source)
+
+  if (cached !== undefined) {
+    return cached as S
+  }
+
+  const built = source()
+  resolvedSchemas.set(source, built)
+
+  return built
+}
 
 /** Each call reads `SqlClient` from the caller, so it joins the caller's transaction. */
 export function makeQuery<
@@ -382,38 +405,53 @@ export function makeQuery<
   ISchema["EncodingServices"],
   RSchema["DecodingServices"]
 > {
-  const encode = Schema.encodeEffect(descriptor.input)
-
   const dialect = descriptor.dialect ?? "sqlite"
 
   if (descriptor.program !== undefined && dialect !== "postgres" && dialect !== "sqlite") {
     throw new Error("Repeated expressions require the Postgres or SQLite dialect")
   }
 
-  const compile =
-    descriptor.program === undefined
-      ? undefined
-      : statementCompiler(descriptor.program, dialect === "sqlite" ? "sqlite" : "postgres")
-
-  const inputContract = descriptor.inputContract ?? descriptor.input
-
-  // A replacement input codec still has to produce the generated storage shape before expansion.
-  const validate =
-    compile === undefined ? undefined : Schema.decodeUnknownEffect(Schema.toEncoded(inputContract))
-
-  const decodeRow = renaming(Schema.decodeUnknownEffect(descriptor.row), descriptor.rowNames)
   const cardinality = descriptor.cardinality
-  const inputKey = cacheId(descriptor.input)
-  const rowKey = cacheId(descriptor.row)
-  // A single read is safe to page and to retry. Writes run once.
-  const read = isSingleRead(descriptor.sql, descriptor.dialect)
   // Number-integer schemas read what the driver returns without SafeIntegers.
   const safe = descriptor.integers !== "number"
   const retryReads = descriptor.retryReads !== false
+  const inputContract = descriptor.inputContract ?? descriptor.input
 
-  const prepare = Effect.fnUntraced(function* (input: ISchema["Type"]) {
-    const encoded = yield* encode(input)
-    const checked = validate === undefined ? encoded : yield* validate(encoded)
+  const buildCompiled = () => {
+    const inputSchema = resolveSchema(descriptor.input)
+    const rowSchema = resolveSchema(descriptor.row)
+    const compile =
+      descriptor.program === undefined
+        ? undefined
+        : statementCompiler(descriptor.program, dialect === "sqlite" ? "sqlite" : "postgres")
+
+    // A replacement input codec still has to produce the generated storage shape before expansion.
+    const validate =
+      compile === undefined
+        ? undefined
+        : Schema.decodeUnknownEffect(Schema.toEncoded(resolveSchema(inputContract)))
+
+    return {
+      encode: Schema.encodeEffect(inputSchema),
+      compile,
+      validate,
+      decodeRow: renaming(Schema.decodeUnknownEffect(rowSchema), descriptor.rowNames),
+      inputKey: cacheId(inputSchema),
+      rowKey: cacheId(rowSchema),
+      // A single read is safe to page and to retry. Writes run once.
+      read: descriptor.isSingleRead ?? isSingleRead(descriptor.sql, descriptor.dialect)
+    }
+  }
+
+  let compiled: ReturnType<typeof buildCompiled> | undefined
+  const getCompiled = () => (compiled ??= buildCompiled())
+
+  const prepare = Effect.fnUntraced(function* (
+    state: ReturnType<typeof buildCompiled>,
+    input: ISchema["Type"]
+  ) {
+    const encoded = yield* state.encode(input)
+    const checked = state.validate === undefined ? encoded : yield* state.validate(encoded)
 
     if (!Predicate.isReadonlyObject(checked)) {
       return yield* Effect.die(
@@ -422,10 +460,10 @@ export function makeQuery<
     }
 
     const prepared =
-      compile === undefined
+      state.compile === undefined
         ? { text: descriptor.sql, parameters: descriptor.order.map((name) => checked[name]) }
         : isParameterRecord(checked)
-          ? compile(checked)
+          ? state.compile(checked)
           : yield* Effect.die(new Error("Encoded query input must contain only driver values"))
 
     if (!prepared.parameters.every(isDriverValue)) {
@@ -436,34 +474,45 @@ export function makeQuery<
     return { text: prepared.text, parameters: prepared.parameters }
   })
 
-  const run = Effect.fn(descriptor.name)(function* (input: ISchema["Type"]) {
-    const { text, parameters } = yield* prepare(input)
+  const execute = Effect.fnUntraced(function* (input: ISchema["Type"]) {
+    const state = getCompiled()
+    const { text, parameters } = yield* prepare(state, input)
 
     const sql = yield* SqlClient.SqlClient
-    const execute = attempt(sql, read && retryReads, safe, () => driverRows(sql, text, parameters))
+    const runStatement = attempt(sql, state.read && retryReads, safe, () =>
+      driverRows(sql, text, parameters)
+    )
 
     const cache = descriptor.cache === undefined ? yield* QueryCache : descriptor.cache || undefined
 
     // A cache must never suppress a write or cross a transaction's snapshot boundary.
-    if (cache === undefined || !read || (yield* inTransaction(sql))) {
-      return yield* decodeFor(cardinality, yield* execute, decodeRow, descriptor.identity)
+    if (cache === undefined || !state.read || (yield* inTransaction(sql))) {
+      return yield* decodeFor(
+        cardinality,
+        yield* runStatement,
+        state.decodeRow,
+        descriptor.identity
+      )
     }
 
     const key = cacheKey(
       `${descriptor.contractHash}\0${text}`,
       cacheId(sql),
-      inputKey,
-      rowKey,
+      state.inputKey,
+      state.rowKey,
       descriptor.fresh,
       parameters
     )
 
-    const rows = yield* cache.get(key, execute)
+    const rows = yield* cache.get(key, runStatement)
 
     // Cache driver values, then decode a copy for each caller. Arbitrary codec outputs
     // (including classes with private fields) cannot be cloned without losing behavior.
-    return yield* decodeFor(cardinality, copyRows(rows), decodeRow, descriptor.identity)
+    return yield* decodeFor(cardinality, copyRows(rows), state.decodeRow, descriptor.identity)
   })
+
+  const run = (input: ISchema["Type"]) =>
+    Effect.withSpan(execute(input), descriptor.name, { captureStackTrace: false })
 
   const pages = (input: ISchema["Type"], options?: { readonly pageSize?: number }) =>
     paged(input, options?.pageSize, "pages")
@@ -473,42 +522,45 @@ export function makeQuery<
 
   /** Rows of a statement that is not a pageable `many` read, decoded by its cardinality. */
   const once = Effect.fnUntraced(function* (
+    state: ReturnType<typeof buildCompiled>,
     sql: SqlClient.SqlClient,
     text: string,
     parameters: ReadonlyArray<DriverValue>,
-    retry = read && retryReads
+    retry = state.read && retryReads
   ) {
     const rows = yield* attempt(sql, retry, safe, () => driverRows(sql, text, parameters))
 
     return Stream.fromIterable(
-      yield* decodeStreamRows(cardinality, rows, decodeRow, descriptor.identity)
+      yield* decodeStreamRows(cardinality, rows, state.decodeRow, descriptor.identity)
     )
   })
 
   const cursor = (input: ISchema["Type"]) =>
     Stream.unwrap(
       Effect.gen(function* () {
-        const { text, parameters } = yield* prepare(input)
+        const state = getCompiled()
+        const { text, parameters } = yield* prepare(state, input)
         const sql = yield* SqlClient.SqlClient
 
         if (cardinality !== "many") {
-          return yield* once(sql, text, parameters, false)
+          return yield* once(state, sql, text, parameters, false)
         }
 
         return driverRows(sql, text, parameters).stream.pipe(
-          Stream.mapEffect(decodeRow),
+          Stream.mapEffect(state.decodeRow),
           Stream.provideService(SqlClient.SafeIntegers, safe)
         )
       })
-    ).pipe(Stream.withSpan(`${descriptor.name}.cursor`))
+    ).pipe(Stream.withSpan(`${descriptor.name}.cursor`, { captureStackTrace: false }))
 
   const paged = (input: ISchema["Type"], size: number | undefined, span: string) =>
     Stream.unwrap(
       Effect.gen(function* () {
-        const { text, parameters } = yield* prepare(input)
+        const state = getCompiled()
+        const { text, parameters } = yield* prepare(state, input)
         const sql = yield* SqlClient.SqlClient
 
-        if (cardinality === "many" && read) {
+        if (cardinality === "many" && state.read) {
           const chunkSize = yield* pageSize(size, span === "stream" ? "chunkSize" : "pageSize")
           const paged = pageSql(text, parameters.length, descriptor.dialect)
 
@@ -519,7 +571,7 @@ export function makeQuery<
               )
 
               const count = rows.length
-              const decoded = yield* decodeMany(rows, decodeRow)
+              const decoded = yield* decodeMany(rows, state.decodeRow)
               const next = count < chunkSize ? Option.none<number>() : Option.some(offset + count)
 
               return [decoded, next] as const
@@ -527,9 +579,9 @@ export function makeQuery<
           )
         }
 
-        return yield* once(sql, text, parameters)
+        return yield* once(state, sql, text, parameters)
       })
-    ).pipe(Stream.withSpan(`${descriptor.name}.${span}`))
+    ).pipe(Stream.withSpan(`${descriptor.name}.${span}`, { captureStackTrace: false }))
 
   return Object.assign(run, {
     pages,
@@ -549,13 +601,14 @@ export function makeQuery<
           dialect: descriptor.dialect,
           integers: descriptor.integers,
           prepare: Effect.gen(function* () {
-            const { text, parameters } = yield* prepare(input)
+            const state = getCompiled()
+            const { text, parameters } = yield* prepare(state, input)
             const sql = yield* SqlClient.SqlClient
 
             return {
               statement: driverRows(sql, text, parameters),
               decode: (rows: DriverRows) =>
-                decodeFor(cardinality, rows, decodeRow, descriptor.identity)
+                decodeFor(cardinality, rows, state.decodeRow, descriptor.identity)
             }
           })
         }
@@ -794,44 +847,6 @@ function pageSql(
   }
 
   return `select * from (${body}) as _reylo_page limit ? offset ?`
-}
-
-/** Conservatively exclude writes, including data-modifying CTEs, from repeated execution. */
-function isSingleRead(
-  sql: string,
-  dialect: QueryDescriptor<Schema.Top, Schema.Top, Cardinality>["dialect"]
-): boolean {
-  const tokens = [...sqlTokens(sql, dialect)]
-  const firstWord = tokens.find((token) => token.kind === "word")?.text.toLowerCase() ?? ""
-
-  if (!["select", "with", "values"].includes(firstWord)) {
-    return false
-  }
-
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i]
-
-    if (token?.kind !== "word") {
-      continue
-    }
-
-    const word = token.text.toLowerCase()
-
-    if (["insert", "update", "delete", "merge", "into"].includes(word)) {
-      return false
-    }
-
-    // `REPLACE(...)` is a scalar string function; `REPLACE INTO` / `OR REPLACE` is a write.
-    if (word === "replace") {
-      const next = tokens[i + 1]
-
-      if (!(next?.kind === "symbol" && next.text === "(")) {
-        return false
-      }
-    }
-  }
-
-  return splitSql(sql, dialect).length === 1
 }
 
 function cardinalityFailure(expected: Cardinality, received: number, identity: string) {

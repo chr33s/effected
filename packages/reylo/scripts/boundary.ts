@@ -14,7 +14,8 @@ export const NEUTRAL = [
   "cardinality.ts",
   "statement-program.ts",
   "split-sql.ts",
-  "sql-tokens.ts"
+  "sql-tokens.ts",
+  "fingerprint.ts"
 ] as const
 
 /** Neutral too, and may also import the D1 adapter. */

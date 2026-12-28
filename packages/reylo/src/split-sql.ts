@@ -120,3 +120,38 @@ export function splitSql(sql: string, dialect: SqlDialect = "sqlite"): Array<str
 
   return statements
 }
+
+/** Conservatively exclude writes, including data-modifying CTEs, from repeated execution. */
+export function isSingleRead(sql: string, dialect: SqlDialect | undefined = "sqlite"): boolean {
+  const tokens = [...sqlTokens(sql, dialect)]
+  const firstWord = tokens.find((token) => token.kind === "word")?.text.toLowerCase() ?? ""
+
+  if (!["select", "with", "values"].includes(firstWord)) {
+    return false
+  }
+
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]
+
+    if (token?.kind !== "word") {
+      continue
+    }
+
+    const word = token.text.toLowerCase()
+
+    if (["insert", "update", "delete", "merge", "into"].includes(word)) {
+      return false
+    }
+
+    // `REPLACE(...)` is a scalar string function; `REPLACE INTO` / `OR REPLACE` is a write.
+    if (word === "replace") {
+      const next = tokens[i + 1]
+
+      if (!(next?.kind === "symbol" && next.text === "(")) {
+        return false
+      }
+    }
+  }
+
+  return splitSql(sql, dialect).length === 1
+}

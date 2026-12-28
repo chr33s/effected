@@ -5,10 +5,19 @@ import type { ResolvedProject, Session } from "./analysis.ts"
 import { analysisWithBases } from "./reylo.ts"
 import type { Analysis, EngineType, Lexed } from "./reylo.ts"
 import type { Cardinality } from "./query.ts"
+import { FRESH_QUERY_MYSQL, FRESH_QUERY_POSTGRES } from "./fingerprint.ts"
 import { applyCast, emitContext, schemaOf } from "./map.ts"
 import type { SqlDialect } from "./map.ts"
-import { printField, printFields, printSchema, schemaBindings } from "./schema-ir.ts"
+import {
+  printField,
+  printFields,
+  printPureFields,
+  printPureSchema,
+  printSchema,
+  schemaBindings
+} from "./schema-ir.ts"
 import type { SchemaIR } from "./schema-ir.ts"
+import { isSingleRead } from "./split-sql.ts"
 import type { StatementProgram } from "./statement-program.ts"
 
 /** This target's emission version. It is part of the contract hash, not a cache key. */
@@ -78,6 +87,10 @@ export function hashedField(
 
 export function printDeclaration(declaration: Declaration): string {
   return `const ${declaration.identifier} = ${printSchema(declaration.schema)};`
+}
+
+function printPureDeclaration(declaration: Declaration): string {
+  return `const ${declaration.identifier} = ${printPureSchema(declaration.schema)};`
 }
 
 /** The `.reylo.yaml` settings that shape a contract. */
@@ -381,15 +394,25 @@ export function contractOf(
 export function render(path: string, contract: Contract): string {
   const name = basename(path).replace(/\.sql$/i, "") || "query"
 
+  const freshBinding =
+    contract.fresh === undefined
+      ? undefined
+      : contract.fresh.query === FRESH_QUERY_POSTGRES
+        ? "FRESH_QUERY_POSTGRES"
+        : contract.fresh.query === FRESH_QUERY_MYSQL
+          ? "FRESH_QUERY_MYSQL"
+          : undefined
+
   const bindings = [
-    ...new Set(
-      [
+    ...new Set([
+      ...(freshBinding === undefined ? [] : [freshBinding]),
+      ...[
         ...(contract.declarations ?? []),
         ...contract.input,
         ...contract.row,
         ...contract.declared
       ].flatMap((entry) => schemaBindings(entry.schema))
-    )
+    ])
   ].sort()
 
   const imported = ["makeQuery", ...bindings].join(", ")
@@ -403,12 +426,12 @@ export function render(path: string, contract: Contract): string {
     `import { Schema } from "effect";`,
     `import { ${imported} } from "@chr33s/effected-reylo/runtime";`,
     ``,
-    ...(contract.declarations ?? []).map(printDeclaration),
-    `export const Input = Schema.Struct({ ${printFields(contract.input)} });`,
-    `export const Row = Schema.Struct({ ${printFields(contract.row)} });`,
-    `export const DeclaredRow = Schema.Struct({ ${printFields(contract.declared)} });`,
+    ...(contract.declarations ?? []).map(printPureDeclaration),
+    `export const Input = /* @__PURE__ */ Schema.Struct({ ${printPureFields(contract.input)} });`,
+    `export const Row = /* @__PURE__ */ Schema.Struct({ ${printPureFields(contract.row)} });`,
+    `export const DeclaredRow = /* @__PURE__ */ Schema.Struct({ ${printPureFields(contract.declared)} });`,
     ``,
-    `export default makeQuery({`,
+    `export default /* @__PURE__ */ makeQuery({`,
     `  name: ${JSON.stringify(name)},`,
     `  identity: ${JSON.stringify(contract.identity)},`,
     `  sql: ${JSON.stringify(contract.sql)},`,
@@ -417,8 +440,9 @@ export function render(path: string, contract: Contract): string {
     `  cardinality: ${JSON.stringify(contract.cardinality)},`,
     `  order: ${JSON.stringify(contract.order)},`,
     `  dialect: ${JSON.stringify(contract.dialect)},`,
-    `  input: Input,`,
-    `  row: Row,`
+    `  isSingleRead: ${JSON.stringify(isSingleRead(contract.sql, contract.dialect))},`,
+    `  input: () => Schema.Struct({ ${printFields(contract.input)} }),`,
+    `  row: () => Schema.Struct({ ${printFields(contract.row)} }),`
   ]
 
   if (contract.program !== undefined) {
@@ -426,7 +450,11 @@ export function render(path: string, contract: Contract): string {
   }
 
   if (contract.fresh !== undefined) {
-    lines.push(`  fresh: ${JSON.stringify(contract.fresh)},`)
+    lines.push(
+      freshBinding !== undefined
+        ? `  fresh: { query: ${freshBinding}, rows: ${JSON.stringify(contract.fresh.rows)} },`
+        : `  fresh: ${JSON.stringify(contract.fresh)},`
+    )
   }
 
   if (contract.integers !== undefined) {

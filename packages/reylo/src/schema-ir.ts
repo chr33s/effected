@@ -95,6 +95,38 @@ export function printField(field: SchemaFieldIR): string {
   return field.optional === true ? `Schema.optionalKey(${printed})` : printed
 }
 
+/** TypeScript for the schema with `/* @__PURE__ *\/` on every call so bundlers can tree-shake unused exports. */
+export const printPureSchema: (schema: SchemaIR) => string = SchemaIR.$match({
+  Codec: ({ name }) => name,
+  Schema: ({ name }) => `Schema.${name}`,
+  Ref: ({ identifier }) => identifier,
+  Literal: ({ value }) => `/* @__PURE__ */ Schema.Literal(${JSON.stringify(value)})`,
+  Literals: ({ values }) =>
+    `/* @__PURE__ */ Schema.Literals([${values.map((value) => JSON.stringify(value)).join(", ")}])`,
+  NullOr: ({ item }) => `/* @__PURE__ */ Schema.NullOr(${printPureSchema(item)})`,
+  Array: ({ item }) => `/* @__PURE__ */ Schema.Array(${printPureSchema(item)})`,
+  Tuple: ({ items }) => `/* @__PURE__ */ Schema.Tuple([${items.map(printPureSchema).join(", ")}])`,
+  Struct: ({ fields }) =>
+    fields.length === 0
+      ? "/* @__PURE__ */ Schema.Struct({})"
+      : `/* @__PURE__ */ Schema.Struct({ ${printPureFields(fields)} })`,
+  Union: ({ members }) =>
+    `/* @__PURE__ */ Schema.Union([${members.map(printPureSchema).join(", ")}])`,
+  Json: ({ item }) => `/* @__PURE__ */ Json(${printPureSchema(item)})`
+})
+
+/** `name: schema` pairs with `/* @__PURE__ *\/` call annotations. */
+export function printPureFields(fields: ReadonlyArray<SchemaFieldIR>): string {
+  return fields.map((field) => `${schemaIdent(field.name)}: ${printPureField(field)}`).join(", ")
+}
+
+/** The field's schema with `/* @__PURE__ *\/` call annotations. */
+export function printPureField(field: SchemaFieldIR): string {
+  const printed = printPureSchema(field.schema)
+
+  return field.optional === true ? `/* @__PURE__ */ Schema.optionalKey(${printed})` : printed
+}
+
 const none = (): Array<string> => []
 
 /** Runtime codecs the schema names, in the order they appear (repeats kept). */

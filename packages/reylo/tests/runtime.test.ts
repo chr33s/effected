@@ -567,7 +567,10 @@ describe("runtime", () => {
     writeFileSync(path, sqlText)
     const emitted = await emitModule(path, sqlText)
     assert.match(emitted.code, /cardinality: "one"/)
-    assert.match(emitted.code, /Row = Schema\.Struct\(\{ id: Integer, name: Text \}\)/)
+    assert.match(
+      emitted.code,
+      /Row = \/\* @__PURE__ \*\/ Schema\.Struct\(\{ id: Integer, name: Text \}\)/
+    )
 
     const insert = await loadQuery(project.dir, emitted.code, "insert_person.js")
 
