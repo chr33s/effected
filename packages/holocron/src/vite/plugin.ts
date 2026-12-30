@@ -418,8 +418,9 @@ export const holocron = (options?: HolocronVitePluginOptions): HolocronVitePlugi
           `const container = document.getElementById("app")`,
           `const stateEl = document.getElementById("state")`,
           `const state = stateEl && stateEl.textContent ? JSON.parse(stateEl.textContent) : {}`,
+          `const decodePath = (p) => { try { return decodeURIComponent(p) } catch { return p } }`,
           `if (container) {`,
-          `  const app = HtmlHydrate.hydrate(HolocronApp, { site, initialPathname: normalizePathname(window.location.pathname) }, container, state).pipe(`,
+          `  const app = HtmlHydrate.hydrate(HolocronApp, { site, initialPathname: normalizePathname(decodePath(window.location.pathname)) }, container, state).pipe(`,
           `    Layer.provide(BrowserRouter.layer({ routes: HolocronRoute }))`,
           `  )`,
           `  void Effect.runPromise(Layer.launch(app))`,
@@ -556,7 +557,7 @@ export const holocron = (options?: HolocronVitePluginOptions): HolocronVitePlugi
             const response = await Effect.runPromise(
               handleHolocronRequest(site, request, {
                 stylesheets: options?.stylesheets,
-                clientEntry: `/@id/__x00__${VIRTUAL_CLIENT_ID}`
+                clientEntry: resolveAssetUrl(baseUrl, `@id/__x00__${VIRTUAL_CLIENT_ID}`)
               })
             )
 

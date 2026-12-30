@@ -340,6 +340,20 @@ export const HolocronApp = Html.component({
     if (config.seo.twitterHandle !== undefined) {
       emittedMetaKeys.add("twitter:site")
     }
+    if (
+      Option.isNone(pageOpt) ||
+      pageOpt.value.meta.frontmatter.robots !== undefined ||
+      pageOpt.value.meta.frontmatter.hidden === true
+    ) {
+      emittedMetaKeys.add("robots")
+    }
+    if (
+      Option.isSome(pageOpt) &&
+      pageOpt.value.meta.frontmatter.keywords !== undefined &&
+      pageOpt.value.meta.frontmatter.keywords.length > 0
+    ) {
+      emittedMetaKeys.add("keywords")
+    }
 
     const entries: Array<HtmlHead.Entry> = [
       HtmlHead.lang("en"),

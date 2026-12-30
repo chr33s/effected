@@ -67,20 +67,28 @@ export const interpolateDestination = (
  * @since 0.1.5
  * @category predicates
  */
+const hasAsciiControlChar = (value: string): boolean => {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) {
+      return true
+    }
+  }
+  return false
+}
+
 export const isSafeRedirectDestination = (destination: string, template?: string): boolean => {
-  if (
-    destination.length === 0 ||
-    destination.includes("\r") ||
-    destination.includes("\n") ||
-    destination.includes("\0")
-  ) {
+  if (destination.length === 0 || hasAsciiControlChar(destination)) {
     return false
   }
   const trimmed = destination.trim()
+  if (trimmed.length === 0) {
+    return false
+  }
   if (/^(?:javascript|vbscript|data):/i.test(trimmed)) {
     return false
   }
-  if (trimmed.startsWith("//") || trimmed.startsWith("/\\")) {
+  if (trimmed.startsWith("//") || trimmed.startsWith("/\\") || trimmed.startsWith("\\")) {
     return false
   }
   const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
@@ -139,8 +147,13 @@ export const matchRedirectSource = (
     if (targetSeg === undefined) {
       return Option.none()
     }
-    if (seg.startsWith(":")) {
-      params[seg.slice(1)] = targetSeg
+    if (seg.startsWith(":") && seg.length > 1) {
+      Object.defineProperty(params, seg.slice(1), {
+        value: targetSeg,
+        enumerable: true,
+        writable: true,
+        configurable: true
+      })
       continue
     }
     if (seg !== targetSeg) {

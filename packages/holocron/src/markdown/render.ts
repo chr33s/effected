@@ -530,7 +530,9 @@ export const renderHolocronBlocks = <Msg>(
         content
       )
     }
-    const calloutType = CALLOUT_TAG_TYPES[island.name]
+    const calloutType = Object.hasOwn(CALLOUT_TAG_TYPES, island.name)
+      ? CALLOUT_TAG_TYPES[island.name]
+      : undefined
     if (calloutType !== undefined) {
       return calloutView(h, { type: calloutType, title: attrs["title"] }, content)
     }

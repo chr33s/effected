@@ -45,12 +45,14 @@ export const normalizePathname = (pathname: string): string => {
  * @internal
  */
 export const resolveRelativeHref = (href: string, currentPathname?: string): string => {
+  const trimmed = href.trim()
   if (
     currentPathname === undefined ||
-    href.length === 0 ||
-    href.startsWith("/") ||
-    href.startsWith("#") ||
-    isExternalHref(href)
+    trimmed.length === 0 ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("\\") ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
   ) {
     return href
   }
@@ -102,7 +104,8 @@ export const isWithinBasePath = (pathname: string, basePath: string): boolean =>
  *
  * @internal
  */
-export const isExternalHref = (href: string): boolean => /^(https?:|mailto:|tel:)/i.test(href)
+export const isExternalHref = (href: string): boolean =>
+  /^(?:https?:|mailto:|tel:|\/\/)/i.test(href.trim())
 
 /**
  * Parse a string/boolean attribute value into a boolean.

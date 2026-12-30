@@ -826,7 +826,13 @@ export const normalizeConfig = (raw: unknown): Effect.Effect<HolocronConfig, Con
     const socials: Record<string, string> = {}
     if (isRecord(rawFooter["socials"])) {
       for (const [k, v] of Object.entries(rawFooter["socials"])) {
-        if (typeof v === "string" && v.length > 0) {
+        if (
+          k !== "__proto__" &&
+          k !== "constructor" &&
+          k !== "prototype" &&
+          typeof v === "string" &&
+          v.length > 0
+        ) {
           socials[k] = v
         }
       }
@@ -897,7 +903,13 @@ export const normalizeConfig = (raw: unknown): Effect.Effect<HolocronConfig, Con
     const metatags: Record<string, string> = {}
     if (isRecord(rawSeo["metatags"])) {
       for (const [k, v] of Object.entries(rawSeo["metatags"])) {
-        if (typeof v === "string" && v.length > 0) {
+        if (
+          k !== "__proto__" &&
+          k !== "constructor" &&
+          k !== "prototype" &&
+          typeof v === "string" &&
+          v.length > 0
+        ) {
           metatags[k] = v
         }
       }

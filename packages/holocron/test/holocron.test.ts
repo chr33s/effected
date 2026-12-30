@@ -6,6 +6,7 @@ import { describe, it } from "node:test"
 import { Effect, Exit, Layer, Option, Schema } from "effect"
 import type { Scope } from "effect"
 import { Router } from "effect/ui"
+import { MarkdownParser } from "effect/ui/html"
 import type { HtmlHead } from "effect/ui/html"
 import { HtmlLocator, HtmlPlay, TestMediaQueries } from "effect/ui/html/testing"
 import { Locator, TestHost } from "effect/ui/testing"
@@ -16,11 +17,13 @@ import {
   buildTocTree,
   findPage,
   findPageByHref,
+  generateLlmsFullTxt,
   getActiveTab,
   getBreadcrumbs,
   getPrevNextPages,
   handleHolocronRequest,
   isHolocronPath,
+  isSafeRedirectDestination,
   parseCodeMeta,
   parseConfigSource,
   renderHolocronHtml,
@@ -1322,5 +1325,88 @@ Second paragraph with :Tooltip[two]{tip="Tip two"}.
     const hugeRange = parseCodeMeta('title="app\'s config" {1-1000000000}')
     assert.equal(hugeRange.title, "app's config")
     assert.equal(hugeRange.highlightLines.size, 0)
+  })
+
+  it("blocks scheme/backslash link & redirect tricks, guards prototype keys, deduplicates robots/keywords meta, and checks code meta boundaries", async () => {
+    // Redirect safety: backslash prefix, ASCII control chars, whitespace-only
+    assert.equal(isSafeRedirectDestination(String.raw`\\evil.com`), false)
+    assert.equal(isSafeRedirectDestination("/\t/evil.com"), false)
+    assert.equal(isSafeRedirectDestination("   "), false)
+    assert.equal(
+      Option.isNone(
+        resolveRedirect([{ source: "/go/*", destination: ":splat" }], String.raw`/go/\evil.com`)
+      ),
+      true
+    )
+
+    // Code meta boundaries and malformed ranges
+    assert.equal(parseCodeMeta('subtitle="ignored"').title, undefined)
+    assert.deepEqual([...parseCodeMeta("{1-3-5,7}").highlightLines], [7])
+
+    // Prototype-keyed missing slug in generateLlmsFullTxt and config socials/metatags
+    const site = await Effect.runPromise(
+      buildSite({
+        configSource: JSON.stringify({
+          name: "API Docs",
+          navigation: [{ group: "Methods", pages: ["toString", "guides/links"] }],
+          seo: {
+            metatags: {
+              robots: "index, follow",
+              keywords: "default"
+            }
+          }
+        }),
+        files: {
+          "guides/links.md": `---
+title: Links
+robots: noindex
+keywords: custom, docs
+---
+
+:::Card{title="Bad" href="javascript:alert(1)"}
+Unsafe scheme card.
+:::
+
+[proto](//evil.example/path)
+`
+        }
+      })
+    )
+
+    const full = generateLlmsFullTxt(site.config, site.navigation, {
+      "guides/links": site.pagesBySlug["guides/links"]?.raw ?? ""
+    })
+    assert.ok(full.includes("# ToString"))
+
+    const { html } = await Effect.runPromise(renderHolocronHtml(site, "/guides/links"))
+    // javascript: must be rejected to "#", not turned into relative "alert(1)"
+    assert.equal(html.includes('href="alert(1)"'), false)
+    assert.ok(html.includes('href="#"'))
+    // Protocol-relative external link gets external target/rel
+    assert.ok(html.includes('href="//evil.example/path"'))
+    assert.ok(html.includes('rel="noopener noreferrer"'))
+    // robots & keywords meta tags should not duplicate config metatags
+    assert.equal(html.match(/name="robots"/g)?.length, 1)
+    assert.ok(html.includes('name="robots" content="noindex"'))
+    assert.equal(html.match(/name="keywords"/g)?.length, 1)
+    assert.ok(html.includes('name="keywords" content="custom, docs"'))
+
+    // Manually parsed Island named "toString" must not crash callout dispatch
+    const { document: toStringDoc } = MarkdownParser.parseMarkdownLenient(":::toString\nhi\n:::", {
+      islands: { toString: Schema.Struct({}) }
+    })
+    const existingLinks = site.pagesBySlug["guides/links"]
+    assert.ok(existingLinks !== undefined)
+    const siteWithToStringIsland = {
+      ...site,
+      pagesBySlug: {
+        ...site.pagesBySlug,
+        "guides/links": { ...existingLinks, document: toStringDoc }
+      }
+    }
+    const rendered = await Effect.runPromise(
+      renderHolocronHtml(siteWithToStringIsland, "/guides/links")
+    )
+    assert.ok(rendered.html.includes("hc-island"))
   })
 })

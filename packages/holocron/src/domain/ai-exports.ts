@@ -163,7 +163,9 @@ export const generateLlmsFullTxt = (
     sections.push(`> ${config.description}`)
   }
   for (const page of pages) {
-    const raw = rawSourcesBySlug[page.slug] ?? ""
+    const raw = Object.hasOwn(rawSourcesBySlug, page.slug)
+      ? (rawSourcesBySlug[page.slug] ?? "")
+      : ""
     sections.push(`<!-- source: ${page.href} -->\n\n${formatPageMarkdown(page, raw).trim()}`)
   }
   return `${sections.join("\n\n---\n\n")}\n`

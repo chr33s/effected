@@ -47,7 +47,7 @@ export const parseCodeMeta = (meta: string | undefined): ParsedCodeMeta => {
   }
 
   let title: string | undefined
-  const titleMatch = /(?:title|filename)=(["'])((?:(?!\1).)+)\1/.exec(meta)
+  const titleMatch = /(?:^|\s)(?:title|filename)=(["'])((?:(?!\1).)+)\1/.exec(meta)
   if (titleMatch?.[2] !== undefined) {
     title = titleMatch[2]
   }
@@ -57,7 +57,11 @@ export const parseCodeMeta = (meta: string | undefined): ParsedCodeMeta => {
     for (const part of rangeMatch[1].split(",")) {
       const trimmed = part.trim()
       if (trimmed.includes("-")) {
-        const [startRaw, endRaw] = trimmed.split("-")
+        const bounds = trimmed.split("-")
+        if (bounds.length !== 2) {
+          continue
+        }
+        const [startRaw, endRaw] = bounds
         const start = Number(startRaw)
         const end = Number(endRaw)
         if (
@@ -91,7 +95,7 @@ export const parseCodeMeta = (meta: string | undefined): ParsedCodeMeta => {
 
   if (title === undefined) {
     const stripped = meta
-      .replaceAll(/(?:title|filename)=(["'])(?:(?!\1).)+\1/g, "")
+      .replaceAll(/(?:^|\s)(?:title|filename)=(["'])(?:(?!\1).)+\1/g, " ")
       .replaceAll(/\{[0-9,\s-]+\}/g, "")
       .replaceAll(/\b(showLineNumbers|lines|lineNumbers|expandable|wrap)\b/g, "")
       .trim()
