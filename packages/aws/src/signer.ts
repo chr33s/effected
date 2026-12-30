@@ -16,8 +16,15 @@ import {
 import { Digest, Mac, SecureRandom } from "effect/crypto"
 import type { CryptoError } from "effect/crypto"
 import { Hex } from "effect/encoding"
-import { Headers, HttpClient, HttpClientRequest, Url, UrlParams } from "effect/http"
-import type { HttpBody, HttpClientError, HttpClientResponse } from "effect/http"
+import {
+  Headers,
+  HttpClient,
+  HttpClientRequest,
+  HttpClientResponse,
+  Url,
+  UrlParams
+} from "effect/http"
+import type { HttpBody, HttpClientError } from "effect/http"
 import {
   UNSIGNED_PAYLOAD,
   canonicalHeaders,
@@ -122,8 +129,8 @@ const bodyBytes: (body: HttpBody.HttpBody) => Uint8Array | undefined =
     Match.orElse(() => undefined)
   )
 
-const parseUrl = (url: string, params: UrlParams.UrlParams) => {
-  const parsed = Url.make(url, params, undefined)
+const parseUrl = (url: string, params: UrlParams.UrlParams, hash?: string) => {
+  const parsed = Url.make(url, params, hash)
   return Result.isSuccess(parsed)
     ? Effect.succeed(parsed.success)
     : Effect.fail(
@@ -149,11 +156,11 @@ export const make = Effect.fnUntraced(function* (
       Effect.mapError(cryptoFailed)
     )
 
-  /** Keyed by `date/region/service`. Concurrent misses for one key share a single derivation. */
+  /** Keyed by `date\0region\0service`. Concurrent misses for one key share a single derivation. */
   const keys = yield* Cache.make({
     capacity: KEY_CACHE_CAPACITY,
     lookup: Effect.fnUntraced(function* (scope: string) {
-      const [date = "", region = "", service = ""] = scope.split("/")
+      const [date = "", region = "", service = ""] = scope.split("\0")
       const secret = encoder.encode("AWS4" + Redacted.value(credentials.secretAccessKey))
       const kDate = yield* hmac(secret, date)
       const kRegion = yield* hmac(kDate, region)
@@ -188,6 +195,9 @@ export const make = Effect.fnUntraced(function* (
     const credential = `${credentials.accessKeyId}/${scope}`
 
     let headers = Headers.remove(request.headers, "host")
+    if (!signQuery) {
+      headers = Headers.remove(headers, "authorization")
+    }
     if (service === "s3" && !signQuery && !Headers.has(headers, "x-amz-content-sha256")) {
       headers = Headers.set(headers, "x-amz-content-sha256", UNSIGNED_PAYLOAD)
     }
@@ -209,6 +219,7 @@ export const make = Effect.fnUntraced(function* (
     }
 
     if (signQuery) {
+      params = UrlParams.remove(params, "X-Amz-Signature")
       params = UrlParams.set(params, "X-Amz-Algorithm", "AWS4-HMAC-SHA256")
       params = UrlParams.set(params, "X-Amz-Date", datetime)
       if (options.expires !== undefined) {
@@ -224,11 +235,17 @@ export const make = Effect.fnUntraced(function* (
       credentials.sessionToken !== undefined && Redacted.value(credentials.sessionToken) !== ""
         ? credentials.sessionToken
         : undefined
-    if (token !== undefined && !appendSessionToken) {
-      if (signQuery) {
-        params = UrlParams.set(params, "X-Amz-Security-Token", token)
+    if (token !== undefined) {
+      if (!appendSessionToken) {
+        if (signQuery) {
+          params = UrlParams.set(params, "X-Amz-Security-Token", token)
+        } else {
+          headers = Headers.set(headers, "x-amz-security-token", Redacted.value(token))
+        }
+      } else if (signQuery) {
+        params = UrlParams.remove(params, "X-Amz-Security-Token")
       } else {
-        headers = Headers.set(headers, "x-amz-security-token", Redacted.value(token))
+        headers = Headers.remove(headers, "x-amz-security-token")
       }
     }
 
@@ -257,7 +274,7 @@ export const make = Effect.fnUntraced(function* (
       scope,
       yield* digest.digestHex(Digest.sha256, encoder.encode(canonicalRequest))
     ].join("\n")
-    const key = yield* Cache.get(keys, `${date}/${region}/${service}`)
+    const key = yield* Cache.get(keys, `${date}\0${region}\0${service}`)
     const signature = Hex.encode(
       yield* mac.sign(key, encoder.encode(stringToSign)).pipe(Effect.mapError(cryptoFailed))
     )
@@ -304,7 +321,7 @@ export const make = Effect.fnUntraced(function* (
     options: Omit<SignOptions, "signQuery"> = {}
   ) {
     const signed = yield* sign(request, { ...options, signQuery: true })
-    return yield* parseUrl(signed.url, signed.urlParams)
+    return yield* parseUrl(signed.url, signed.urlParams, Option.getOrUndefined(signed.hash))
   })
 
   return { sign, presign } satisfies Signer
@@ -382,6 +399,18 @@ const isRetryableStatus = (status: number) => status === 429 || status >= 500
 const isReplayable = (body: HttpBody.HttpBody) =>
   Predicate.isTagged(body, "FormData") || bodyBytes(body) !== undefined
 
+const cancelBody = (response: HttpClientResponse.HttpClientResponse): Effect.Effect<void> => {
+  const web = HttpClientResponse.toWeb(response)
+  if (Option.isNone(web)) {
+    return Effect.void
+  }
+  const { body } = web.value
+  if (body === null) {
+    return Effect.void
+  }
+  return Effect.promise(() => body.cancel().catch(() => undefined))
+}
+
 const retryResponses = <E, R>(
   send: Effect.Effect<HttpClientResponse.HttpClientResponse, E, R>,
   retries: number
@@ -390,8 +419,9 @@ const retryResponses = <E, R>(
     send.pipe(
       Effect.filterOrElse(
         (response) => n >= retries || !isRetryableStatus(response.status),
-        () =>
-          Random.next.pipe(
+        (response) =>
+          cancelBody(response).pipe(
+            Effect.andThen(Random.next),
             Effect.flatMap((r) => Effect.sleep(Duration.millis(r * 50 * 2 ** n))),
             Effect.andThen(attempt(n + 1))
           )
@@ -427,10 +457,11 @@ export const signedClient = (
           const sent =
             retries > 0 && isReplayable(request.body) ? retryResponses(send, retries) : send
           return Effect.flatMap(Effect.service(Headers.CurrentRedactedNames), (names) =>
-            Effect.provideService(sent, Headers.CurrentRedactedNames, [
-              ...names,
-              "x-amz-security-token"
-            ])
+            Effect.provideService(
+              sent,
+              Headers.CurrentRedactedNames,
+              names.includes("x-amz-security-token") ? names : [...names, "x-amz-security-token"]
+            )
           )
         }),
       base.preprocess

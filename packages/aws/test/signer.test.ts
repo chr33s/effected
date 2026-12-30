@@ -451,4 +451,90 @@ describe("signedClient", () => {
     assert.ok(sent)
     assert.match(header(sent, "authorization") ?? "", /SignedHeaders=host;x-amz-date;x-amz-meta-a,/)
   })
+
+  it("cancels discarded response bodies when retrying", async () => {
+    let cancelled = 0
+    const fake = HttpClient.make((request) =>
+      Effect.sync(() => {
+        if (cancelled === 0) {
+          const stream = new ReadableStream({
+            cancel() {
+              cancelled += 1
+            }
+          })
+          return HttpClientResponse.fromWeb(request, new Response(stream, { status: 503 }))
+        }
+        return HttpClientResponse.fromWeb(request, new Response("ok", { status: 200 }))
+      })
+    )
+    const status = await Effect.runPromise(
+      Effect.gen(function* () {
+        const client = yield* signedClient({ retries: 2 })
+        const response = yield* client.get("https://sqs.us-east-1.amazonaws.com/")
+        return response.status
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.succeed(HttpClient.HttpClient, fake),
+            AwsSigner.layer(key, { region: "us-east-1" })
+          )
+        )
+      )
+    )
+    assert.equal(status, 200)
+    assert.equal(cancelled, 1)
+  })
+})
+
+describe("code review regressions", () => {
+  it("preserves literal plus signs in S3 paths instead of turning them into spaces", async () => {
+    const literalPlus = await Effect.runPromise(
+      signer(key).sign(HttpClientRequest.get("https://b.s3.us-east-1.amazonaws.com/a+b"), at)
+    )
+    const encodedPlus = await Effect.runPromise(
+      signer(key).sign(HttpClientRequest.get("https://b.s3.us-east-1.amazonaws.com/a%2Bb"), at)
+    )
+    const space = await Effect.runPromise(
+      signer(key).sign(HttpClientRequest.get("https://b.s3.us-east-1.amazonaws.com/a%20b"), at)
+    )
+    assert.equal(header(literalPlus, "authorization"), header(encodedPlus, "authorization"))
+    assert.notEqual(header(literalPlus, "authorization"), header(space, "authorization"))
+  })
+
+  it("does not corrupt bucket names ending in dualstack and recognizes bare s3-accelerate", () => {
+    assert.deepEqual(guess("https://mydualstack.s3.us-east-1.amazonaws.com/"), ["s3", "us-east-1"])
+    assert.deepEqual(guess("https://s3-accelerate.amazonaws.com/"), ["s3", "us-east-1"])
+    assert.deepEqual(guess("https://s3-accelerate.dualstack.amazonaws.com/"), ["s3", "us-east-1"])
+  })
+
+  it("strips prior authorization and query signatures when re-signing", async () => {
+    const s = signer({ ...key, sessionToken: Redacted.make("tok") })
+    const base = HttpClientRequest.get("https://sqs.us-east-1.amazonaws.com/")
+    const once = await Effect.runPromise(s.sign(base, { ...at, allHeaders: true }))
+    const twice = await Effect.runPromise(s.sign(once, { ...at, allHeaders: true }))
+    assert.equal(header(twice, "authorization"), header(once, "authorization"))
+    assert.doesNotMatch(header(twice, "authorization") ?? "", /SignedHeaders=[^,]*authorization/)
+
+    const onceQuery = await Effect.runPromise(s.sign(base, { ...at, signQuery: true }))
+    const twiceQuery = await Effect.runPromise(s.sign(onceQuery, { ...at, signQuery: true }))
+    assert.deepEqual([...twiceQuery.urlParams], [...onceQuery.urlParams])
+
+    const onceAppended = await Effect.runPromise(
+      s.sign(base, { ...at, appendSessionToken: true, allHeaders: true })
+    )
+    const twiceAppended = await Effect.runPromise(
+      s.sign(onceAppended, { ...at, appendSessionToken: true, allHeaders: true })
+    )
+    assert.equal(header(twiceAppended, "authorization"), header(onceAppended, "authorization"))
+  })
+
+  it("preserves URL fragments in presign", async () => {
+    const url = await Effect.runPromise(
+      signer(key).presign(
+        HttpClientRequest.get("https://b.s3.us-east-1.amazonaws.com/doc.pdf#page=2"),
+        at
+      )
+    )
+    assert.equal(url.hash, "#page=2")
+  })
 })

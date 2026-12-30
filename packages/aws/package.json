@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/effected-aws",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "AWS Signature Version 4 for Effect's HttpClient: sign and presign requests, or wrap a client that signs every request. An Effect port of aws4fetch.",
   "license": "MIT",
   "repository": {

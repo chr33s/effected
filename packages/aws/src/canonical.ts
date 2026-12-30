@@ -57,14 +57,14 @@ export const guessServiceRegion = (
   }
 
   const m = hostname
-    .replace("dualstack.", "")
-    .match(/([^.]{1,63})\.(?:([^.]{0,63})\.)?amazonaws\.com(?:\.cn)?$/)
+    .replace(/(?:^|\.)dualstack\./, (match) => (match.startsWith(".") ? "." : ""))
+    .match(/([^.]{1,63})\.(?:([^.]{1,63})\.)?amazonaws\.com(?:\.cn)?$/)
   let service = m?.[1] ?? ""
   let region = m?.[2]
 
   if (region === "us-gov") {
     region = "us-gov-west-1"
-  } else if (region === "s3" || region === "s3-accelerate") {
+  } else if (region === "s3" || region === "s3-accelerate" || service === "s3-accelerate") {
     region = "us-east-1"
     service = "s3"
   } else if (service === "iot") {
@@ -131,7 +131,7 @@ export const canonicalPath = (url: URL, service: string, singleEncode: boolean):
 
 const decodeS3Path = (pathname: string): string => {
   try {
-    return decodeURIComponent(pathname.replaceAll("+", " "))
+    return decodeURIComponent(pathname)
   } catch {
     return pathname
   }
@@ -160,4 +160,4 @@ export const canonicalHeaders = (
 
 /** `20150830T123600Z` */
 export const formatDatetime = (now: DateTime.Utc): string =>
-  DateTime.formatIso(now).replaceAll(/[:-]|\.\d{3}/g, "")
+  DateTime.formatIso(now).replaceAll(/[:-]|\.\d+/g, "")
