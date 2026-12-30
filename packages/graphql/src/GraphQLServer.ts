@@ -273,7 +273,7 @@ export const toWebHandler = <E>(
   const websocketOptions = Predicate.isObject(options?.websocket) ? options.websocket : undefined
   return {
     handler: async (request) => {
-      if (upgrade === undefined || !isUpgrade(request)) {
+      if (options?.websocket === false || upgrade === undefined || !isUpgrade(request)) {
         return app.handle(request)
       }
       const rejected = rejectOrigin(request, websocketOptions)
@@ -283,7 +283,9 @@ export const toWebHandler = <E>(
       const service = await app.server
       const { response, socket } = await upgrade(request)
       const connection = Socket.fromWebSocket(
-        Effect.acquireRelease(Effect.succeed(socket), (ws) => Effect.sync(() => ws.close(1001))),
+        Effect.acquireRelease(Effect.succeed(socket), (ws) =>
+          Effect.ignore(Effect.try(() => ws.close(1001)))
+        ),
         { disableReconnects: true }
       )
       app.runtime.runFork(

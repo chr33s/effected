@@ -137,9 +137,26 @@ describe("WebSocket limits", () => {
     try {
       assert.equal(await status("https://evil.example"), 403)
       assert.equal(await status("http://localhost.evil.example"), 403)
+      assert.equal(await status("foo://localhost"), 403)
       assert.equal(pairs.length, 0)
       assert.equal(await status("http://localhost"), 200)
       assert.equal(await status("https://app.example"), 200)
+    } finally {
+      await dispose()
+    }
+  })
+
+  it("disables WebSocket upgrades when websocket is false", async () => {
+    const { pairs, upgrade } = fakeUpgrade()
+    const { dispose, handler } = GraphQLServer.toWebHandler(ServerLive, {
+      disableLogger: true,
+      upgradeWebSocket: upgrade,
+      websocket: false
+    })
+    try {
+      const response = await handler(upgradeRequest())
+      assert.equal(pairs.length, 0)
+      assert.equal(response.status, 400)
     } finally {
       await dispose()
     }

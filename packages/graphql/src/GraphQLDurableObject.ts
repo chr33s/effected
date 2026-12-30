@@ -150,7 +150,10 @@ const attachments = (
   let params = { value: undefined as unknown, bytes: 0 }
   const paramBytes = (value: unknown): number => {
     if (params.value !== value) {
-      params = { value, bytes: byteLength(value) + ',"connectionParams":'.length }
+      params = {
+        value,
+        bytes: value === undefined ? 0 : byteLength(value) + ',"connectionParams":'.length
+      }
     }
     return params.bytes
   }
@@ -233,6 +236,9 @@ export const make = <WS extends HibernatableWebSocket, E>(
 
   const closeSocket = (ws: WS, code: number, reason: string) =>
     Effect.suspend(() => {
+      if (closed.has(ws)) {
+        return Effect.void
+      }
       closed.add(ws)
       return Effect.ignore(Effect.try(() => ws.close(code, reason)))
     })
@@ -305,6 +311,8 @@ export const make = <WS extends HibernatableWebSocket, E>(
       }
       if (Option.isNone(saved)) {
         yield* connection.save
+      }
+      if (!state.initialised) {
         yield* Effect.forkIn(initTimeout(connection, options), scope)
       }
       return connection
@@ -337,8 +345,9 @@ export const make = <WS extends HibernatableWebSocket, E>(
     }
   }
 
-  const close = (ws: WS, code: number, reason: string) =>
-    runtime.runPromise(forget(ws)).then(() => {
+  const close = (ws: WS, code: number, reason: string) => {
+    closed.add(ws)
+    return runtime.runPromise(forget(ws)).then(() => {
       try {
         // Reciprocate the close; codes such as 1005 cannot be sent back.
         ws.close(code >= 3000 || code === 1000 ? code : 1000, reason)
@@ -346,6 +355,7 @@ export const make = <WS extends HibernatableWebSocket, E>(
         // The socket is already closed.
       }
     })
+  }
 
   return {
     fetch: async (request) => {
@@ -363,7 +373,13 @@ export const make = <WS extends HibernatableWebSocket, E>(
         await runtime.runPromise(connectionFor(ws, Headers.fromInput(request.headers)))
       } catch {
         // Do not leave an accepted socket without a connection.
-        ws.close(1011, "Internal error")
+        closed.add(ws)
+        await runtime.runPromise(forget(ws)).catch(() => undefined)
+        try {
+          ws.close(1011, "Internal error")
+        } catch {
+          // The socket is already closed.
+        }
         return new globalThis.Response(null, { status: 500 })
       }
       const init = {

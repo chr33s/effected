@@ -152,7 +152,17 @@ const splitNullable = (ast: SchemaAST.AST): Nullable => {
   if (SchemaAST.isSuspend(ast)) {
     return splitNullable(ast.thunk())
   }
+  if (SchemaAST.isUnknown(ast) || SchemaAST.isAny(ast)) {
+    return { members: [ast], nullable: true, acceptsNull: true }
+  }
   if (!SchemaAST.isUnion(ast)) {
+    const encoded = encodedNode(ast)
+    if (encoded !== ast) {
+      const inner = splitNullable(encoded)
+      if (inner.nullable) {
+        return inner
+      }
+    }
     return { members: [ast], nullable: isNullish(ast), acceptsNull: SchemaAST.isNull(ast) }
   }
   const members: Array<SchemaAST.AST> = []
@@ -164,8 +174,8 @@ const splitNullable = (ast: SchemaAST.AST): Nullable => {
       acceptsNull ||= SchemaAST.isNull(member)
       continue
     }
-    const inner = SchemaAST.isUnion(member) ? splitNullable(member) : undefined
-    if (inner?.nullable === true) {
+    const inner = splitNullable(member)
+    if (inner.nullable) {
       nullable = true
       acceptsNull ||= inner.acceptsNull
       members.push(...inner.members)
@@ -207,7 +217,16 @@ const propertiesOf = (ast: SchemaAST.AST): ReadonlyArray<Property> => {
   return properties
 }
 
-const isOptional = (ast: SchemaAST.AST): boolean => ast.context?.isOptional === true
+const isOptional = (ast: SchemaAST.AST): boolean => {
+  let current: SchemaAST.AST | undefined = ast
+  while (current !== undefined) {
+    if (current.context?.isOptional === true) {
+      return true
+    }
+    current = current.encoding?.at(-1)?.to
+  }
+  return false
+}
 
 const stringLiterals = (types: ReadonlyArray<SchemaAST.AST>): ReadonlyArray<string> | undefined => {
   const values: Array<string> = []
@@ -241,7 +260,9 @@ const literalScalar = (literal: SchemaAST.LiteralValue): GraphQLScalarType | und
     return GraphQLString
   }
   if (Predicate.isNumber(literal)) {
-    return Number.isInteger(literal) ? GraphQLInt : GraphQLFloat
+    return Number.isInteger(literal) && literal >= int32.minimum && literal <= int32.maximum
+      ? GraphQLInt
+      : GraphQLFloat
   }
   if (Predicate.isBoolean(literal)) {
     return GraphQLBoolean
@@ -337,6 +358,11 @@ export const build = (
     if (isScalarType(existing)) {
       return existing
     }
+    if (existing !== undefined) {
+      throw new Error(
+        `GraphQLBuilder: the name "${annotation.name}" is used by two different GraphQL types`
+      )
+    }
     const created = new GraphQLScalarType({
       name: annotation.name,
       description: annotation.description,
@@ -361,6 +387,9 @@ export const build = (
     const existing = named.get(name)
     if (isEnumType(existing)) {
       return existing
+    }
+    if (existing !== undefined) {
+      throw new Error(`GraphQLBuilder: the name "${name}" is used by two different GraphQL types`)
     }
     const created = new GraphQLEnumType({
       name,
@@ -408,7 +437,10 @@ export const build = (
     }
     if (SchemaAST.isEnum(node)) {
       const values = node.enums.map(([, value]) => value)
-      return values.every(Predicate.isString) ? literalsType(node, name, values) : GraphQLFloat
+      if (values.every(Predicate.isString)) {
+        return literalsType(node, name, values)
+      }
+      return values.every(Predicate.isNumber) ? GraphQLFloat : json()
     }
     if (SchemaAST.isUnion(node)) {
       const values = stringLiterals(node.types.filter((t) => !isNullish(t)))
@@ -437,11 +469,14 @@ export const build = (
 
   const output = (ast: SchemaAST.AST, where: string, optional = false): GraphQLOutputType => {
     const { members, nullable } = splitNullable(ast)
+    const annotation = scalarAnnotation(ast)
     const [only] = members
     const inner: GraphQLNullableOutputType =
-      members.length === 1 && only !== undefined
-        ? outputNamed(only, where)
-        : (leaf(ast, nameOf(ast, registered), where) ?? unionType(ast, members, where))
+      annotation !== undefined
+        ? scalar(annotation)
+        : members.length === 1 && only !== undefined
+          ? outputNamed(only, where)
+          : (leaf(ast, nameOf(ast, registered), where) ?? unionType(ast, members, where))
     return nullable || optional ? inner : new GraphQLNonNull(inner)
   }
 
@@ -528,6 +563,9 @@ export const build = (
     if (isInterfaceType(existing)) {
       return existing
     }
+    if (existing !== undefined) {
+      throw new Error(`GraphQLBuilder: the name "${name}" is used by two different GraphQL types`)
+    }
     const owners = interfaceTypes.get(name) ?? []
     const created: GraphQLInterfaceType = new GraphQLInterfaceType({
       name,
@@ -600,6 +638,9 @@ export const build = (
     if (isUnionType(existing)) {
       return existing
     }
+    if (existing !== undefined) {
+      throw new Error(`GraphQLBuilder: the name "${name}" is used by two different GraphQL types`)
+    }
     const candidates = members.map((member) => {
       const type = outputNamed(member, where)
       if (!isObjectType(type)) {
@@ -621,9 +662,12 @@ export const build = (
 
   const input = (ast: SchemaAST.AST, where: string, optional = false): GraphQLInputType => {
     const { members, nullable } = splitNullable(ast)
+    const annotation = scalarAnnotation(ast)
     const [only] = members
     let inner: GraphQLNullableInputType
-    if (members.length === 1 && only !== undefined) {
+    if (annotation !== undefined) {
+      inner = scalar(annotation)
+    } else if (members.length === 1 && only !== undefined) {
       inner = inputNamed(only, where)
     } else {
       const leafType = leaf(ast, nameOf(ast, registered), where)

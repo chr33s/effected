@@ -58,10 +58,13 @@ export const render = (options?: Omit<Options, "path">): string => `<!doctype ht
 <script crossorigin="anonymous" integrity="sha384-8NGfVj4CVlqHajlZj+bPJT4thxPMHMJYn7DWK2CvtopLd02E7qsPHazniBYvVjOO" src="https://unpkg.com/graphiql@3.9.0/graphiql.min.js"></script>
 <script>
 const endpoint = ${JSON.stringify(options?.endpoint ?? "/graphql").replaceAll("<", String.raw`\u003c`)}
-async function* fetcher(params) {
+async function* fetcher(params, opts) {
+  const headers = new Headers(opts && opts.headers)
+  headers.set("content-type", "application/json")
+  headers.set("accept", "text/event-stream")
   const response = await fetch(endpoint, {
     method: "POST",
-    headers: { "content-type": "application/json", accept: "text/event-stream" },
+    headers,
     body: JSON.stringify(params)
   })
   if (!(response.headers.get("content-type") || "").includes("text/event-stream")) {
@@ -70,23 +73,27 @@ async function* fetcher(params) {
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
   let buffer = ""
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) return
-    buffer += value
-    let index
-    while ((index = buffer.indexOf("\\n\\n")) !== -1) {
-      const frame = buffer.slice(0, index)
-      buffer = buffer.slice(index + 2)
-      let event = "message"
-      let data = ""
-      for (const line of frame.split("\\n")) {
-        if (line.startsWith("event:")) event = line.slice(6).trim()
-        else if (line.startsWith("data:")) data += line.slice(5).trim()
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return
+      buffer = (buffer + value).replaceAll("\\r\\n", "\\n")
+      let index
+      while ((index = buffer.indexOf("\\n\\n")) !== -1) {
+        const frame = buffer.slice(0, index)
+        buffer = buffer.slice(index + 2)
+        let event = "message"
+        const lines = []
+        for (const line of frame.split("\\n")) {
+          if (line.startsWith("event:")) event = line.slice(6).trim()
+          else if (line.startsWith("data:")) lines.push(line.startsWith("data: ") ? line.slice(6) : line.slice(5))
+        }
+        if (event === "complete") return
+        if (event === "next") yield JSON.parse(lines.join("\\n"))
       }
-      if (event === "complete") return
-      if (event === "next") yield JSON.parse(data)
     }
+  } finally {
+    await reader.cancel().catch(() => {})
   }
 }
 ReactDOM.createRoot(document.getElementById("graphiql")).render(

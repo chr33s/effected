@@ -86,11 +86,23 @@ export const isOriginAllowed = (
   // Parsing `Host` with the origin's protocol drops the default port. The
   // protocols are not compared: a proxy may have terminated TLS.
   const url = parseUrl(origin)
+  if (
+    url === undefined ||
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    url.host === "" ||
+    host === undefined
+  ) {
+    return false
+  }
+  const hostUrl = parseUrl(`${url.protocol}//${host}`)
   return (
-    url !== undefined &&
-    url.host !== "" &&
-    host !== undefined &&
-    parseUrl(`${url.protocol}//${host}`)?.host === url.host
+    hostUrl !== undefined &&
+    hostUrl.username === "" &&
+    hostUrl.password === "" &&
+    hostUrl.pathname === "/" &&
+    hostUrl.search === "" &&
+    hostUrl.hash === "" &&
+    hostUrl.host === url.host
   )
 }
 
@@ -348,9 +360,14 @@ export const serve = (
         }),
       close: (code, reason) =>
         Effect.suspend(() => {
+          if (closing) {
+            return Effect.void
+          }
           closing = true
-          return Effect.ignore(writer.write(new Socket.CloseEvent(code, reason)))
-        }).pipe(Effect.andThen(Deferred.succeed(closed, undefined))),
+          return Effect.ignore(writer.write(new Socket.CloseEvent(code, reason))).pipe(
+            Effect.andThen(Deferred.succeed(closed, undefined))
+          )
+        }),
       state: initialState(),
       save: Effect.void,
       limits,
@@ -359,7 +376,11 @@ export const serve = (
     yield* Effect.forkScoped(initTimeout(connection, options))
     const read = Effect.forever(
       Effect.flatMap(pull, (texts) =>
-        Effect.forEach(texts, (text) => receive(server, connection, text), { discard: true })
+        Effect.forEach(
+          texts,
+          (text) => (closing ? Effect.void : receive(server, connection, text)),
+          { discard: true }
+        )
       )
     )
     yield* Effect.raceFirst(Effect.ignore(read), Deferred.await(closed))

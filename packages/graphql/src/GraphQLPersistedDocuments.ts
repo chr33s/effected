@@ -58,7 +58,13 @@ export interface MemoryOptions {
   readonly allowArbitraryOperations?: boolean | undefined
 }
 
-const bareHash = (id: string) => (id.startsWith("sha256:") ? id.slice("sha256:".length) : id)
+const sha256Prefix = /^sha256:/i
+const sha256Hex = /^[0-9a-f]{64}$/i
+
+const bareHash = (id: string) => {
+  const bare = id.replace(sha256Prefix, "")
+  return sha256Hex.test(bare) ? bare.toLowerCase() : bare
+}
 
 /**
  * The SHA-256 hash of a document, as lowercase hex.
@@ -116,7 +122,12 @@ export const layerMemory = (options?: MemoryOptions): Layer.Layer<GraphQLPersist
           : (id, document) =>
               Effect.sync(() => {
                 const key = bareHash(id)
-                if (document.length > maxSize || registered.has(key) || fixed.has(key)) {
+                if (
+                  capacity <= 0 ||
+                  document.length > maxSize ||
+                  registered.has(key) ||
+                  fixed.has(key)
+                ) {
                   return
                 }
                 registered.set(key, document)

@@ -166,6 +166,9 @@ const Parsed = Data.taggedEnum<Parsed>()
 
 const readRequest = (request: HttpServerRequest.HttpServerRequest): Effect.Effect<Parsed> => {
   if (request.method === "GET") {
+    if (!URL.canParse(request.url, "http://localhost")) {
+      return Effect.succeed(Parsed.Invalid({ response: malformed("Invalid request URL.") }))
+    }
     const url = new URL(request.url, "http://localhost")
     const variables = jsonParam(url, "variables")
     const extensions = jsonParam(url, "extensions")
@@ -306,7 +309,7 @@ export const httpHandler = (server: GraphQLServer["Service"], options?: HttpOpti
       return parsed.response
     }
     if (Parsed.$is("Batch")(parsed)) {
-      if (batchLimit === 0) {
+      if (batchLimit <= 0) {
         return malformed("Batched requests are not supported.")
       }
       if (parsed.requests.length > batchLimit) {

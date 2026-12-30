@@ -409,4 +409,45 @@ describe("GraphQLDurableObject", () => {
       await object.dispose()
     }
   })
+
+  it("does not rehydrate a socket after webSocketClose", async () => {
+    const state = new FakeState()
+    const object = make(state)
+    try {
+      const ws = await upgrade(object, state)
+      await send(object, ws, { type: "connection_init" })
+      await send(object, ws, {
+        type: "subscribe",
+        id: "s",
+        payload: { query: "subscription{userCreated{name}}" }
+      })
+      await until(() => decodeAttachment(ws.attachment).graphql.operations["s"] !== null)
+      await object.webSocketClose(ws, 1000, "")
+      const count = ws.sent.length
+      // Late message on the closed socket must be ignored instead of restoring subscriptions.
+      await send(object, ws, { type: "ping", payload: "late" })
+      await createUser(object, "Grace2")
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20)
+      })
+      assert.equal(ws.sent.length, count)
+    } finally {
+      await object.dispose()
+    }
+  })
+
+  it("enforces connectionInitTimeout after waking an uninitialised socket", async () => {
+    const state = new FakeState()
+    const first = make(state, { connectionInitTimeout: "1 hour" })
+    const ws = await upgrade(first, state)
+    await first.dispose()
+
+    const second = make(state, { connectionInitTimeout: "20 millis" })
+    try {
+      await until(() => ws.closed !== undefined)
+      assert.deepEqual(ws.closed, { code: 4408, reason: "Connection initialisation timeout" })
+    } finally {
+      await second.dispose()
+    }
+  })
 })

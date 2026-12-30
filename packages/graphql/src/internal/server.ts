@@ -9,6 +9,7 @@ import {
   Result,
   Schema,
   SchemaAST,
+  Scope,
   Stream
 } from "effect"
 import type { unhandled } from "effect/Types"
@@ -159,16 +160,27 @@ const exposed = (message: string, extensions: Schema.JsonObject, status: number)
 }
 
 // The `httpApiStatus` annotation of the member of `schema` that `error` matches.
-const statusOf = (schema: Schema.Top, error: unknown): number | undefined => {
-  const members = SchemaAST.isUnion(schema.ast) ? schema.ast.types : [schema.ast]
-  for (const member of members) {
-    const annotations = SchemaAST.resolve(member)
-    if (isHttpApiStatus(annotations) && Schema.is(Schema.make(member))(error)) {
-      return annotations.httpApiStatus
+const statusOfAst = (ast: SchemaAST.AST, error: unknown): number | undefined => {
+  if (SchemaAST.isSuspend(ast)) {
+    return statusOfAst(ast.thunk(), error)
+  }
+  if (SchemaAST.isUnion(ast)) {
+    for (const member of ast.types) {
+      const found = statusOfAst(member, error)
+      if (found !== undefined) {
+        return found
+      }
     }
+  }
+  const annotations = SchemaAST.resolve(ast)
+  if (isHttpApiStatus(annotations) && Schema.is(Schema.make(ast))(error)) {
+    return annotations.httpApiStatus
   }
   return undefined
 }
+
+const statusOf = (schema: Schema.Top, error: unknown): number | undefined =>
+  statusOfAst(schema.ast, error)
 
 const encodeDeclared = Effect.fnUntraced(function* (error: unknown, schema: Schema.Top) {
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the encoding services are required by `GraphQLBuilder.layer`
@@ -360,7 +372,14 @@ const usesIncremental = (
       return condition.value
     }
     if (condition?.kind === Kind.VARIABLE) {
-      return variables?.[condition.name.value] !== false
+      const provided = variables?.[condition.name.value]
+      if (provided !== undefined) {
+        return provided !== false
+      }
+      const def = operation.variableDefinitions?.find(
+        (v) => v.variable.name.value === condition.name.value
+      )?.defaultValue
+      return def?.kind === Kind.BOOLEAN ? def.value : true
     }
     return true
   }
@@ -392,8 +411,20 @@ const decodePersistedQuery = Schema.decodeUnknownOption(PersistedQuery)
 // Engine
 // -----------------------------------------------------------------------------
 
+const aborted = (signal: AbortSignal): Effect.Effect<void> =>
+  Effect.callback((resume) => {
+    if (signal.aborted) {
+      resume(Effect.void)
+      return
+    }
+    const onAbort = () => resume(Effect.void)
+    signal.addEventListener("abort", onAbort, { once: true })
+    return Effect.sync(() => signal.removeEventListener("abort", onAbort))
+  })
+
 export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options) {
   const context = yield* Effect.context<never>()
+  const layerContext = Context.omit(Scope.Scope)(context)
   const persisted = yield* Effect.serviceOption(GraphQLPersistedDocuments)
   const maskedErrors = options?.maskedErrors ?? true
   const incrementalEnabled = options?.incremental ?? true
@@ -487,7 +518,9 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- middleware treats the failures of the rest of the chain as opaque
         effect = run(effect as Effect.Effect<unknown, unhandled>, { field: fieldInfo })
       }
-      return Effect.runPromiseWith(Context.merge(group.context, ctx.context))(
+      return Effect.runPromiseWith(
+        Context.merge(Context.merge(layerContext, group.context), ctx.context)
+      )(
         effect.pipe(
           // Without its own scope, a call would add its finalizers to the scope
           // of the connection or of the handlers' Layer.
@@ -511,7 +544,8 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
     // Each element is encoded; a failure ends the stream with a GraphQL error.
     const toIterable = (
       result: Effect.Effect<unknown, unknown> | Stream.Stream<unknown, unknown>,
-      onFailure: "event" | "throw"
+      onFailure: "event" | "throw",
+      signal: AbortSignal
     ) =>
       Effect.gen(function* () {
         if (!Stream.isStream(result)) {
@@ -523,24 +557,30 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
         const events: Stream.Stream<unknown, GraphQLError> = result.pipe(
           Stream.mapEffect((value) => Effect.orDie(encode(value))),
           Stream.catchCause((cause) =>
-            Stream.fromEffect(
-              Effect.flatMap(mapError(cause, errorSchemas), (error) =>
-                onFailure === "event"
-                  ? Effect.succeed(new StreamFailure({ error }))
-                  : Effect.fail(error)
-              )
-            )
+            Cause.hasInterruptsOnly(cause)
+              ? Stream.fromEffect(Effect.interrupt)
+              : Stream.fromEffect(
+                  Effect.flatMap(mapError(cause, errorSchemas), (error) =>
+                    onFailure === "event"
+                      ? Effect.succeed(new StreamFailure({ error }))
+                      : Effect.fail(error)
+                  )
+                )
           ),
           // The scope of the call is closed by the time the stream runs.
-          Stream.scoped
+          Stream.scoped,
+          Stream.interruptWhen(aborted(signal))
         )
-        return Stream.toAsyncIterableWith(events, Context.merge(group.context, streamContext))
+        return Stream.toAsyncIterableWith(
+          events,
+          Context.merge(Context.merge(layerContext, group.context), streamContext)
+        )
       })
 
     if (owner.kind === "Subscription") {
       return {
         subscribe: (source, raw, ctx, info) =>
-          call(source, raw, ctx, info, (result) => toIterable(result, "event")),
+          call(source, raw, ctx, info, (result) => toIterable(result, "event", ctx.signal)),
         resolve: (payload: unknown) => {
           if (isStreamFailure(payload)) {
             throw payload.error
@@ -552,7 +592,7 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
     if (streaming) {
       return {
         resolve: (source, raw, ctx, info) =>
-          call(source, raw, ctx, info, (result) => toIterable(result, "throw"))
+          call(source, raw, ctx, info, (result) => toIterable(result, "throw", ctx.signal))
       }
     }
     return {
@@ -629,7 +669,7 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
       return { errors }
     }
     const entry = { document, size: documentSize(query, document) }
-    if (entry.size > cacheMaxSize) {
+    if (cacheSize <= 0 || entry.size > cacheMaxSize) {
       return entry
     }
     documents.set(query, entry)
@@ -721,20 +761,23 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- middleware treats the failures of the rest of the chain as opaque
       wrapped = run(wrapped as Effect.Effect<unknown, unhandled>, { field: undefined })
     }
-    return wrapped.pipe(
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- middleware returns what the rest of the chain returned
-      Effect.map((response) => response as Response),
-      Effect.catchCause((cause) =>
-        Effect.map(mapError(cause, operationErrors), (error) =>
-          Response.Result({
-            result: { errors: [error.toJSON()] },
-            status: statusOfErrors([error]),
-            wellFormed: true,
-            executed: false
-          })
-        )
-      ),
-      Effect.provideService(GraphQLServerRequest, request)
+    return Effect.flatMap(Effect.context<never>(), (callerContext) =>
+      wrapped.pipe(
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- middleware returns what the rest of the chain returned
+        Effect.map((response) => response as Response),
+        Effect.catchCause((cause) =>
+          Effect.map(mapError(cause, operationErrors), (error) =>
+            Response.Result({
+              result: { errors: [error.toJSON()] },
+              status: statusOfErrors([error]),
+              wellFormed: true,
+              executed: false
+            })
+          )
+        ),
+        Effect.provideService(GraphQLServerRequest, request),
+        Effect.provide(Context.merge(layerContext, callerContext))
+      )
     )
   }
 
@@ -744,6 +787,10 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
       const variables = Predicate.isNullish(request.variables) ? undefined : request.variables
       if (variables !== undefined && !isJsonObject(variables)) {
         return requestError("Variables must be an object.")
+      }
+      const extensions = Predicate.isNullish(request.extensions) ? undefined : request.extensions
+      if (extensions !== undefined && !isJsonObject(extensions)) {
+        return requestError("Extensions must be an object.")
       }
       const operationName = Predicate.isNullish(request.operationName)
         ? undefined
@@ -829,9 +876,11 @@ export const make = Effect.fnUntraced(function* (api: AnyApi, options?: Options)
               Stream.concat(Stream.fromAsyncIterable(rest, (error) => error)),
               Stream.map(format),
               Stream.catchCause((cause) =>
-                Stream.fromEffect(
-                  Effect.map(mapError(cause, []), (error) => ({ errors: [error.toJSON()] }))
-                )
+                Cause.hasInterruptsOnly(cause)
+                  ? Stream.fromEffect(Effect.interrupt)
+                  : Stream.fromEffect(
+                      Effect.map(mapError(cause, []), (error) => ({ errors: [error.toJSON()] }))
+                    )
               ),
               Stream.ensuring(Effect.sync(() => controller.abort()))
             ),
