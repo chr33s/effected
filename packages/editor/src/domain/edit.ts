@@ -12,7 +12,6 @@ import {
   charCount,
   codePoints,
   collectTextblocks,
-  contentFromAtoms,
   element,
   findAncestor,
   getNode,
@@ -20,9 +19,11 @@ import {
   isCollapsed,
   isElement,
   isNodeSelection,
+  joinInlineContent,
   lengthOf,
   listItem,
   locate,
+  mapAtoms,
   marksBefore,
   nodeSelection,
   paragraph,
@@ -136,8 +137,7 @@ const nextWordOffset = (value: string, offset: number): number => {
 const blocksOf = (doc: ElementNode, context: EditContext) =>
   collectTextblocks(doc, context.isTextblock)
 
-const joinContent = (...parts: ReadonlyArray<ReadonlyArray<Node>>): ReadonlyArray<Node> =>
-  contentFromAtoms(atomsOf(parts.flat()))
+const joinContent = joinInlineContent
 
 const asElement = (node: Node | undefined): ElementNode | undefined =>
   node !== undefined && isElement(node) ? node : undefined
@@ -604,10 +604,16 @@ const enterListItem = (
     []
   )
   const rightContent = replaceRange(here.block.node.content, 0, here.offset, "", [])
-  const right = element(here.block.node.type, rightContent, here.block.node.attrs)
-  let doc = setBlock(state.doc, here.block, { ...here.block.node, content: leftContent })
+  const rightType: BlockType =
+    here.block.node.type === "heading" ? "paragraph" : here.block.node.type
+  const rightAttrs = rightType === here.block.node.type ? here.block.node.attrs : {}
+  const right = element(rightType, rightContent, rightAttrs)
+  const leftBlock = { ...here.block.node, content: leftContent }
+  const left = element("listItem", [...item.content.slice(0, blockIndex), leftBlock], item.attrs)
+  const nextItem = listItem(right, ...item.content.slice(blockIndex + 1))
+  let doc = replaceAt(state.doc, itemPath, [left])
   doc = replaceAt(doc, listPath, [
-    insertChild(asElement(getNode(doc, listPath)), itemIndex, listItem(right))
+    insertChild(asElement(getNode(doc, listPath)), itemIndex, nextItem)
   ])
   return finish(doc, caret([...listPath, itemIndex + 1, 0], 0), null, context)
 }
@@ -653,13 +659,12 @@ const transformMarks = (
   }
   let doc = state.doc
   for (const { block, from, to } of ranges) {
-    const atoms = atomsOf(block.node.content)
-    const next = [
+    const content = mapAtoms(block.node.content, (atoms) => [
       ...atoms.slice(0, from),
       ...atoms.slice(from, to).map((atom) => ({ char: atom.char, marks: update(atom.marks) })),
       ...atoms.slice(to)
-    ]
-    doc = setBlock(doc, block, { ...block.node, content: contentFromAtoms(next) })
+    ])
+    doc = setBlock(doc, block, { ...block.node, content })
   }
   return finish(doc, state.selection, null, context)
 }
@@ -1420,12 +1425,14 @@ export const autolinkRule: InputRule = {
     if (alreadyLinked) {
       return null
     }
-    const nextAtoms = atoms.map((atom, index) =>
-      index >= startOffset && index < startOffset + urlLen
-        ? { char: atom.char, marks: addMark(atom.marks, "link", { href: url }) }
-        : atom
+    const content = mapAtoms(block.node.content, (items) =>
+      items.map((atom, index) =>
+        index >= startOffset && index < startOffset + urlLen
+          ? { char: atom.char, marks: addMark(atom.marks, "link", { href: url }) }
+          : atom
+      )
     )
-    const doc = setBlock(edit.doc, block, { ...block.node, content: contentFromAtoms(nextAtoms) })
+    const doc = setBlock(edit.doc, block, { ...block.node, content })
     return finish(doc, edit.selection, null, context)
   }
 }

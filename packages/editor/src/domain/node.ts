@@ -103,12 +103,47 @@ export const rendererFor = <T>(
 export const isSafeMediaSrc = (src: string): boolean =>
   isSafeHref(src) || /^data:image\/(png|jpe?g|gif|webp|avif);base64,/i.test(src.trim())
 
+const youtubeHosts: ReadonlySet<string> = new Set([
+  "youtube.com",
+  "www.youtube.com",
+  "m.youtube.com",
+  "music.youtube.com",
+  "youtube-nocookie.com",
+  "www.youtube-nocookie.com"
+])
+
+const youtubeIdPattern = /^[a-zA-Z0-9_-]{11}$/
+
 /** Extracts a safe YouTube embed URL from standard watch, short, embed, or shorts URLs. */
 export const extractYoutubeEmbedUrl = (raw: string): string | null => {
   const trimmed = raw.trim()
-  const match =
-    /(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/.exec(trimmed)
-  return match?.[1] !== undefined ? `https://www.youtube.com/embed/${match[1]}` : null
+  if (!URL.canParse(trimmed)) {
+    return null
+  }
+  const url = new URL(trimmed)
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    return null
+  }
+  const host = url.hostname.toLowerCase()
+  let id: string | null = null
+  if (host === "youtu.be") {
+    const [segment, extra] = url.pathname.slice(1).split("/")
+    if (segment !== undefined && extra === undefined) {
+      id = segment
+    }
+  } else if (youtubeHosts.has(host)) {
+    const segments = url.pathname.split("/").filter((part) => part !== "")
+    if (segments[0] === "watch" && segments.length === 1) {
+      id = url.searchParams.get("v")
+    } else if (
+      (segments[0] === "embed" || segments[0] === "shorts") &&
+      segments.length === 2 &&
+      segments[1] !== undefined
+    ) {
+      id = segments[1]
+    }
+  }
+  return id !== null && youtubeIdPattern.test(id) ? `https://www.youtube.com/embed/${id}` : null
 }
 
 /** Validates a CSS property value, rejecting injection vectors (`;`, `{`, `}`, `url(`, `expression(`, `\`). */
@@ -448,6 +483,95 @@ const buildWithInlines = (
     out.push(...contentFromAtoms(atoms.slice(cursor)))
   }
   return out
+}
+
+const inlineNodesOf = (
+  content: ReadonlyArray<Node>
+): ReadonlyArray<{ readonly offset: number; readonly node: ElementNode }> => {
+  const inlines: Array<{ readonly offset: number; readonly node: ElementNode }> = []
+  let cursor = 0
+  for (const node of content) {
+    if (isText(node)) {
+      cursor += charCount(node.text)
+    } else {
+      inlines.push({ offset: cursor, node })
+    }
+  }
+  return inlines
+}
+
+/** Transforms the text atoms of `content` in place while preserving inline element nodes. */
+export const mapAtoms = (
+  content: ReadonlyArray<Node>,
+  transform: (atoms: ReadonlyArray<Atom>) => ReadonlyArray<Atom>
+): ReadonlyArray<Node> => {
+  const nextAtoms = transform(atomsOf(content))
+  if (content.every(isText)) {
+    return contentFromAtoms(nextAtoms)
+  }
+  return buildWithInlines(nextAtoms, inlineNodesOf(content))
+}
+
+/** Concatenates inline content arrays, preserving both text marks and inline element nodes. */
+export const joinInlineContent = (
+  ...parts: ReadonlyArray<ReadonlyArray<Node>>
+): ReadonlyArray<Node> => {
+  const flat = parts.flat()
+  if (flat.every(isText)) {
+    return contentFromAtoms(atomsOf(flat))
+  }
+  const atoms: Array<Atom> = []
+  const inlines: Array<{ readonly offset: number; readonly node: ElementNode }> = []
+  for (const node of flat) {
+    if (isText(node)) {
+      for (const char of codePoints(node.text)) {
+        atoms.push({ char, marks: node.marks })
+      }
+    } else {
+      inlines.push({ offset: atoms.length, node })
+    }
+  }
+  return buildWithInlines(atoms, inlines)
+}
+
+/** Splices `inserted` inline nodes (text and inline elements) into `content` at code-point `offset`. */
+export const spliceInlineContent = (
+  content: ReadonlyArray<Node>,
+  offset: number,
+  inserted: ReadonlyArray<Node>
+): ReadonlyArray<Node> => {
+  const baseAtoms = atomsOf(content)
+  const pos = Number.clamp(offset, { minimum: 0, maximum: baseAtoms.length })
+  const insertedAtoms = atomsOf(inserted)
+  const nextAtoms = [...baseAtoms.slice(0, pos), ...insertedAtoms, ...baseAtoms.slice(pos)]
+  if (content.every(isText) && inserted.every(isText)) {
+    return contentFromAtoms(nextAtoms)
+  }
+  const inlines: Array<{ readonly offset: number; readonly node: ElementNode }> = []
+  let cursor = 0
+  let placed = false
+  const pushInserted = () => {
+    for (const item of inlineNodesOf(inserted)) {
+      inlines.push({ offset: pos + item.offset, node: item.node })
+    }
+    placed = true
+  }
+  for (const node of content) {
+    if (isText(node)) {
+      cursor += charCount(node.text)
+    } else if (cursor <= pos) {
+      inlines.push({ offset: cursor, node })
+    } else {
+      if (!placed) {
+        pushInserted()
+      }
+      inlines.push({ offset: cursor + insertedAtoms.length, node })
+    }
+  }
+  if (!placed) {
+    pushInserted()
+  }
+  return buildWithInlines(nextAtoms, inlines)
 }
 
 export const replaceRange = (

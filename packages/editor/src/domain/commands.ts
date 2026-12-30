@@ -34,13 +34,16 @@ import {
   isText,
   lengthOf,
   locate,
+  mapAtoms,
   nodeSelection,
   paragraph,
   parentPath,
   pathEqual,
+  pathKey,
   replaceAt,
   replaceRange,
-  selectedRanges
+  selectedRanges,
+  spliceInlineContent
 } from "./node.ts"
 import type {
   AttrValue,
@@ -94,13 +97,11 @@ const spliceInline = (
   inlineNodes: ReadonlyArray<Node>,
   context: EditContext
 ): Edit => {
-  const before = atomsOf(block.node.content).slice(0, offset)
-  const inserted = atomsOf(inlineNodes)
-  const after = atomsOf(block.node.content).slice(offset)
+  const insertedLen = lengthOf(inlineNodes)
   const nextDoc = replaceAt(doc, block.path, [
-    { ...block.node, content: contentFromAtoms([...before, ...inserted, ...after]) }
+    { ...block.node, content: spliceInlineContent(block.node.content, offset, inlineNodes) }
   ])
-  return finishEdit(nextDoc, caret(block.path, offset + inserted.length), null, context)
+  return finishEdit(nextDoc, caret(block.path, offset + insertedLen), null, context)
 }
 
 /** Inserts text, HTML, or structured nodes at the current selection. */
@@ -350,10 +351,19 @@ const mapAttributes = (
   }
   let doc = state.doc
   let changed = false
+  const seenPaths = new Set<string>()
   for (const { block } of ranges) {
     const path = block.node.type === type ? block.path : findAncestor(doc, block.path, type)
-    const node = path === undefined ? undefined : asElement(getNode(doc, path))
-    if (path === undefined || node === undefined) {
+    if (path === undefined) {
+      continue
+    }
+    const key = pathKey(path)
+    if (seenPaths.has(key)) {
+      continue
+    }
+    seenPaths.add(key)
+    const node = asElement(getNode(doc, path))
+    if (node === undefined) {
       continue
     }
     const attrs = decodeAttrs(node.type, transform(node.attrs))
@@ -377,15 +387,19 @@ const mapAttributes = (
       : null
   }
   for (const { block, from, to } of ranges) {
-    const nextAtoms = atomsOf(block.node.content).map((atom, index) => {
-      if (index < from || index >= to || !hasMark(atom.marks, type)) {
-        return atom
-      }
-      changed = true
-      return { char: atom.char, marks: updateMarks(atom.marks) }
-    })
-    if (changed) {
-      doc = replaceAt(doc, block.path, [{ ...block.node, content: contentFromAtoms(nextAtoms) }])
+    let blockChanged = false
+    const content = mapAtoms(block.node.content, (atoms) =>
+      atoms.map((atom, index) => {
+        if (index < from || index >= to || !hasMark(atom.marks, type)) {
+          return atom
+        }
+        blockChanged = true
+        changed = true
+        return { char: atom.char, marks: updateMarks(atom.marks) }
+      })
+    )
+    if (blockChanged) {
+      doc = replaceAt(doc, block.path, [{ ...block.node, content }])
     }
   }
   return changed ? finishEdit(doc, state.selection, state.storedMarks, context) : null

@@ -239,9 +239,16 @@ const toolButton = (
     .class(`${classPrefix}-tool`, tool.className)
     .disabled(!enabled)
     .on("pointerdown", press, { preventDefault: true })
-    .on("keydown", ({ key }) => (key === "Enter" || key === " " ? press() : undefined), {
-      preventDefault: true
-    })
+    .on(
+      "keydown",
+      ({ alt, composing, ctrl, key, meta, shift }) =>
+        !composing && !alt && !ctrl && !meta && !shift && (key === "Enter" || key === " ")
+          ? press()
+          : undefined,
+      {
+        preventDefault: true
+      }
+    )
   return (
     tool.active === undefined ? button : button.attr("aria-pressed", pressed ? "true" : "false")
   ).children(tool.text)
@@ -348,7 +355,12 @@ export const createEditor = (options: CreateEditorOptions = {}) => {
         return next === null ? $.model : commitEdit($, next)
       },
       PastedText: ($, { text }) => {
-        const looksLikeHtml = /<[a-zA-Z][\w:-]*[\s/>]/.test(text)
+        const here = locate(
+          collectTextblocks($.model.doc, schema.isTextblock),
+          $.model.selection.head
+        )
+        const inCodeBlock = here?.block.node.type === "codeBlock"
+        const looksLikeHtml = !inCodeBlock && /<[a-zA-Z][\w:-]*[\s/>]/.test(text)
         const next = looksLikeHtml
           ? attempt($.model, $.props.editable !== false, "insertContent", { content: text })
           : attempt($.model, $.props.editable !== false, "insertText", { text, paste: true })

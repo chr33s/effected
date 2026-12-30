@@ -9,7 +9,14 @@
 
 import { Effect, RegExp as Re, Schema } from "effect"
 import { insertContent, updateAttributes, resetAttributes, deleteNode } from "../domain/commands.ts"
-import { consumeMarker, finishEdit, setMark, toggleMark, unsetMark } from "../domain/edit.ts"
+import {
+  consumeMarker,
+  deleteSelection,
+  finishEdit,
+  setMark,
+  toggleMark,
+  unsetMark
+} from "../domain/edit.ts"
 import type { InputRule } from "../domain/edit.ts"
 import { parseStyleAttr } from "../domain/html.ts"
 import {
@@ -21,6 +28,7 @@ import {
   extractYoutubeEmbedUrl,
   findAncestor,
   getNode,
+  headingLevel,
   insertInlineNode,
   isElement,
   isSafeCssValue,
@@ -308,23 +316,37 @@ export const createTextAlign = (options: TextAlignOptions = {}): ExtensionShape 
           if (!alignments.some((item) => item === alignment)) {
             return null
           }
+          let current: {
+            readonly doc: EditorState["doc"]
+            readonly selection: EditorState["selection"]
+            readonly storedMarks: EditorState["storedMarks"]
+          } = state
+          let changed = false
           for (const type of types) {
-            const updated = updateAttributes(state, type, { textAlign: alignment }, schema)
+            const updated = updateAttributes(current, type, { textAlign: alignment }, schema)
             if (updated !== null) {
-              return editOutcome(updated)
+              current = updated
+              changed = true
             }
           }
-          return null
+          return changed ? editOutcome(current) : null
         }
       ),
       unsetTextAlign: ({ state, schema }) => {
+        let current: {
+          readonly doc: EditorState["doc"]
+          readonly selection: EditorState["selection"]
+          readonly storedMarks: EditorState["storedMarks"]
+        } = state
+        let changed = false
         for (const type of types) {
-          const updated = resetAttributes(state, type, ["textAlign"], schema)
+          const updated = resetAttributes(current, type, ["textAlign"], schema)
           if (updated !== null) {
-            return editOutcome(updated)
+            current = updated
+            changed = true
           }
         }
-        return null
+        return changed ? editOutcome(current) : null
       }
     },
     shortcuts: {
@@ -1128,15 +1150,16 @@ export const createMention = (options: MentionOptions = {}): ExtensionShape => {
           label: Schema.optionalKey(Schema.String)
         }),
         ({ state, schema }, { id, label }) => {
-          const blocks = collectTextblocks(state.doc, schema.isTextblock)
-          const here = locate(blocks, state.selection.head)
+          const cleared = deleteSelection(state, schema)
+          const blocks = collectTextblocks(cleared.doc, schema.isTextblock)
+          const here = locate(blocks, cleared.selection.head)
           if (here === undefined) {
             return null
           }
           const mentionNode = element("mention", [], { id, label: label ?? id })
           const withMention = insertInlineNode(here.block.node.content, here.offset, mentionNode)
           const content = replaceRange(withMention, here.offset, here.offset, " ", [])
-          const nextDoc = replaceAt(state.doc, here.block.path, [{ ...here.block.node, content }])
+          const nextDoc = replaceAt(cleared.doc, here.block.path, [{ ...here.block.node, content }])
           return editOutcome(
             finishEdit(nextDoc, caret(here.block.path, here.offset + 1), null, schema)
           )
@@ -1410,6 +1433,16 @@ export const createUniqueID = (options: UniqueIDOptions = {}): ExtensionShape =>
   let counter = 0
   const nextId = options.generateID ?? (() => `node-${++counter}`)
 
+  const generateFreshId = (seen: ReadonlySet<string>): string => {
+    for (let attempt = 0; attempt < 10_000; attempt++) {
+      const candidate = nextId()
+      if (!seen.has(candidate)) {
+        return candidate
+      }
+    }
+    return `node-${++counter}`
+  }
+
   const assignIds = (node: EditorNode, seen: Set<string>): AssignIdsResult => {
     if (isText(node)) {
       return { node, changed: false }
@@ -1419,7 +1452,7 @@ export const createUniqueID = (options: UniqueIDOptions = {}): ExtensionShape =>
     if (types.has(node.type)) {
       const existing = attrs[attributeName]
       if (typeof existing !== "string" || existing === "" || seen.has(existing)) {
-        const id = nextId()
+        const id = generateFreshId(seen)
         seen.add(id)
         attrs = { ...attrs, [attributeName]: id }
         changed = true
@@ -1483,7 +1516,7 @@ export const getTableOfContents = (
     .filter((block) => block.node.type === "heading")
     .map((block) => ({
       id: typeof block.node.attrs.id === "string" ? block.node.attrs.id : null,
-      level: typeof block.node.attrs.level === "number" ? block.node.attrs.level : 1,
+      level: headingLevel(block.node),
       text: textOf(block.node.content),
       path: block.path
     }))

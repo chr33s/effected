@@ -577,4 +577,121 @@ describe("Code review regression tests", () => {
         .emitted(EditorEvents.Copied({ text: "bold" }))
     }).pipe(Effect.scoped, Effect.runSync)
   })
+
+  it("code review regressions: preserves mentions across marks/joins/autolink/splice and standalone HTML", () => {
+    const schema = buildSchema(allExtensions)
+    let state = createStateAt(
+      doc(
+        paragraph(
+          text("Hello "),
+          element("mention", [], { id: "a", label: "Alice" }),
+          text(" world")
+        )
+      ),
+      [0],
+      0
+    )
+    state = dispatch(schema, state, "setTextSelection", {
+      anchor: { path: [0], offset: 0 },
+      head: { path: [0], offset: 5 }
+    })!
+    state = dispatch(schema, state, "toggleBold")!
+    assert.match(toHTML(state.doc, schema.htmlOptions), /<strong>Hello<\/strong> .*data-id="a"/)
+
+    // Joining paragraphs preserves mention nodes
+    let two = createStateAt(
+      doc(
+        paragraph(text("Hi "), element("mention", [], { id: "a", label: "Alice" })),
+        paragraph(text("there"))
+      ),
+      [1],
+      0
+    )
+    two = dispatch(schema, two, "deleteBackward")!
+    assert.match(toHTML(two.doc, schema.htmlOptions), /data-id="a"/)
+    assert.match(toHTML(two.doc, schema.htmlOptions), /there/)
+
+    // Standalone inline mention HTML is not dropped by flushInline
+    const parsedMention = Result.getOrThrow(
+      fromHTML(
+        '<span data-type="mention" data-id="bob" data-label="Bob">@Bob</span>',
+        schema.parseHTMLOptions
+      )
+    )
+    assert.match(toHTML(parsedMention, schema.htmlOptions), /data-id="bob"/)
+
+    // Self-closing tag with unquoted attribute strips trailing slash
+    const parsedImg = Result.getOrThrow(
+      fromHTML("<img src=https://example.com/a.png/>", schema.parseHTMLOptions)
+    )
+    assert.equal(toHTML(parsedImg, schema.htmlOptions), '<img src="https://example.com/a.png">')
+  })
+
+  it("code review regressions: YouTube host validation, multi-type TextAlign, UniqueID collisions, multi-block listItem split, and codeBlock paste", () => {
+    // YouTube host validation & query parameter order
+    assert.equal(
+      extractYoutubeEmbedUrl("https://www.youtube.com/watch?si=123&v=dQw4w9WgXcQ"),
+      "https://www.youtube.com/embed/dQw4w9WgXcQ"
+    )
+    assert.equal(
+      extractYoutubeEmbedUrl("https://m.youtube.com/watch?v=dQw4w9WgXcQ"),
+      "https://www.youtube.com/embed/dQw4w9WgXcQ"
+    )
+    assert.equal(extractYoutubeEmbedUrl("https://evil.com/youtube.com/watch?v=dQw4w9WgXcQ"), null)
+    assert.equal(extractYoutubeEmbedUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQEXTRA"), null)
+
+    // Multi-type TextAlign aligns both heading and paragraph in one selection
+    const schema = buildSchema(allExtensions)
+    let aligned: EditorState = {
+      doc: doc(heading(1, text("Title")), paragraph(text("Body"))),
+      selection: { anchor: { path: [0], offset: 0 }, head: { path: [1], offset: 4 } },
+      storedMarks: null,
+      undo: [],
+      redo: []
+    }
+    aligned = dispatch(schema, aligned, "setTextAlign", { alignment: "center" })!
+    assert.equal(
+      toHTML(aligned.doc, schema.htmlOptions),
+      '<h1 style="text-align: center">Title</h1>\n<p style="text-align: center">Body</p>'
+    )
+
+    // UniqueID avoids colliding with existing "node-1"
+    const uidSchema = buildSchema([...StarterKit, createUniqueID({ types: ["paragraph"] })])
+    let uidState = createStateAt(
+      doc(element("paragraph", [text("first")], { id: "node-1" }), paragraph(text("second"))),
+      [1],
+      6
+    )
+    uidState = dispatch(uidSchema, uidState, "insertText", { text: "!" })!
+    const ids = uidState.doc.content.map((n) => ("attrs" in n ? n.attrs.id : undefined))
+    assert.equal(ids[0], "node-1")
+    assert.notEqual(ids[1], "node-1")
+    assert.ok(typeof ids[1] === "string" && ids[1].length > 0)
+
+    // Splitting first block in a multi-block listItem preserves order
+    let listState = createStateAt(
+      doc(
+        element("bulletList", [element("listItem", [paragraph(text("ab")), paragraph(text("c"))])])
+      ),
+      [0, 0, 0],
+      1
+    )
+    listState = dispatch(schema, listState, "splitBlock")!
+    assert.equal(
+      toHTML(listState.doc, schema.htmlOptions),
+      "<ul><li><p>a</p></li><li><p>b</p><p>c</p></li></ul>"
+    )
+
+    // Pasting HTML inside a codeBlock keeps it literal
+    const CodeEditor = createEditor({ name: "CodePasteEditor", toolbar: false })
+    Effect.gen(function* () {
+      const s = yield* HtmlScene.make(CodeEditor, {
+        initialContent: doc(element("codeBlock", [text("")]))
+      })
+      const textbox = HtmlLocator.role("textbox", { name: "Editor" })
+      s.fire(textbox, "paste", { text: "<div>hi</div>" }).emitted(
+        EditorEvents.Changed({ doc: doc(element("codeBlock", [text("<div>hi</div>")])) })
+      )
+    }).pipe(Effect.scoped, Effect.runSync)
+  })
 })

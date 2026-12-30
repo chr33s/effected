@@ -395,7 +395,8 @@ const parseHtmlTree = (html: string, maxDepth: number): ReadonlyArray<HtmlNode> 
     const isTooDeep = hasChildren && stack.length >= maxDepth
     const children: Array<HtmlNode> = isTooDeep ? currentChildren() : []
     if (!isTooDeep) {
-      const el: HtmlElement = { tag, attrs: parseAttributes(rawAttrs), children }
+      const attrsText = isSelfClosing ? rawAttrs.slice(0, -1) : rawAttrs
+      const el: HtmlElement = { tag, attrs: parseAttributes(attrsText), children }
       currentChildren().push({ kind: "el", el })
     }
     if (hasChildren) {
@@ -600,8 +601,8 @@ const convertBlocks = (
     }
     const inlines = collectInline(looseInline, [], options)
     looseInline = []
-    const hasNonWhitespace = inlines.some((n) => isText(n) && n.text.trim() !== "")
-    if (hasNonWhitespace) {
+    const hasContent = inlines.some((n) => !isText(n) || n.text.trim() !== "")
+    if (hasContent) {
       blocks.push(element("paragraph", inlines))
     }
   }
