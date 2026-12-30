@@ -30,6 +30,18 @@ new RuleTester().run("no-manual-tag-comparison", noManualTagComparisonRule, {
     {
       code: 'switch (value._tag) { case "Ready": handleReady(value); }',
       errors: [{ messageId: "manualSwitch" }]
+    },
+    {
+      code: 'value?._tag === "Ready";',
+      errors: [{ messageId: "manualComparison" }]
+    },
+    {
+      code: 'switch (value?._tag) { case "Ready": handleReady(value); }',
+      errors: [{ messageId: "manualSwitch" }]
+    },
+    {
+      code: 'Effect.catch((error) => { const isReady = (error) => error._tag === "Ready"; return fail; });',
+      errors: [{ messageId: "manualComparison" }]
     }
   ]
 })

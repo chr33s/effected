@@ -86,6 +86,24 @@ new RuleTester().run("no-service-constructor-imports", noServiceConstructorImpor
         }
       ],
       output: null
+    },
+    {
+      filename: "src/runtime.ts",
+      code: 'import { makeIssueService } from ".";',
+      errors: [{ messageId: "serviceConstructorImport", data: { name: "makeIssueService" } }],
+      output: null
+    },
+    {
+      filename: "src/runtime.ts",
+      code: 'import { makeIssueService } from "..";',
+      errors: [{ messageId: "serviceConstructorImport", data: { name: "makeIssueService" } }],
+      output: null
+    },
+    {
+      filename: "src/index.ts",
+      code: 'export { makeIssueService } from ".";',
+      errors: [{ messageId: "serviceConstructorImport", data: { name: "makeIssueService" } }],
+      output: null
     }
   ]
 })

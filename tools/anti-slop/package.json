@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/effected-anti-slop",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Effect rules from anti-slop, as an Oxlint addon for @cloudflare/oxlint-config.",
   "license": "MIT",
   "repository": {

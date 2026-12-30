@@ -9,6 +9,8 @@ new RuleTester().run("no-manual-tagged-construction", noManualTaggedConstruction
     'Match.whenOr({ _tag: "A" }, { _tag: "B" }, handle);',
     'Match.whenAnd({ _tag: "A" }, { kind: "x" }, handle);',
     'Match.when({ _tag: "A", inner: { _tag: "B" } }, handle);',
+    { filename: "test.ts", code: 'Match.when({ _tag: "A" } as const, handle);' },
+    'Match.when([{ _tag: "A" }], handle);',
     "Ready.make({ value });",
     "new NotFound({ id });",
     "({ _tag: tag, value });"

@@ -27,7 +27,8 @@ const readOptions = (value: unknown): Options => {
 const exportName = (node: ESTree.ModuleExportName): string =>
   node.type === "Literal" ? node.value : node.name
 
-const isRelative = (source: string): boolean => source.startsWith("./") || source.startsWith("../")
+const isRelative = (source: string): boolean =>
+  source === "." || source === ".." || source.startsWith("./") || source.startsWith("../")
 
 export const noServiceConstructorImportsRule: Rule = {
   meta: {

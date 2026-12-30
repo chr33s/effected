@@ -25,10 +25,19 @@ const memberName = (node: ESTree.MemberExpression): string | undefined => {
   return undefined
 }
 
+const unwrapChain = (node: ESTree.Node | null | undefined): ESTree.Node | null | undefined =>
+  node?.type === "ChainExpression" ? node.expression : node
+
+export const tagMemberFromNode = (
+  node: ESTree.Node | null | undefined
+): ESTree.MemberExpression | undefined => {
+  const expr = unwrapChain(node)
+  return expr?.type === "MemberExpression" && memberName(expr) === "_tag" ? expr : undefined
+}
+
 export const isTagMember = (
   node: ESTree.Node | null | undefined
-): node is ESTree.MemberExpression =>
-  node?.type === "MemberExpression" && memberName(node) === "_tag"
+): node is ESTree.MemberExpression => tagMemberFromNode(node) !== undefined
 
 export const tagMemberFromComparison = (
   node: ESTree.BinaryExpression
@@ -36,11 +45,13 @@ export const tagMemberFromComparison = (
   if (!equalityOperators.has(node.operator)) {
     return undefined
   }
-  if (isTagMember(node.left) && staticString(node.right) !== undefined) {
-    return node.left
+  const left = tagMemberFromNode(node.left)
+  if (left !== undefined && staticString(node.right) !== undefined) {
+    return left
   }
-  if (isTagMember(node.right) && staticString(node.left) !== undefined) {
-    return node.right
+  const right = tagMemberFromNode(node.right)
+  if (right !== undefined && staticString(node.left) !== undefined) {
+    return right
   }
   return undefined
 }
@@ -70,24 +81,79 @@ const isBroadEffectHandler = (node: FunctionNode): boolean => {
   return isNamedMethodCall(call, "Effect", broadEffectCatchMethods) && call.arguments.includes(node)
 }
 
+const unwrapAssignment = (node: ESTree.Node | null | undefined): ESTree.Node | null | undefined =>
+  node?.type === "AssignmentPattern" ? node.left : node
+
+const collectPatternNames = (node: ESTree.Node | null | undefined, out: Set<string>): void => {
+  if (node === null || node === undefined) {
+    return
+  }
+  if (node.type === "Identifier") {
+    out.add(node.name)
+    return
+  }
+  if (node.type === "AssignmentPattern") {
+    collectPatternNames(node.left, out)
+    return
+  }
+  if (node.type === "RestElement") {
+    collectPatternNames(node.argument, out)
+    return
+  }
+  if (node.type === "ArrayPattern") {
+    for (const element of node.elements) {
+      collectPatternNames(element, out)
+    }
+    return
+  }
+  if (node.type === "ObjectPattern") {
+    for (const property of node.properties) {
+      if (property.type === "RestElement") {
+        collectPatternNames(property.argument, out)
+      } else if (property.type === "Property") {
+        collectPatternNames(property.value, out)
+      }
+    }
+  }
+}
+
 /** Maps names bound by a handler's error parameter to their error path: `(error) =>` gives `error: ""`, `({ reason }) =>` gives `reason: "reason"`. */
 const errorBindings = (handler: FunctionNode): Map<string, string> => {
   const bindings = new Map<string, string>()
-  const param = handler.params[0]
+  const param = unwrapAssignment(handler.params[0])
   if (param?.type === "Identifier") {
     bindings.set(param.name, "")
   } else if (param?.type === "ObjectPattern") {
     for (const property of param.properties) {
-      if (property.type !== "Property" || property.value.type !== "Identifier") {
+      if (property.type !== "Property") {
+        continue
+      }
+      const target = unwrapAssignment(property.value)
+      if (target?.type !== "Identifier") {
         continue
       }
       const key = propertyName(property)
       if (key !== undefined) {
-        bindings.set(property.value.name, key)
+        bindings.set(target.name, key)
       }
     }
   }
   return bindings
+}
+
+const tagRootIdentifier = (tag: ESTree.MemberExpression): string | undefined => {
+  let object: ESTree.Node = tag.object
+  while (object.type === "MemberExpression" || object.type === "ChainExpression") {
+    if (object.type === "ChainExpression") {
+      object = object.expression
+      continue
+    }
+    if (memberName(object) === undefined) {
+      return undefined
+    }
+    object = object.object
+  }
+  return object.type === "Identifier" ? object.name : undefined
 }
 
 /** The error path a `_tag` member reads, such as `""` or `"reason"`, or undefined. */
@@ -97,7 +163,11 @@ const errorPath = (
 ): string | undefined => {
   const path: Array<string> = []
   let object: ESTree.Node = tag.object
-  while (object.type === "MemberExpression") {
+  while (object.type === "MemberExpression" || object.type === "ChainExpression") {
+    if (object.type === "ChainExpression") {
+      object = object.expression
+      continue
+    }
     const name = memberName(object)
     if (name === undefined) {
       return undefined
@@ -117,11 +187,43 @@ const errorPath = (
 
 /** The error path (`""` or `"reason"`) a `_tag` read takes from an enclosing broad `Effect.catch*` handler, else undefined. */
 export const handlerErrorPath = (tag: ESTree.MemberExpression): string | undefined => {
+  const rootName = tagRootIdentifier(tag)
+  if (rootName === undefined) {
+    return undefined
+  }
+  const shadowed = new Set<string>()
+  let prev: ESTree.Node = tag
   let current: ESTree.Node | null | undefined = tag.parent
   while (current !== null && current !== undefined) {
-    if (isFunction(current) && isBroadEffectHandler(current)) {
-      return errorPath(tag, errorBindings(current))
+    if (isFunction(current)) {
+      if (isBroadEffectHandler(current)) {
+        return shadowed.has(rootName) ? undefined : errorPath(tag, errorBindings(current))
+      }
+      for (const param of current.params) {
+        collectPatternNames(param, shadowed)
+      }
+      if (shadowed.has(rootName)) {
+        return undefined
+      }
+    } else if (current.type === "CatchClause" && current.param !== null) {
+      collectPatternNames(current.param, shadowed)
+      if (shadowed.has(rootName)) {
+        return undefined
+      }
+    } else if (current.type === "BlockStatement") {
+      for (const stmt of current.body) {
+        if (stmt === prev || stmt.type !== "VariableDeclaration") {
+          continue
+        }
+        for (const decl of stmt.declarations) {
+          collectPatternNames(decl.id, shadowed)
+        }
+      }
+      if (shadowed.has(rootName)) {
+        return undefined
+      }
     }
+    prev = current
     current = current.parent
   }
   return undefined
@@ -145,10 +247,11 @@ export const tagBranches = (
     }
   },
   SwitchStatement(node: ESTree.SwitchStatement) {
-    if (!isTagMember(node.discriminant)) {
+    const tag = tagMemberFromNode(node.discriminant)
+    if (tag === undefined) {
       return
     }
-    const path = handlerErrorPath(node.discriminant)
+    const path = handlerErrorPath(tag)
     if ((path !== undefined) === insideCatch) {
       report.switch(node, path)
     }
@@ -166,13 +269,29 @@ export const propertyName = (
 
 /** True for an object passed, at any depth, as a pattern to `Match.when` and friends. */
 export const isMatchPatternObject = (node: ESTree.ObjectExpression): boolean => {
-  let current: ESTree.Node = node
-  while (
-    current.parent?.type === "Property" &&
-    current.parent.value === current &&
-    current.parent.parent.type === "ObjectExpression"
-  ) {
-    current = current.parent.parent
+  let current: ESTree.Expression = node
+  for (;;) {
+    const parent: ESTree.Node | null | undefined = current.parent
+    if (parent === null || parent === undefined) {
+      break
+    }
+    if (
+      parent.type === "Property" &&
+      parent.value === current &&
+      parent.parent.type === "ObjectExpression"
+    ) {
+      current = parent.parent
+      continue
+    }
+    if (
+      parent.type === "ArrayExpression" ||
+      parent.type === "TSAsExpression" ||
+      parent.type === "TSSatisfiesExpression"
+    ) {
+      current = parent
+      continue
+    }
+    break
   }
   const call = current.parent
   return isNamedMethodCall(call, "Match", matchPatternMethods) && call.arguments.includes(current)

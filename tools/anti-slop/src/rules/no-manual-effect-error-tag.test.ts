@@ -7,7 +7,9 @@ new RuleTester().run("no-manual-effect-error-tag", noManualEffectErrorTagRule, {
     'error._tag === "NotFound";',
     'Effect.catchTag("NotFound", recover);',
     'Effect.catchTag("Wrapper", (error) => error.reason._tag === "Timeout" ? retry : fail);',
-    'Effect.catch((error) => config._tag === "Live" ? recover : fail);'
+    'Effect.catch((error) => config._tag === "Live" ? recover : fail);',
+    'Effect.catch((error) => { const isReady = (error) => error._tag === "Ready"; return isReady(other) ? recover : fail; });',
+    'Effect.catch((error) => { const local = other; const isReady = ({ error }) => error._tag === "Ready"; return isReady({ error: local }) ? recover : fail; });'
   ],
   invalid: [
     {
@@ -32,6 +34,18 @@ new RuleTester().run("no-manual-effect-error-tag", noManualEffectErrorTagRule, {
     },
     {
       code: 'Effect.catchIf(predicate, (error) => { switch (error._tag) { case "NotFound": return recover; } });',
+      errors: [{ messageId: "tag" }]
+    },
+    {
+      code: 'Effect.catch((error) => error?._tag === "NotFound" ? recover : fail);',
+      errors: [{ messageId: "tag" }]
+    },
+    {
+      code: 'Effect.catch((error) => error?.reason?._tag === "Timeout" ? retry : fail);',
+      errors: [{ messageId: "reason" }]
+    },
+    {
+      code: 'Effect.catch((error) => { switch (error?._tag) { case "NotFound": return recover; } });',
       errors: [{ messageId: "tag" }]
     }
   ]
