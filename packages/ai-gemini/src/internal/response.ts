@@ -38,6 +38,9 @@ type OtherPart =
 const asString = (value: Json | undefined): string | undefined =>
   Predicate.isString(value) ? value : undefined
 
+const asNonEmptyString = (value: Json | undefined): string | undefined =>
+  Predicate.isString(value) && value !== "" ? value : undefined
+
 const isArray = (value: Json | undefined): value is ReadonlyArray<Json> => Array.isArray(value)
 
 const asArray = (value: Json | undefined): ReadonlyArray<Json> => (isArray(value) ? value : [])
@@ -232,7 +235,11 @@ export const streamConverter = Effect.fnUntraced(function* (context: Context) {
     }
     if (delta.type === "thought_summary") {
       const content = delta["content"]
-      const added = content !== undefined && isTagged(content) ? [content] : []
+      const added = isArray(content)
+        ? contentOf(content)
+        : content !== undefined && isTagged(content)
+          ? [content]
+          : []
       state.step = { ...step, summary: [...asArray(step["summary"]), ...added] }
       return reasoningDelta(state, added)
     }
@@ -240,11 +247,12 @@ export const streamConverter = Effect.fnUntraced(function* (context: Context) {
       state.step = { ...step, ...signatureOf(delta) }
       return []
     }
-    if (delta.type === "arguments_delta") {
+    if (delta.type === "arguments_delta" && state.call !== undefined) {
       const json = asString(delta["arguments"]) ?? ""
       state.json += json
-      const id = state.call?.id ?? ""
-      return json === "" ? [] : [{ type: "tool-params-delta", id, delta: json } as const]
+      return json === ""
+        ? []
+        : [{ type: "tool-params-delta", id: state.call.id, delta: json } as const]
     }
     // The deltas of built-in tools have the type of their step
     if (delta.type === step.type) {
@@ -369,13 +377,15 @@ const functionCall = Effect.fnUntraced(function* (
     )
   }
   if (
-    !options.tools.some((tool) => tool.name === name) &&
+    !options.tools.some((tool) => !Tool.isProviderDefined(tool) && tool.name === name) &&
     options.toolCallValidation !== "deferred"
   ) {
     return yield* fail(
       new AiError.ToolNotFoundError({
         toolName: name,
-        availableTools: options.tools.map((tool) => String(tool.name))
+        availableTools: options.tools
+          .filter((tool) => !Tool.isProviderDefined(tool))
+          .map((tool) => String(tool.name))
       })
     )
   }
@@ -383,8 +393,8 @@ const functionCall = Effect.fnUntraced(function* (
 })
 
 const convertMedia = (content: Content): OtherPart => {
-  const { type: _, data: _data, mime_type: _mimeType, ...rest } = content
-  const data = asString(content["data"])
+  const { type, data: _data, mime_type: _mimeType, ...rest } = content
+  const data = MEDIA_TYPES.has(type) ? asString(content["data"]) : undefined
   // Effect AI's files are always inline, so one delivered by URI is only kept in the metadata
   return data === undefined
     ? carry({ type: "model_output", content: [content] })
@@ -405,7 +415,10 @@ const convertStep = ({ options, toolNameMapper }: Context, step: Step): OtherPar
   const [, tool, kind] = /^(.+)_(call|result)$/.exec(step.type) ?? []
   const name = toolNameMapper.getCustomName(tool ?? "")
   const id = asString(step[kind === "call" ? "id" : "call_id"])
-  if (id === undefined || !options.tools.some((declared) => declared.name === name)) {
+  if (
+    id === undefined ||
+    !options.tools.some((declared) => Tool.isProviderDefined(declared) && declared.name === name)
+  ) {
     return carry(step)
   }
   return kind === "call"
@@ -435,18 +448,18 @@ const sourceCollector = Effect.map(IdGenerator.IdGenerator, (idGenerator) => {
     const parts: Array<SourcePart> = []
     for (const annotation of annotations) {
       const uri =
-        asString(annotation["url"]) ??
-        asString(annotation["document_uri"]) ??
-        asString(annotation["file_name"])
+        asNonEmptyString(annotation["url"]) ??
+        asNonEmptyString(annotation["document_uri"]) ??
+        asNonEmptyString(annotation["file_name"])
       if (uri === undefined || seen.has(uri)) {
         continue
       }
       seen.add(uri)
       const id = yield* idGenerator.generateId()
       const title =
-        asString(annotation["title"]) ??
-        asString(annotation["name"]) ??
-        asString(annotation["file_name"]) ??
+        asNonEmptyString(annotation["title"]) ??
+        asNonEmptyString(annotation["name"]) ??
+        asNonEmptyString(annotation["file_name"]) ??
         uri
       const metadata = { gemini: { source: annotation.type, uri } }
       parts.push(
@@ -486,7 +499,7 @@ const finish = (
     usage: {
       inputTokens: {
         total: input,
-        uncached: input === undefined ? undefined : input - (cacheRead ?? 0),
+        uncached: input === undefined ? undefined : Math.max(0, input - (cacheRead ?? 0)),
         cacheRead,
         cacheWrite: undefined
       },

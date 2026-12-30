@@ -41,13 +41,21 @@ const resolveRoot = (
 ): JsonSchema.JsonSchema => {
   let schema = root
   const seen = new Set<string>()
-  while (typeof schema["$ref"] === "string" && !seen.has(schema["$ref"])) {
+  while (
+    typeof schema["$ref"] === "string" &&
+    schema["$ref"].startsWith(DEFINITION_PREFIX) &&
+    !seen.has(schema["$ref"])
+  ) {
     const ref = schema["$ref"]
     seen.add(ref)
     const name = decodeURIComponent(ref.slice(DEFINITION_PREFIX.length))
       .replaceAll("~1", "/")
       .replaceAll("~0", "~")
-    schema = definitions[name] ?? schema
+    const target = definitions[name]
+    if (target === undefined) {
+      break
+    }
+    schema = target
   }
   return schema
 }
@@ -129,7 +137,10 @@ const rewrite = (input: JsonSchema.JsonSchema): JsonSchema.JsonSchema => {
     }
   }
   // Only string and number enums are supported
-  if (Array.isArray(out["enum"]) && out["enum"].some(Predicate.isBoolean)) {
+  if (
+    Array.isArray(out["enum"]) &&
+    out["enum"].some((value) => !Predicate.isString(value) && !Predicate.isNumber(value))
+  ) {
     out["description"] = [out["description"], `One of: ${out["enum"].join(", ")}`]
       .filter(Predicate.isNotUndefined)
       .join(". ")
@@ -148,10 +159,12 @@ const mergeAllOf = (schema: JsonSchema.JsonSchema): JsonSchema.JsonSchema => {
   for (const member of allOf.filter(isSchema).map(mergeAllOf)) {
     for (const [key, value] of Object.entries(member)) {
       const current = merged[key]
-      if (key === "description" && typeof current === "string") {
-        merged[key] = current === value ? current : `${current} and ${String(value)}`
+      if (key === "description" && typeof current === "string" && typeof value === "string") {
+        merged[key] = current === value ? current : `${current} and ${value}`
       } else if (typeof current === "number" && typeof value === "number") {
-        merged[key] = key.startsWith("max") ? Math.min(current, value) : Math.max(current, value)
+        merged[key] = key.toLowerCase().includes("max")
+          ? Math.min(current, value)
+          : Math.max(current, value)
       } else {
         merged[key] = current ?? value
       }

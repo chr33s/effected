@@ -33,7 +33,10 @@ export const prepareInput = Effect.fnUntraced(function* (options: {
   AiError.AiError
 > {
   const messages = options.prompt.content
-  const start = messages.length - (options.incrementalPrompt?.content.length ?? messages.length)
+  const start = Math.max(
+    0,
+    messages.length - (options.incrementalPrompt?.content.length ?? messages.length)
+  )
   const hasToolResults = (part: ReadonlyArray<Prompt.Message>) =>
     options.stored &&
     part.some(({ role, content }) => role === "tool" && content.some(isToolResult))
@@ -52,6 +55,17 @@ export const prepareInput = Effect.fnUntraced(function* (options: {
     }
     // Not sent, so a system message before it waits for the next one
     if (message.role === "user" && message.content.length === 0) {
+      continue
+    }
+    if (message.role === "tool" && !message.content.some(isToolResult)) {
+      continue
+    }
+    const assistantSteps =
+      message.role === "assistant" && index >= start ? yield* prepareAssistant(message) : undefined
+    if (
+      message.role === "assistant" &&
+      (assistantSteps !== undefined ? assistantSteps.length === 0 : !hasAssistantSteps(message))
+    ) {
       continue
     }
     if (pending.length > 0) {
@@ -84,8 +98,8 @@ export const prepareInput = Effect.fnUntraced(function* (options: {
           input.push(yield* prepareToolResult(part, options.toolNameMapper))
         }
       }
-    } else {
-      input.push(...(yield* prepareAssistant(message)))
+    } else if (assistantSteps !== undefined) {
+      input.push(...assistantSteps)
     }
   }
   instructions.push(...pending)
@@ -98,6 +112,26 @@ export const prepareInput = Effect.fnUntraced(function* (options: {
 
 const isToolResult = (part: string | { readonly type: string }): boolean =>
   !Predicate.isString(part) && part.type === "tool-result"
+
+const hasAssistantSteps = (message: Prompt.AssistantMessage): boolean => {
+  for (const part of message.content) {
+    if (part.type === "text") {
+      if (part.text !== "") {
+        return true
+      }
+    } else if (part.type === "file") {
+      return true
+    } else if (part.type !== "tool-approval-request") {
+      if (
+        part.options.gemini?.step !== undefined ||
+        (part.type === "tool-call" && !part.providerExecuted)
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
 
 /** Params are JSON, except in prompts written by hand, where they may have values such as dates. */
 const prepareArguments = (part: Prompt.ToolCallPart) => {
@@ -163,7 +197,12 @@ const prepareToolResult = Effect.fnUntraced(function* (
 ): Effect.fn.Return<Step, AiError.AiError> {
   const result: Array<Content> = []
   if (part.modelOutput === undefined) {
-    const text = Predicate.isString(part.result) ? part.result : JSON.stringify(part.result)
+    const text = Predicate.isString(part.result)
+      ? part.result
+      : yield* Effect.try({
+          try: () => JSON.stringify(part.result),
+          catch: () => invalidInput(`The result of tool call '${part.id}' is not JSON-serializable`)
+        })
     result.push({ type: "text", text: text ?? "null" })
   } else {
     for (const output of part.modelOutput) {
@@ -181,9 +220,15 @@ const prepareToolResult = Effect.fnUntraced(function* (
   }
 })
 
+/** Normalizes a MIME type to its lowercase `type/subtype` essence without parameters. */
+const mimeEssence = (mediaType: string): string =>
+  mediaType.split(";")[0]?.trim().toLowerCase() ?? ""
+
 /** Gemini has no block for the contents of text files, so they are sent as text. */
 const isText = (mediaType: string): boolean =>
-  /^(?:text\/(?!csv)|application\/(?:.+\+)?(?:json|xml|x-yaml|yaml)(?:;|$))/i.test(mediaType)
+  /^(?:text\/(?!csv(?:;|$))|application\/(?:.+\+)?(?:json|xml|x-yaml|yaml)(?:;|$))/i.test(
+    mediaType.trim()
+  )
 
 /** Text files that Gemini reads from a URI. */
 const URI_TEXT_TYPES = new Set([
@@ -202,7 +247,8 @@ const parseDataUrl = Effect.fnUntraced(function* (url: string) {
   if (comma === -1) {
     return yield* invalidInput("Received a data URL without data")
   }
-  const [mediaType = "", ...parameters] = url.slice("data:".length, comma).split(";")
+  const [rawMediaType = "", ...parameters] = url.slice("data:".length, comma).split(";")
+  const mediaType = rawMediaType.trim()
   const payload = url.slice(comma + 1)
   const encoded = parameters.at(-1)?.trim().toLowerCase() === "base64"
   return { mediaType, data: encoded ? payload : Base64.encode(percentDecode(payload)) }
@@ -221,7 +267,7 @@ const percentDecode = (text: string): Uint8Array =>
   )
 
 const contentType = (mediaType: string): string => {
-  const [kind = ""] = mediaType.split("/")
+  const [kind = ""] = mimeEssence(mediaType).split("/")
   return ["image", "audio", "video"].includes(kind) ? kind : "document"
 }
 
@@ -229,18 +275,16 @@ const prepareFile = Effect.fnUntraced(function* (
   part: Prompt.FilePart
 ): Effect.fn.Return<Content, AiError.AiError> {
   const { resolution, processing, annotations, sample_rate, channels } = part.options.gemini ?? {}
-  const wildcard = part.mediaType.endsWith("/*")
-  const type = contentType(part.mediaType)
-  const extra = {
+  const makeExtra = (type: string) => ({
     ...(resolution === undefined ? null : { resolution }),
     ...(processing === undefined ? null : { processing }),
     ...(annotations === undefined ? null : { annotations }),
     ...(sample_rate === undefined ? null : { sample_rate }),
     ...(channels === undefined ? null : { channels }),
     ...(type === "video" && part.fileName !== undefined ? { name: part.fileName } : null)
-  }
+  })
 
-  let mediaType = part.mediaType
+  let mediaType = part.mediaType.trim()
   let data: string
   if (Predicate.isUint8Array(part.data)) {
     data = Base64.encode(part.data)
@@ -248,16 +292,20 @@ const prepareFile = Effect.fnUntraced(function* (
     data = String(part.data)
     if (/^data:/i.test(data)) {
       const parsed = yield* parseDataUrl(data)
+      const wildcard = mimeEssence(mediaType).endsWith("/*")
       mediaType = wildcard && parsed.mediaType !== "" ? parsed.mediaType : mediaType
       data = parsed.data
     } else if (Predicate.hasProperty(part.data, "href") || /^(?:https?|gs):\/\//i.test(data)) {
+      const essence = mimeEssence(mediaType)
+      const wildcard = essence.endsWith("/*")
+      const type = contentType(mediaType)
       // Gemini detects the type of a URI when it is left out
-      const unlisted = isText(mediaType) && !URI_TEXT_TYPES.has(mediaType)
+      const unlisted = isText(mediaType) && !URI_TEXT_TYPES.has(essence)
       return {
         type,
         uri: data,
         ...(wildcard || unlisted ? null : { mime_type: mediaType }),
-        ...extra
+        ...makeExtra(type)
       }
     }
   }
@@ -268,9 +316,11 @@ const prepareFile = Effect.fnUntraced(function* (
       ? { type: "text", text: text.success }
       : yield* invalidInput(`Expected base64 data for a '${mediaType}' file`)
   }
-  mediaType = mediaType === "image/*" ? "image/jpeg" : mediaType
-  if (mediaType.endsWith("/*")) {
+  const essence = mimeEssence(mediaType)
+  mediaType = essence === "image/*" ? "image/jpeg" : mediaType
+  if (mimeEssence(mediaType).endsWith("/*")) {
     return yield* invalidInput(`Inline files need an exact media type, received '${mediaType}'`)
   }
-  return { type, data, mime_type: mediaType, ...extra }
+  const type = contentType(mediaType)
+  return { type, data, mime_type: mediaType, ...makeExtra(type) }
 })

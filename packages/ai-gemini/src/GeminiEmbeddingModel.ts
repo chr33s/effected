@@ -70,12 +70,13 @@ export const make = Effect.fnUntraced(function* (options: {
       const results = responses.flatMap((response) =>
         (response.embeddings ?? []).map((embedding) => [...(embedding.values ?? [])])
       )
-      if (results.length !== inputs.length || results.some((vector) => vector.length === 0)) {
+      const nonEmptyCount = results.filter((vector) => vector.length > 0).length
+      if (results.length !== inputs.length || nonEmptyCount !== inputs.length) {
         return yield* AiError.make({
           module: "GeminiEmbeddingModel",
           method: "embedMany",
           reason: new AiError.InvalidOutputError({
-            description: `Expected ${inputs.length} non-empty embeddings, received ${results.length}`
+            description: `Expected ${inputs.length} non-empty embeddings, received ${nonEmptyCount} non-empty (total ${results.length})`
           })
         })
       }

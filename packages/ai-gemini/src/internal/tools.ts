@@ -59,9 +59,17 @@ export const prepareTools = Effect.fnUntraced(function* (
   const tools = [...builtIn, ...functions]
   if (typeof toolChoice === "object" && "tool" in toolChoice) {
     const name = String(toolChoice.tool)
-    return functions.some((declaration) => declaration.name === name)
-      ? { tools, toolChoice: { allowed_tools: { mode: "any", tools: [name] } } }
-      : yield* invalidInput(`Gemini cannot be forced to call the built-in tool '${name}'`)
+    if (functions.some((declaration) => declaration.name === name)) {
+      return { tools, toolChoice: { allowed_tools: { mode: "any", tools: [name] } } }
+    }
+    const isBuiltIn = options.tools.some(
+      (tool) => Tool.isProviderDefined(tool) && String(tool.name) === name
+    )
+    return yield* invalidInput(
+      isBuiltIn
+        ? `Gemini cannot be forced to call the built-in tool '${name}'`
+        : `Tool '${name}' is not in the toolkit`
+    )
   }
   const required =
     toolChoice === "required" ||

@@ -1057,4 +1057,169 @@ describe("embeddings", () => {
     const error = await Effect.runPromise(embed(fake(json({})), ["a"]).pipe(Effect.flip))
     assert.equal(error.reason._tag, "InvalidOutputError")
   })
+
+  it("normalizes leading slashes in model names and omits empty embedContentConfig", async () => {
+    const client = fake(batch(1))
+    await Effect.runPromise(
+      EmbeddingModel.EmbeddingModel.use((model) => model.embedMany(["hello"])).pipe(
+        Effect.provide(
+          GeminiEmbeddingModel.layer({ model: "/models/gemini-embedding-001" }).pipe(
+            Layer.provide(client.layer)
+          )
+        )
+      )
+    )
+    assert.equal(
+      client.sent[0]?.url,
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents"
+    )
+    assert.deepEqual(client.sent[0]?.body.requests, [
+      {
+        model: "models/gemini-embedding-001",
+        content: { parts: [{ text: "hello" }] }
+      }
+    ])
+  })
+})
+
+describe("code review regressions", () => {
+  it("resolves content type after data URL media type overrides a wildcard", async () => {
+    const content = await sentContent(
+      { type: "file", mediaType: "*/*", data: "data:image/png;base64,AQID" },
+      { type: "file", mediaType: "IMAGE/PNG", data: new Uint8Array([1, 2, 3]) },
+      { type: "file", mediaType: "TEXT/PLAIN; charset=utf-8", data: new URL("https://a.com/x.txt") }
+    )
+    assert.deepEqual(content, [
+      { type: "image", mime_type: "image/png", data: "AQID" },
+      { type: "image", mime_type: "IMAGE/PNG", data: "AQID" },
+      { type: "document", mime_type: "TEXT/PLAIN; charset=utf-8", uri: "https://a.com/x.txt" }
+    ])
+  })
+
+  it("fails with InvalidUserInputError when a handwritten tool result is not JSON-serializable", async () => {
+    const prompt = Prompt.make([
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", id: "a", name: "GetWeather", isFailure: false, result: 1n }
+        ]
+      }
+    ])
+    const error = await run(fake(), LanguageModel.generateText({ prompt }).pipe(Effect.flip))
+    assert.ok(AiError.isAiError(error))
+    assert.equal(error.reason._tag, "InvalidUserInputError")
+  })
+
+  it("does not treat empty assistant messages as a prior model turn for system_input placement", async () => {
+    const client = fake(ok)
+    const prompt = Prompt.make([
+      { role: "user", content: "a" },
+      { role: "assistant", content: [{ type: "reasoning", text: "foreign" }] },
+      { role: "system", content: "rule" },
+      { role: "user", content: "b" }
+    ])
+    await run(client, LanguageModel.generateText({ prompt }))
+    assert.equal(client.sent[0]?.body.system_instruction, "rule")
+    assert.deepEqual(client.sent[0]?.body.input, [
+      { type: "user_input", content: [text("a")] },
+      { type: "user_input", content: [text("b")] }
+    ])
+  })
+
+  it("keeps provider-defined and user-defined tool namespaces separate", async () => {
+    const client = fake(
+      json(
+        interaction([
+          { type: "function_call", id: "c1", name: "GeminiGoogleSearch", arguments: {} }
+        ])
+      )
+    )
+    const error = await run(
+      client,
+      LanguageModel.generateText({
+        prompt: "x",
+        toolkit: Toolkit.make(GeminiTool.GoogleSearch({}))
+      }).pipe(Effect.flip)
+    )
+    assert.ok(AiError.isAiError(error))
+    assert.equal(error.reason._tag, "ToolNotFoundError")
+  })
+
+  it("preserves unknown model_output blocks with data fields via metadata and skips empty citation URIs", async () => {
+    const unknownBlock = { type: "custom_widget", data: "raw" }
+    const client = fake(
+      json(
+        interaction(
+          [
+            output(
+              {
+                ...text("Hello"),
+                annotations: [{ type: "url_citation", url: "", document_uri: "doc.pdf", title: "" }]
+              },
+              unknownBlock
+            )
+          ],
+          "completed",
+          { usage: { total_input_tokens: 2, total_cached_tokens: 5 } }
+        )
+      )
+    )
+    const response = await run(client, LanguageModel.generateText({ prompt: "x" }))
+    const sources = response.content.filter((part) => part.type === "source")
+    assert.equal(sources.length, 1)
+    assert.equal(sources[0]?.title, "doc.pdf")
+    assert.ok(response.content.some((part) => part.type === "reasoning"))
+    assert.ok(!response.content.some((part) => part.type === "file"))
+    assert.equal(response.usage.inputTokens.uncached, 0)
+  })
+
+  it("skips blank SSE data frames and handles uppercase error codes", async () => {
+    const parts = await collect(
+      fake(
+        () =>
+          new Response(
+            `data: \n\ndata: ${JSON.stringify(created)}\n\ndata: ${JSON.stringify(done("completed"))}\n\ndata: [DONE] \n\n`,
+            { headers: { "content-type": "text/event-stream" } }
+          )
+      )
+    )
+    assert.equal(parts.at(-1)?.type, "finish")
+
+    const err = await reason(
+      json({ error: { code: "SAFETY", message: "blocked" } }, { status: 400 })
+    )
+    assert.equal(err._tag, "ContentPolicyError")
+    assert.equal(err.metadata.gemini?.code, "SAFETY")
+  })
+
+  it("reports clear errors when toolChoice targets a built-in or undeclared tool", async () => {
+    const builtInError = await run(
+      fake(),
+      LanguageModel.generateText({
+        prompt: "x",
+        toolkit: Toolkit.make(GeminiTool.GoogleSearch({})),
+        toolChoice: { tool: "GeminiGoogleSearch" }
+      }).pipe(Effect.flip)
+    )
+    assert.ok(AiError.isAiError(builtInError))
+    assert.equal(builtInError.reason._tag, "InvalidUserInputError")
+    assert.match(builtInError.reason.description ?? "", /built-in tool/)
+
+    const dynamicName: string = "GetWeather"
+    const dynamicToolkit = Toolkit.make(
+      Tool.dynamic(dynamicName, { parameters: { type: "object", properties: {} } })
+    )
+    const missingError = await run(
+      fake(),
+      LanguageModel.generateText({
+        prompt: "x",
+        toolkit: dynamicToolkit,
+        toolChoice: { tool: "MissingTool" },
+        disableToolCallResolution: true
+      }).pipe(Effect.flip)
+    )
+    assert.ok(AiError.isAiError(missingError))
+    assert.equal(missingError.reason._tag, "InvalidUserInputError")
+    assert.match(missingError.reason.description ?? "", /not in the toolkit/)
+  })
 })

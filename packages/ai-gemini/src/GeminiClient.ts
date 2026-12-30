@@ -88,7 +88,10 @@ const withRedactedHeaders = Effect.updateService(
 )
 
 /** `gemini-x` becomes `models/gemini-x`. Names with a collection, like `tunedModels/x`, are kept. */
-const modelResource = (model: string): string => (model.includes("/") ? model : `models/${model}`)
+const modelResource = (model: string): string => {
+  const normalized = model.replace(/^\/+/, "")
+  return normalized.includes("/") ? normalized : `models/${normalized}`
+}
 
 /** A generated image arrives in one event, and a 4K one can pass the default limit of 10 MiB. */
 const MAX_EVENT_SIZE = 64 * 1024 * 1024
@@ -132,9 +135,12 @@ const responseStream = (
     Stream.filter((line) => !line.startsWith("retry:")),
     Stream.map((line) => `${line}\n`),
     Stream.pipeThroughChannel(Sse.decode({ maxEventSize: MAX_EVENT_SIZE })),
-    Stream.takeWhile((event) => event.data !== "[DONE]"),
+    Stream.takeWhile((event) => event.data.trim() !== "[DONE]"),
     Stream.filterMapEffect(
       Effect.fnUntraced(function* ({ data }) {
+        if (data.trim() === "") {
+          return Result.failVoid
+        }
         const decoded = yield* decodeEvent(data)
         if (decoded === null) {
           return Result.failVoid
@@ -222,11 +228,13 @@ export const make = Effect.fnUntraced(function* (
 
   const batchEmbedContents: Service["batchEmbedContents"] = ({ model, contents, config }) => {
     const resource = modelResource(model)
+    const hasConfig =
+      config !== undefined && Object.values(config).some((value) => value !== undefined)
     return post(`/${resource}:batchEmbedContents`, {
       requests: contents.map((content) => ({
         model: resource,
         content,
-        embedContentConfig: config
+        ...(hasConfig ? { embedContentConfig: config } : null)
       }))
     }).pipe(
       Effect.flatMap(decodeBatchEmbedContents),

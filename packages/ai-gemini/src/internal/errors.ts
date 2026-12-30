@@ -190,7 +190,8 @@ const toReason = ({
   const errorReason = details.find((detail) => detail.reason !== undefined)?.reason ?? null
   const rawCode = error?.error.code
   const code = typeof rawCode === "string" ? rawCode : (error?.error.status ?? null)
-  const status = httpStatus ?? STATUSES.get(code ?? "") ?? 500
+  const normalizedCode = code?.toLowerCase() ?? null
+  const status = httpStatus ?? STATUSES.get(normalizedCode ?? "") ?? 500
   const gemini: GeminiErrorMetadata = { code, errorReason }
   const metadata = { gemini }
   const http = {
@@ -206,14 +207,14 @@ const toReason = ({
     body
   })
 
-  if (code !== null && BLOCKED_CODES.has(code)) {
+  if (normalizedCode !== null && BLOCKED_CODES.has(normalizedCode)) {
     return new AiError.ContentPolicyError({ description, metadata, http })
   }
-  if (code !== null && GENERATION_CODES.has(code)) {
+  if (normalizedCode !== null && GENERATION_CODES.has(normalizedCode)) {
     return new AiError.InvalidOutputError({ description, metadata })
   }
   // Waiting does not help until credits are added or the daily quota resets
-  if (status === 402 || code === "quota_exceeded") {
+  if (status === 402 || normalizedCode === "quota_exceeded") {
     return new AiError.QuotaExhaustedError({ metadata, http })
   }
   // For embeddings, an invalid API key is a 400, not a 401
@@ -261,5 +262,9 @@ const headerRetryAfter = (
 /** Parses a `google.rpc.RetryInfo` delay, such as `"34.07s"`. */
 const parseRetryDelay = (raw: string | undefined): Duration.Duration | undefined => {
   const seconds = /^(\d+(?:\.\d+)?)s$/.exec(raw ?? "")?.[1]
-  return seconds === undefined ? undefined : Duration.seconds(Number(seconds))
+  if (seconds === undefined) {
+    return undefined
+  }
+  const parsed = Number(seconds)
+  return Number.isFinite(parsed) ? Duration.seconds(parsed) : undefined
 }
