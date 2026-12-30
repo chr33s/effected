@@ -329,4 +329,24 @@ describe("hierarchical tree engine", () => {
     )
     assert.ok(performance.now() - started < 1000)
   })
+
+  it("clamps minDepth to maxDepth and resolves parentId across depth gaps in getProjection", () => {
+    const withChild = [
+      { id: "root", label: "Root", parentId: null, depth: 0 },
+      { id: "child", label: "Child", parentId: "root", depth: 1 }
+    ]
+    const rootProjection = getProjection(withChild, "root", "root", 0, 24)
+    assert.equal(rootProjection.minDepth <= rootProjection.maxDepth, true)
+    assert.equal(rootProjection.depth, 0)
+    assert.equal(rootProjection.parentId, null)
+
+    const gapped = [
+      { id: "a", label: "A", parentId: null, depth: 0 },
+      { id: "a-grand", label: "AG", parentId: "a", depth: 2 },
+      { id: "b", label: "B", parentId: null, depth: 0 }
+    ]
+    const gapProjection = getProjection(gapped, "b", "a-grand", 24, 24)
+    assert.equal(gapProjection.depth, 1)
+    assert.equal(gapProjection.parentId, "a")
+  })
 })

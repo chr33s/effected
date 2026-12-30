@@ -124,15 +124,17 @@ export function computeVirtualWindow(
   if (totalCount <= 0 || itemHeight <= 0) {
     return { startIndex: 0, endIndex: 0, offsetTop: 0, totalHeight: 0 }
   }
+  const safeViewport = Math.max(0, viewportHeight)
+  const safeOverscan = Math.max(0, Math.floor(overscan))
   const totalHeight = totalCount * itemHeight
   const clampedScroll = Num.clamp(scrollTop, {
     minimum: 0,
-    maximum: Math.max(0, totalHeight - viewportHeight)
+    maximum: Math.max(0, totalHeight - safeViewport)
   })
   const rawStart = Math.floor(clampedScroll / itemHeight)
-  const visibleCount = Math.ceil(viewportHeight / itemHeight)
-  const startIndex = Math.max(0, rawStart - overscan)
-  const endIndex = Math.min(totalCount, rawStart + visibleCount + overscan)
+  const rawEnd = Math.ceil((clampedScroll + safeViewport) / itemHeight)
+  const startIndex = Math.max(0, rawStart - safeOverscan)
+  const endIndex = Math.min(totalCount, Math.max(rawStart, rawEnd) + safeOverscan)
   return {
     startIndex,
     endIndex,

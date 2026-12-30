@@ -625,4 +625,48 @@ describe("Sortable component", () => {
       s.expect(HtmlLocator.role("status")).toHaveText("Picked up Alpha. Position 1 of 3.")
     }).pipe(Effect.scoped, Effect.runSync)
   })
+
+  it("does not mark unselected rows as dragging or miscount when dragging an item outside selectedIds", () => {
+    Effect.gen(function* () {
+      const s = yield* scene(Sortable, {
+        items: sampleItems,
+        selectedIds: ["alpha", "beta"]
+      })
+      s.keydown(byId("gamma"), " ")
+        .emitted(SortableEvents.StartedDrag({ id: "gamma", index: 2, input: "keyboard" }))
+        .resolve(HtmlCommand.Measure, Option.some(sampleRects[0]))
+        .resolve(HtmlCommand.Measure, Option.some(sampleRects[1]))
+        .resolve(HtmlCommand.Measure, Option.some(sampleRects[2]))
+
+      s.expect(byId("gamma")).toHaveAttribute("data-dragging", "true")
+      s.expect(byId("alpha")).toHaveAttribute("data-dragging", false)
+      s.expect(byId("beta")).toHaveAttribute("data-dragging", false)
+      s.expect(Locator.attr("data-badge", "true")).toBeAbsent()
+    }).pipe(Effect.scoped, Effect.runSync)
+  })
+
+  it("ignores IME composing and modified Space/Enter keydowns", () => {
+    Effect.gen(function* () {
+      const s = yield* scene(Sortable, { items: sampleItems })
+      s.fire(byId("alpha"), "keydown", {
+        key: "Enter",
+        alt: false,
+        ctrl: false,
+        meta: false,
+        shift: false,
+        composing: true
+      }).expectIgnored()
+      s.expect(rootLocator).toHaveAttribute("data-phase", "idle")
+
+      s.fire(byId("alpha"), "keydown", {
+        key: "Enter",
+        alt: false,
+        ctrl: false,
+        meta: true,
+        shift: false,
+        composing: false
+      }).expectIgnored()
+      s.expect(rootLocator).toHaveAttribute("data-phase", "idle")
+    }).pipe(Effect.scoped, Effect.runSync)
+  })
 })

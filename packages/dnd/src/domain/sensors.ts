@@ -201,7 +201,8 @@ export const gridKeyboardCoordinates: KeyboardCoordinateGetter = ({
   key,
   overIndex,
   rects,
-  count
+  count,
+  rtl
 }) => {
   if (key === "Home") {
     return { overIndex: 0 }
@@ -217,7 +218,8 @@ export const gridKeyboardCoordinates: KeyboardCoordinateGetter = ({
       overIndex,
       rects,
       axis: "both",
-      count
+      count,
+      rtl
     })
   }
   const current = rectCenter(currentRect)

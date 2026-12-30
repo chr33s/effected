@@ -14,6 +14,7 @@ import { Match, Predicate, Schema } from "effect"
 import type { CollisionDetection } from "../domain/collision.ts"
 import {
   MultiContainerEvent,
+  canDropInContainer,
   findItemLocation,
   idleContainersDrag,
   restContainers,
@@ -406,14 +407,30 @@ export const createSortableContainers = (
         const coordinateGetter =
           keyboardSensor?.coordinateGetter ?? multiContainerKeyboardCoordinates
         const container = containers.find((c) => c.id === containerId)
+        const activeLoc =
+          drag.activeId === null ? undefined : findItemLocation(containers, drag.activeId)
+        const activeItem =
+          activeLoc === undefined
+            ? undefined
+            : containers[activeLoc.containerIndex]?.items[activeLoc.itemIndex]
+        const eligibleIds =
+          activeItem === undefined
+            ? containers.map((c) => c.id)
+            : containers.filter((c) => canDropInContainer(activeItem, c)).map((c) => c.id)
+        const itemCount =
+          container === undefined
+            ? 0
+            : containerId === drag.sourceContainerId
+              ? container.items.length
+              : container.items.length + 1
         const target = coordinateGetter({
           key,
           activeIndex: drag.sourceIndex,
           overIndex: drag.overIndex,
           rects: [],
           axis: "vertical",
-          count: container === undefined ? 0 : container.items.length + 1,
-          containerIds: containers.map((c) => c.id),
+          count: itemCount,
+          containerIds: eligibleIds,
           rtl: $.reads.provider?.direction === "rtl",
           containerId
         })
@@ -421,8 +438,11 @@ export const createSortableContainers = (
           return undefined
         }
         if (target.containerId !== undefined && target.containerId !== containerId) {
-          const from = containers.findIndex((c) => c.id === containerId)
-          const to = containers.findIndex((c) => c.id === target.containerId)
+          const from = eligibleIds.indexOf(containerId)
+          const to = eligibleIds.indexOf(target.containerId)
+          if (from === -1 || to === -1) {
+            return undefined
+          }
           return { deltaX: Math.sign(to - from), deltaY: 0 }
         }
         return { deltaX: 0, deltaY: target.overIndex - drag.overIndex }

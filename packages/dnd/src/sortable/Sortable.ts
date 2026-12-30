@@ -580,17 +580,26 @@ export const createSortable = (options: CreateSortableOptions = {}): SortableCom
             width: listSlot?.width ?? 400,
             height: $.props.virtualViewportHeight ?? 400
           }
+          const totalWidth =
+            axis === "horizontal"
+              ? lastSlot !== undefined &&
+                lastSlot !== null &&
+                listSlot !== undefined &&
+                listSlot !== null
+                ? lastSlot.left + lastSlot.width - listSlot.left
+                : count * ($.props.fallbackStride ?? DEFAULT_STRIDE)
+              : Math.max(containerRect.width, listSlot?.width ?? containerRect.width)
           const delta = computeAutoScroll(
             { x: drag.originX + drag.x, y: drag.originY + drag.y },
             {
               rect: containerRect,
               scrollLeft: $.model.scrollLeft,
               scrollTop: $.model.scrollTop,
-              scrollWidth: Math.max(containerRect.width, listSlot?.width ?? containerRect.width),
+              scrollWidth: totalWidth,
               scrollHeight: totalHeight
             },
             deltaMs,
-            options.autoScroll
+            { axis, ...options.autoScroll }
           )
           if (delta.x === 0 && delta.y === 0) {
             return $.model
@@ -628,14 +637,15 @@ export const createSortable = (options: CreateSortableOptions = {}): SortableCom
             $.model.reduceMotion,
             before.selectedIds.length > 1 ? before.selectedIds : $.props.selectedIds
           )
-          const origin = {
-            top: rect.top - index * itemHeight + $.model.scrollTop,
-            left: rect.left,
-            width: rect.width
-          }
           const transitions: Array<DragTransition> = []
           let current = step(items, before, measured, dragOptions)
           transitions.push(...current.transitions)
+          const baseRect = current.drag.slots[index] ?? rect
+          const origin = {
+            top: baseRect.top - index * itemHeight + $.model.scrollTop,
+            left: baseRect.left,
+            width: baseRect.width
+          }
           for (let i = 0; i < count; i++) {
             if ((i < win.startIndex || i >= win.endIndex) && current.drag.slots[i] === null) {
               current = step(
@@ -798,7 +808,9 @@ export const createSortable = (options: CreateSortableOptions = {}): SortableCom
         const disabled = listDisabled || entry.disabled === true
         const selected = selectedSet.has(id)
         const isDragging =
-          moving && (index === drag.from || (selected && drag.selectedIds.includes(id)))
+          moving &&
+          (index === drag.from ||
+            (activeSelectedIndices !== undefined && activeSelectedIndices.includes(index)))
         const placeholder = isDragging && feedback !== "none" && feedback !== "move"
         const movingInPlace = isDragging && feedback === "move"
         const animateLayout =
@@ -891,7 +903,7 @@ export const createSortable = (options: CreateSortableOptions = {}): SortableCom
         phase: drag.phase,
         dragging: moving,
         active,
-        count: drag.selectedIds.length > 1 ? drag.selectedIds.length : 1,
+        count: activeSelectedIndices !== undefined ? activeSelectedIndices.length : 1,
         overlayVisible,
         announcement: model.announcement ?? undefined,
         visible,

@@ -338,7 +338,7 @@ export const createDndContext = (options: CreateDndContextOptions = {}): DndCont
           return $.evolve(idleFields)
         }
         const announcement = DndContextAnnouncement.Cancelled({ id: activeId })
-        if ($.model.reduceMotion) {
+        if ($.model.reduceMotion || options.dropAnimation?.disabled === true) {
           return $.evolve({ ...idleFields, announcement }).emit(
             DndContextEvents.CancelledDrag({ id: activeId })
           )

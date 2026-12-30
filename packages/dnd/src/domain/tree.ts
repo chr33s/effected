@@ -184,7 +184,7 @@ export function getProjection(
   const nextItem = reordered[newIndex + 1]
 
   const maxDepth = previousItem !== undefined ? previousItem.depth + 1 : 0
-  const minDepth = nextItem !== undefined ? nextItem.depth : 0
+  const minDepth = Math.min(maxDepth, nextItem !== undefined ? nextItem.depth : 0)
   const dragDepth = indentationWidth > 0 ? Math.round(dragOffsetX / indentationWidth) : 0
   const projectedDepth = activeItem.depth + dragDepth
   const depth = Num.clamp(projectedDepth, { minimum: minDepth, maximum: maxDepth })
@@ -198,8 +198,15 @@ export function getProjection(
     } else {
       for (let i = newIndex - 1; i >= 0; i--) {
         const candidate = reordered[i]
-        if (candidate !== undefined && candidate.depth === depth) {
+        if (candidate === undefined) {
+          continue
+        }
+        if (candidate.depth === depth) {
           parentId = candidate.parentId
+          break
+        }
+        if (candidate.depth === depth - 1) {
+          parentId = candidate.id
           break
         }
       }

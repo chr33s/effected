@@ -301,5 +301,44 @@ describe("auto-scroll and virtualization", () => {
       width: 300,
       height: 50
     })
+
+    // Partially scrolled viewport includes the trailing partially visible row even with overscan 0
+    const partial = computeVirtualWindow(25, 10, {
+      itemHeight: 50,
+      viewportHeight: 100,
+      overscan: 0
+    })
+    assert.deepEqual(partial, { startIndex: 0, endIndex: 3, offsetTop: 0, totalHeight: 500 })
+
+    // Negative viewportHeight / overscan never invert the window
+    const clamped = computeVirtualWindow(0, 10, {
+      itemHeight: 50,
+      viewportHeight: -10,
+      overscan: -2
+    })
+    assert.ok(clamped.startIndex <= clamped.endIndex)
+  })
+
+  it("respects rtl in unmeasured gridKeyboardCoordinates fallback", () => {
+    const ltr = gridKeyboardCoordinates({
+      key: "ArrowRight",
+      activeIndex: 1,
+      overIndex: 1,
+      rects: [],
+      axis: "both",
+      count: 4,
+      rtl: false
+    })
+    const rtl = gridKeyboardCoordinates({
+      key: "ArrowRight",
+      activeIndex: 1,
+      overIndex: 1,
+      rects: [],
+      axis: "both",
+      count: 4,
+      rtl: true
+    })
+    assert.equal(ltr?.overIndex, 2)
+    assert.equal(rtl?.overIndex, 0)
   })
 })

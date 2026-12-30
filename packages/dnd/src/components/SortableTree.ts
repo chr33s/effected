@@ -765,8 +765,8 @@ export const createSortableTree = (
             // Its own keydown handler keeps Space and Enter from reaching the row.
             .on(
               "keydown",
-              ({ key }) =>
-                key === " " || key === "Enter"
+              ({ alt, composing, ctrl, key, meta, shift }) =>
+                !composing && !alt && !ctrl && !meta && !shift && (key === " " || key === "Enter")
                   ? SortableTreeMessage.ClickedToggle({ id })
                   : undefined,
               preventDefault

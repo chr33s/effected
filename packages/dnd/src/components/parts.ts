@@ -200,11 +200,13 @@ export const withDragHandlers = <
     .on(
       "keydown",
       (payload: unknown) => {
-        if (!isKeyPayload(payload)) {
+        if (!isKeyPayload(payload) || payload.composing) {
           return undefined
         }
-        const { key } = payload
-        return ((key === " " || key === "Enter") &&
+        const { alt, ctrl, key, meta, shift } = payload
+        const unmodified = !alt && !ctrl && !meta && !shift
+        return (unmodified &&
+          (key === " " || key === "Enter") &&
           ((!disabled && phase === "idle") || keyboardDragging)) ||
           (key === "Escape" && phase !== "idle") ||
           (keyboardDragging && navigates(payload))
