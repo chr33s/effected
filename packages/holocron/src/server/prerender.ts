@@ -22,6 +22,7 @@ import {
   generateLlmsTxt
 } from "../domain/ai-exports.ts"
 import { generateRobotsTxt, generateSitemapXml } from "../domain/seo.ts"
+import { collectHiddenNavSlugs } from "../domain/site.ts"
 import type { HolocronSite } from "../domain/site.ts"
 import { renderHolocronHtml } from "./http.ts"
 import type { RenderPageOptions } from "./http.ts"
@@ -71,7 +72,11 @@ const writeOutFile = (
   Effect.try({
     try: () => {
       const cleanRel = relPath.replace(/^\/+/, "")
-      const full = path.join(outDir, cleanRel)
+      const resolvedOut = path.resolve(outDir)
+      const full = path.resolve(resolvedOut, cleanRel)
+      if (full !== resolvedOut && !full.startsWith(`${resolvedOut}${path.sep}`)) {
+        throw new Error(`Output path "${relPath}" escapes target directory "${outDir}"`)
+      }
       fs.mkdirSync(path.dirname(full), { recursive: true })
       fs.writeFileSync(full, content, "utf8")
       written.push(cleanRel)
@@ -100,13 +105,19 @@ export const prerenderSite = (
     const origin = options?.origin ?? site.config.seo.siteUrl ?? ""
     const base = site.config.basePath
     const basePrefix = base.length > 0 ? `${base.slice(1)}/` : ""
+    const staticRenderOptions: RenderPageOptions = { ...options, static: true }
 
-    // 1. Render every compiled page's HTML and raw `.md`
+    // 1. Render every compiled page's HTML and raw `.md` (deduplicated by href)
     const rawBySlug: Record<string, string> = {}
     const allPages = Object.values(site.pagesBySlug).map((p) => p.meta)
+    const renderedHrefs = new Set<string>()
     for (const [slug, page] of Object.entries(site.pagesBySlug)) {
       rawBySlug[slug] = page.raw
-      const { html } = yield* renderHolocronHtml(site, page.meta.href, options)
+      if (site.slugByHref[page.meta.href] !== slug || renderedHrefs.has(page.meta.href)) {
+        continue
+      }
+      renderedHrefs.add(page.meta.href)
+      const { html } = yield* renderHolocronHtml(site, page.meta.href, staticRenderOptions)
       const relHref = page.meta.href.replace(/^\/+/, "")
       const htmlRel = relHref.length === 0 ? "index.html" : `${relHref}/index.html`
       yield* writeOutFile(outDir, htmlRel, html, written)
@@ -119,7 +130,7 @@ export const prerenderSite = (
     }
 
     // 2. Render 404.html scoped to basePath (using `/__404__` sentinel which `notFoundView` hides cleanly)
-    const { html: notFoundHtml } = yield* renderHolocronHtml(site, "/__404__", options)
+    const { html: notFoundHtml } = yield* renderHolocronHtml(site, "/__404__", staticRenderOptions)
     yield* writeOutFile(outDir, `${basePrefix}404.html`, notFoundHtml, written)
 
     // 3. AI discovery files (scoped to basePath)
@@ -143,10 +154,11 @@ export const prerenderSite = (
     )
 
     // 4. SEO files (scoped to basePath so root site files are never overwritten)
+    const hiddenSlugs = collectHiddenNavSlugs(site)
     yield* writeOutFile(
       outDir,
       `${basePrefix}sitemap.xml`,
-      generateSitemapXml(site.config, site.navigation, origin, allPages),
+      generateSitemapXml(site.config, site.navigation, origin, allPages, hiddenSlugs),
       written
     )
     yield* writeOutFile(

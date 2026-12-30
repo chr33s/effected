@@ -53,7 +53,8 @@ export const generateSitemapXml = (
   config: HolocronConfig,
   navigation: Navigation,
   origin = "",
-  allPages?: ReadonlyArray<NavPage>
+  allPages?: ReadonlyArray<NavPage>,
+  hiddenSlugs?: ReadonlySet<string>
 ): string => {
   const baseOrigin = resolveOrigin(config, origin)
   const navPages = collectVisiblePages(navigation).filter(isIndexablePage)
@@ -62,7 +63,11 @@ export const generateSitemapXml = (
 
   if (config.seo.indexing === "all" && allPages !== undefined) {
     for (const page of allPages) {
-      if (!seen.has(page.href) && isIndexablePage(page)) {
+      if (
+        !seen.has(page.href) &&
+        !(hiddenSlugs?.has(page.slug) ?? false) &&
+        isIndexablePage(page)
+      ) {
         seen.add(page.href)
         pages.push(page)
       }
@@ -83,14 +88,17 @@ export const generateSitemapXml = (
 }
 
 /**
- * Generate `/robots.txt` pointing crawlers to `/sitemap.xml`.
+ * Generate `/robots.txt` pointing crawlers to `/sitemap.xml` when an absolute
+ * origin is known.
  *
  * @since 0.1.0
  * @category seo
  */
 export const generateRobotsTxt = (config: HolocronConfig, origin = ""): string => {
   const baseOrigin = resolveOrigin(config, origin)
-  const sitemapUrl = `${baseOrigin}${config.basePath}/sitemap.xml`
-  const lines = ["User-agent: *", "Allow: /", "", `Sitemap: ${sitemapUrl}`]
+  const lines = ["User-agent: *", "Allow: /"]
+  if (/^https?:\/\//i.test(baseOrigin)) {
+    lines.push("", `Sitemap: ${baseOrigin}${config.basePath}/sitemap.xml`)
+  }
   return `${lines.join("\n")}\n`
 }

@@ -5,7 +5,7 @@
  * @since 0.1.0
  */
 import type { Markdown } from "effect/ui/html"
-import { Match, Schema } from "effect"
+import { Match, Predicate, Schema } from "effect"
 
 /**
  * Heading entry extracted from a Markdown document.
@@ -72,6 +72,18 @@ export const slugifyHeading = (text: string): string =>
  */
 export class HeadingSlugger {
   readonly #counts = new Map<string, number>()
+
+  constructor(initialCounts?: Readonly<Record<string, number>>) {
+    if (initialCounts !== undefined) {
+      for (const [k, v] of Object.entries(initialCounts)) {
+        this.#counts.set(k, v)
+      }
+    }
+  }
+
+  snapshot(): Record<string, number> {
+    return Object.fromEntries(this.#counts)
+  }
 
   slug(text: string): string {
     const base = slugifyHeading(text) || "section"
@@ -196,15 +208,30 @@ export const extractDocumentText = (blocks: ReadonlyArray<Markdown.Block>): stri
  */
 export const extractHeadings = (
   document: Markdown.Document,
-  options?: { readonly minDepth?: number; readonly maxDepth?: number }
+  options?: {
+    readonly minDepth?: number
+    readonly maxDepth?: number
+    readonly stripLeadingTitle?: string | undefined
+  }
 ): ReadonlyArray<NavHeading> => {
   const minDepth = options?.minDepth ?? 2
   const maxDepth = options?.maxDepth ?? 6
+  const stripTitle = options?.stripLeadingTitle?.trim().toLowerCase()
+  const first = document.blocks[0]
+  const blocks =
+    stripTitle !== undefined &&
+    first !== undefined &&
+    Predicate.isTagged(first, "Heading") &&
+    first.level === 1 &&
+    extractInlineText(first.content).trim().toLowerCase() === stripTitle
+      ? document.blocks.slice(1)
+      : document.blocks
+
   const slugger = new HeadingSlugger()
   const headings: Array<NavHeading> = []
 
-  const walk = (blocks: ReadonlyArray<Markdown.Block>): void => {
-    for (const block of blocks) {
+  const walk = (list: ReadonlyArray<Markdown.Block>): void => {
+    for (const block of list) {
       Match.value(block).pipe(
         Match.tag("Heading", (h) => {
           const text = extractInlineText(h.content).trim()
@@ -222,8 +249,8 @@ export const extractHeadings = (
         Match.tag("Blockquote", (bq) => {
           walk(bq.blocks)
         }),
-        Match.tag("List", (list) => {
-          for (const item of list.items) {
+        Match.tag("List", (listBlock) => {
+          for (const item of listBlock.items) {
             walk(item.blocks)
           }
         }),
@@ -232,7 +259,7 @@ export const extractHeadings = (
     }
   }
 
-  walk(document.blocks)
+  walk(blocks)
   return headings
 }
 

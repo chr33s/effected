@@ -44,6 +44,8 @@ export interface MatchedRedirect {
 
 /**
  * Substitute `:name` and `:splat` placeholders in a destination template.
+ * Param names must begin with an ASCII letter or underscore so numeric URL
+ * ports (e.g. `https://example.com:8080/docs`) are preserved untouched.
  *
  * @since 0.1.0
  * @category utilities
@@ -51,7 +53,45 @@ export interface MatchedRedirect {
 export const interpolateDestination = (
   template: string,
   params: Readonly<Record<string, string>>
-): string => template.replaceAll(/:(\w+)/g, (_, name: string) => params[name] ?? "")
+): string =>
+  template.replaceAll(/:([A-Za-z_]\w*)/g, (_, name: string) =>
+    Object.hasOwn(params, name) ? (params[name] ?? "") : ""
+  )
+
+/**
+ * Whether a resolved redirect destination is safe to emit in an HTTP
+ * `Location` header (no CR/LF header injection, no `javascript:`/`vbscript:`/`data:`
+ * scheme, and no protocol-relative open redirect unless the template itself
+ * was explicitly absolute `http://` or `https://`).
+ *
+ * @since 0.1.5
+ * @category predicates
+ */
+export const isSafeRedirectDestination = (destination: string, template?: string): boolean => {
+  if (
+    destination.length === 0 ||
+    destination.includes("\r") ||
+    destination.includes("\n") ||
+    destination.includes("\0")
+  ) {
+    return false
+  }
+  const trimmed = destination.trim()
+  if (/^(?:javascript|vbscript|data):/i.test(trimmed)) {
+    return false
+  }
+  if (trimmed.startsWith("//") || trimmed.startsWith("/\\")) {
+    return false
+  }
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  if (hasScheme) {
+    const templateIsHttp = template === undefined || /^https?:\/\//i.test(template.trim())
+    if (!templateIsHttp || !/^https?:\/\//i.test(trimmed)) {
+      return false
+    }
+  }
+  return true
+}
 
 /**
  * Deduplicate redirect rules — first declaration wins for the same source.
@@ -141,6 +181,16 @@ const bySpecificityDesc: Order.Order<RedirectRule> = Order.flip(
 )
 
 /**
+ * Deduplicate and sort redirect rules by descending specificity (exact > `:param` > `*`).
+ *
+ * @since 0.1.5
+ * @category utilities
+ */
+export const normalizeRedirects = (
+  rules: ReadonlyArray<RedirectRule>
+): ReadonlyArray<RedirectRule> => Arr.sort(deduplicateRedirects(rules), bySpecificityDesc)
+
+/**
  * Resolve a pathname against redirect rules. Exact matches win over `:param`
  * matches, which win over `*` wildcards; ties preserve declaration order.
  *
@@ -151,14 +201,18 @@ export const resolveRedirect = (
   rules: ReadonlyArray<RedirectRule>,
   pathname: string
 ): Option.Option<MatchedRedirect> => {
-  const sorted = Arr.sort(deduplicateRedirects(rules), bySpecificityDesc)
+  const sorted = normalizeRedirects(rules)
 
   for (const rule of sorted) {
     const matched = matchRedirectSource(rule.source, pathname)
     if (Option.isSome(matched)) {
+      const destination = interpolateDestination(rule.destination, matched.value)
+      if (!isSafeRedirectDestination(destination, rule.destination)) {
+        return Option.none()
+      }
       return Option.some({
         source: rule.source,
-        destination: interpolateDestination(rule.destination, matched.value),
+        destination,
         status: rule.permanent === false ? 302 : 301,
         params: matched.value
       })

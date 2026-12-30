@@ -62,7 +62,7 @@ export type SearchResult = typeof SearchResult.Type
 const tokenize = (input: string): ReadonlyArray<string> =>
   input
     .toLowerCase()
-    .split(/[^a-z0-9_-]+/i)
+    .split(/[^\p{L}\p{N}_-]+/u)
     .filter((token) => token.length > 0)
 
 const buildSnippet = (body: string, description: string, terms: ReadonlyArray<string>): string => {
@@ -70,7 +70,11 @@ const buildSnippet = (body: string, description: string, terms: ReadonlyArray<st
   if (source.length === 0) {
     return ""
   }
-  const lower = source.toLowerCase()
+  const clean = source.replaceAll(/\s+/g, " ").trim()
+  if (clean.length === 0) {
+    return ""
+  }
+  const lower = clean.toLowerCase()
   let matchIndex = -1
   for (const term of terms) {
     const idx = lower.indexOf(term)
@@ -78,7 +82,6 @@ const buildSnippet = (body: string, description: string, terms: ReadonlyArray<st
       matchIndex = idx
     }
   }
-  const clean = source.replaceAll(/\s+/g, " ").trim()
   if (matchIndex === -1) {
     return clean.length > 140 ? `${clean.slice(0, 140).trimEnd()}…` : clean
   }
@@ -121,7 +124,7 @@ export const searchDocs = (
   query: string,
   options?: { readonly limit?: number }
 ): ReadonlyArray<SearchResult> => {
-  const limit = options?.limit ?? 12
+  const limit = Math.max(0, options?.limit ?? 12)
   const terms = tokenize(query)
   if (terms.length === 0) {
     return entries.slice(0, limit).map((entry) => ({

@@ -38,6 +38,10 @@ const SidebarCollapsibleGroup = Html.component({
   slots: ["content"]
 }).make({
   init: ({ props }) => ({ open: props.defaultOpen }),
+  onPropsChange: (props, previous) =>
+    props.defaultOpen && !previous.defaultOpen
+      ? CollapsibleGroupMessage.Toggled({ open: true })
+      : undefined,
   update: {
     Toggled: (_, { open }) => ({ open })
   },
@@ -87,6 +91,7 @@ const renderPageLink = <Msg>(
   h: Html.H<Msg>,
   page: NavPage,
   currentPath: string,
+  basePath?: string,
   onNavigate?: (href: string) => Msg
 ): View.Content<Msg> =>
   docLink(h, {
@@ -95,6 +100,7 @@ const renderPageLink = <Msg>(
     className: "hc-nav-link",
     active: page.href === currentPath,
     ariaCurrent: "page",
+    basePath,
     onNavigate
   }).children(
     h.span.class("hc-nav-link-text").children(page.frontmatter.sidebarTitle ?? page.title),
@@ -110,7 +116,8 @@ const renderGroupEntries = <Msg>(
   h: Html.H<Msg>,
   group: NavGroup,
   currentPath: string,
-  depth: number,
+  pathPrefix: string,
+  basePath?: string,
   onNavigate?: (href: string) => Msg
 ): View.Content<Msg> =>
   h.ul.class("hc-nav-list").children(
@@ -120,28 +127,29 @@ const renderGroupEntries = <Msg>(
           return undefined
         }
         return h.li
-          .key(entry.href)
+          .key(`${entry.href}-${idx}`)
           .class("hc-nav-item")
-          .children(renderPageLink(h, entry, currentPath, onNavigate))
+          .children(renderPageLink(h, entry, currentPath, basePath, onNavigate))
       }
       if (!hasVisibleSidebarEntries(entry)) {
         return undefined
       }
       const containsActive = groupContainsHref(entry, currentPath)
       const defaultOpen = entry.expanded === true || containsActive
+      const nextPrefix = `${pathPrefix}.${idx}`
       return h.li
         .key(`${entry.group}-${idx}`)
         .class("hc-nav-item")
         .children(
           SidebarCollapsibleGroup(h, {
-            key: `subgroup-${depth}-${entry.group}-${idx}`,
+            key: `subgroup-${nextPrefix}-${entry.group}`,
             props: {
               label: entry.group,
               defaultOpen,
               ...(entry.tag !== undefined ? { tag: entry.tag } : null)
             },
             slots: {
-              content: renderGroupEntries(h, entry, currentPath, depth + 1, onNavigate)
+              content: renderGroupEntries(h, entry, currentPath, nextPrefix, basePath, onNavigate)
             }
           })
         )
@@ -160,6 +168,7 @@ export const sideNavView = <Msg>(
     readonly groups: ReadonlyArray<NavGroup>
     readonly anchors?: ReadonlyArray<ConfigAnchor> | undefined
     readonly pathname: string
+    readonly basePath?: string | undefined
     readonly onNavigate?: ((href: string) => Msg) | undefined
   }
 ) => {
@@ -173,11 +182,12 @@ export const sideNavView = <Msg>(
     .children(
       visibleAnchors.length > 0
         ? h.div.class("hc-nav-anchors").children(
-            visibleAnchors.map((anchor) =>
+            visibleAnchors.map((anchor, idx) =>
               docLink(h, {
-                key: anchor.href,
+                key: `${anchor.href}-${idx}`,
                 href: anchor.href,
                 className: "hc-nav-anchor",
+                basePath: options.basePath,
                 onNavigate: options.onNavigate
               }).children(anchor.anchor)
             )
@@ -192,11 +202,24 @@ export const sideNavView = <Msg>(
               .class("hc-nav-group-header")
               .children(
                 group.rootPage !== undefined && isVisibleNavPage(group.rootPage)
-                  ? renderPageLink(h, group.rootPage, currentPath, options.onNavigate)
+                  ? renderPageLink(
+                      h,
+                      group.rootPage,
+                      currentPath,
+                      options.basePath,
+                      options.onNavigate
+                    )
                   : h.span.class("hc-nav-group-title").children(group.group),
                 group.tag !== undefined ? h.span.class("hc-nav-tag").children(group.tag) : undefined
               ),
-            renderGroupEntries(h, group, currentPath, 0, options.onNavigate)
+            renderGroupEntries(
+              h,
+              group,
+              currentPath,
+              String(idx),
+              options.basePath,
+              options.onNavigate
+            )
           )
       )
     )

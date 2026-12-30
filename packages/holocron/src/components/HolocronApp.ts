@@ -14,6 +14,7 @@ import { Html, HtmlHead, HtmlSubscription } from "effect/ui/html"
 import { Effect, Match, Option, Schema } from "effect"
 import {
   findFirstPageInTab,
+  findPageByHref,
   getActiveGroups,
   getActiveTab,
   getBreadcrumbs,
@@ -22,7 +23,7 @@ import {
 } from "../domain/navigation.ts"
 import type { NavDropdownItem, NavVersionItem } from "../domain/navigation.ts"
 import { HolocronSite, lookupPageByPathname } from "../domain/site.ts"
-import { docLink } from "../internal/helpers.ts"
+import { docLink, isSafeCssColor } from "../internal/helpers.ts"
 import { renderHolocronDocument } from "../markdown/render.ts"
 import {
   bannerView,
@@ -104,6 +105,7 @@ export type HolocronAppProps = typeof HolocronAppProps.Type
 
 const HolocronAppModel = Schema.Struct({
   pathname: Schema.String,
+  pendingHash: Schema.String,
   theme: ThemePreference,
   systemDark: Schema.Boolean,
   searchOpen: Schema.Boolean,
@@ -215,12 +217,8 @@ const resolveActiveDropdown = (
     return undefined
   }
   for (const d of visible) {
-    if (d.navigation !== undefined) {
-      const tab = getActiveTab(d.navigation.tabs, pathname)
-      const first = findFirstPageInTab(tab)
-      if (Option.isSome(first) && first.value.href === pathname) {
-        return d
-      }
+    if (d.navigation !== undefined && Option.isSome(findPageByHref(d.navigation.tabs, pathname))) {
+      return d
     }
     if (d.href !== undefined && normalizePathname(d.href) === pathname) {
       return d
@@ -229,32 +227,35 @@ const resolveActiveDropdown = (
   return visible[0]
 }
 
-const firstHrefOfVersion = (version: NavVersionItem): string => {
-  if (version.pageHrefs[0] !== undefined) {
-    return version.pageHrefs[0]
-  }
-  const firstTab = version.navigation.tabs[0]
-  if (firstTab !== undefined) {
-    const first = findFirstPageInTab(firstTab)
+const firstHrefOfVersion = (version: NavVersionItem, fallbackHref: string): string => {
+  for (const tab of version.navigation.tabs) {
+    if (tab.hidden === true) {
+      continue
+    }
+    const first = findFirstPageInTab(tab)
     if (Option.isSome(first)) {
       return first.value.href
     }
   }
-  return "/"
+  return fallbackHref
 }
 
-const firstHrefOfDropdown = (dropdown: NavDropdownItem): string => {
+const firstHrefOfDropdown = (dropdown: NavDropdownItem, fallbackHref: string): string => {
   if (dropdown.href !== undefined) {
     return dropdown.href
   }
-  const firstTab = dropdown.navigation?.tabs[0]
-  if (firstTab !== undefined) {
-    const first = findFirstPageInTab(firstTab)
-    if (Option.isSome(first)) {
-      return first.value.href
+  if (dropdown.navigation !== undefined) {
+    for (const tab of dropdown.navigation.tabs) {
+      if (tab.hidden === true) {
+        continue
+      }
+      const first = findFirstPageInTab(tab)
+      if (Option.isSome(first)) {
+        return first.value.href
+      }
     }
   }
-  return "/"
+  return fallbackHref
 }
 
 /**
@@ -269,15 +270,18 @@ export const HolocronApp = Html.component({
   model: HolocronAppModel,
   message: HolocronAppMessage
 }).make({
-  init: ($) =>
-    $.set({
+  init: ($) => {
+    const base = $.set({
       pathname: normalizePathname($.props.initialPathname),
+      pendingHash: "",
       theme: $.props.site.config.appearance.default,
       systemDark: false,
       searchOpen: false,
       drawerOpen: false,
       bannerDismissed: false
-    }).run(ReadStoredTheme.make()),
+    })
+    return $.props.site.config.appearance.strict ? base : base.run(ReadStoredTheme.make())
+  },
   subscriptions: ($) => [
     Router.subscription(HolocronRoute, pathnameToRoute($.model.pathname), (route) =>
       HolocronAppMessage.RouteChanged({ pathname: routeToPathname(route) })
@@ -285,14 +289,18 @@ export const HolocronApp = Html.component({
     HtmlSubscription.onMediaQuery(SYSTEM_DARK_QUERY, (dark) =>
       HolocronAppMessage.ChangedSystemScheme({ dark })
     ),
-    HtmlSubscription.shortcuts([
-      {
-        key: "k",
-        mod: true,
-        whileModal: true,
-        message: HolocronAppMessage.ToggledSearch()
-      }
-    ])
+    ...($.props.site.config.search.enabled
+      ? [
+          HtmlSubscription.shortcuts([
+            {
+              key: "k",
+              mod: true,
+              whileModal: true,
+              message: HolocronAppMessage.ToggledSearch()
+            }
+          ])
+        ]
+      : [])
   ],
   head: ($) => {
     const pageOpt = lookupPageByPathname($.props.site, $.model.pathname)
@@ -379,13 +387,16 @@ export const HolocronApp = Html.component({
     }
 
     if (config.favicon !== undefined) {
-      entries.push(HtmlHead.link({ rel: "icon", href: config.favicon.light }))
+      const iconHref = isDarkModel($.model) ? config.favicon.dark : config.favicon.light
+      entries.push(HtmlHead.link({ rel: "icon", href: iconHref }))
     }
 
     if (Option.isSome(pageOpt)) {
       const fm = pageOpt.value.meta.frontmatter
       if (fm.robots !== undefined) {
         entries.push(HtmlHead.meta({ name: "robots", content: fm.robots }))
+      } else if (fm.hidden === true) {
+        entries.push(HtmlHead.meta({ name: "robots", content: "noindex" }))
       }
       if (fm.keywords !== undefined && fm.keywords.length > 0) {
         entries.push(HtmlHead.meta({ name: "keywords", content: fm.keywords.join(", ") }))
@@ -407,13 +418,28 @@ export const HolocronApp = Html.component({
   update: {
     Navigated: ($, { href }) => {
       const hash = extractHash(href)
-      const base = $.evolve({ searchOpen: false, drawerOpen: false }).run(
-        Command.asNoop(Router.push(HolocronRoute, pathnameToRoute(href)))
-      )
+      const targetPathname = normalizePathname(href)
+      if (targetPathname === $.model.pathname && hash.length > 1) {
+        return $.evolve({ searchOpen: false, drawerOpen: false, pendingHash: "" }).run(
+          ScrollToHash.make({ hash })
+        )
+      }
+      return $.evolve({
+        searchOpen: false,
+        drawerOpen: false,
+        pendingHash: hash.length > 1 ? hash : ""
+      }).run(Command.asNoop(Router.push(HolocronRoute, pathnameToRoute(href))))
+    },
+    RouteChanged: ($, { pathname }) => {
+      const hash = $.model.pendingHash
+      const base = $.evolve({
+        pathname: normalizePathname(pathname),
+        pendingHash: "",
+        searchOpen: false,
+        drawerOpen: false
+      })
       return hash.length > 1 ? base.run(ScrollToHash.make({ hash })) : base
     },
-    RouteChanged: ($, { pathname }) =>
-      $.evolve({ pathname: normalizePathname(pathname), searchOpen: false, drawerOpen: false }),
     ChangedTheme: ($, { theme }) => $.evolve({ theme }).run(PersistTheme.make({ theme })),
     SyncedTheme: ($, { theme }) => $.evolve({ theme }),
     ChangedSystemScheme: ($, { dark }) => $.evolve({ systemDark: dark }),
@@ -425,12 +451,17 @@ export const HolocronApp = Html.component({
   view: (h, model) => {
     const { site } = h.props
     const { config } = site
+    const fallbackHref = config.basePath || "/"
     const visibleVersions = site.versions.filter((v) => v.hidden !== true)
     const visibleDropdowns = site.dropdowns.filter((d) => d.hidden !== true)
     const activeVersion = resolveActiveVersion(visibleVersions, model.pathname)
     const activeDropdown = resolveActiveDropdown(visibleDropdowns, model.pathname)
-    const effectiveNav = activeVersion?.navigation.tabs ?? site.navigation
-    const effectiveAnchors = activeVersion?.navigation.anchors ?? config.navigation.anchors
+    const effectiveNav =
+      activeVersion?.navigation.tabs ?? activeDropdown?.navigation?.tabs ?? site.navigation
+    const effectiveAnchors =
+      activeVersion?.navigation.anchors ??
+      activeDropdown?.navigation?.anchors ??
+      config.navigation.anchors
 
     const activeTab = getActiveTab(effectiveNav, model.pathname)
     const activeGroups = getActiveGroups(effectiveNav, model.pathname)
@@ -449,19 +480,90 @@ export const HolocronApp = Html.component({
       groups: activeGroups,
       anchors: effectiveAnchors,
       pathname: model.pathname,
+      basePath: config.basePath,
       onNavigate
     })
 
-    const appStyle: Record<string, string> = {
-      "--hc-primary-light": config.colors.dark ?? config.colors.primary,
-      "--hc-primary-dark": config.colors.light ?? config.colors.primary
+    const versionSelect = (key: string) =>
+      visibleVersions.length > 1 && activeVersion !== undefined
+        ? NavSelect(h, {
+            key,
+            props: {
+              label: "Documentation version",
+              value: activeVersion.version,
+              items: visibleVersions.map((v) => ({ value: v.version, label: v.version }))
+            },
+            onEmit: {
+              Changed: ({ value }) => {
+                const target = visibleVersions.find((v) => v.version === value)
+                return target !== undefined
+                  ? HolocronAppMessage.Navigated({ href: firstHrefOfVersion(target, fallbackHref) })
+                  : undefined
+              }
+            }
+          })
+        : undefined
+
+    const dropdownSelect = (key: string) =>
+      visibleDropdowns.length > 1 && activeDropdown !== undefined
+        ? NavSelect(h, {
+            key,
+            props: {
+              label: "Documentation product",
+              value: activeDropdown.dropdown,
+              items: visibleDropdowns.map((d) => ({
+                value: d.dropdown,
+                label: d.dropdown
+              }))
+            },
+            onEmit: {
+              Changed: ({ value }) => {
+                const target = visibleDropdowns.find((d) => d.dropdown === value)
+                return target !== undefined
+                  ? HolocronAppMessage.Navigated({
+                      href: firstHrefOfDropdown(target, fallbackHref)
+                    })
+                  : undefined
+              }
+            }
+          })
+        : undefined
+
+    const primaryLight = config.colors.dark ?? config.colors.primary
+    const primaryDark = config.colors.light ?? config.colors.primary
+    const appStyle: Record<string, string> = {}
+    if (isSafeCssColor(primaryLight)) {
+      appStyle["--hc-primary-light"] = primaryLight
     }
-    if (config.colors.background?.light !== undefined) {
+    if (isSafeCssColor(primaryDark)) {
+      appStyle["--hc-primary-dark"] = primaryDark
+    }
+    if (
+      config.colors.background?.light !== undefined &&
+      isSafeCssColor(config.colors.background.light)
+    ) {
       appStyle["--hc-bg-light"] = config.colors.background.light
     }
-    if (config.colors.background?.dark !== undefined) {
+    if (
+      config.colors.background?.dark !== undefined &&
+      isSafeCssColor(config.colors.background.dark)
+    ) {
       appStyle["--hc-bg-dark"] = config.colors.background.dark
     }
+
+    const logoSrc = isDarkModel(model)
+      ? (config.logo.dark ?? config.logo.light)
+      : (config.logo.light ?? config.logo.dark)
+
+    const drawerSwitchers =
+      visibleVersions.length > 1 || visibleDropdowns.length > 1
+        ? h.div
+            .class("hc-drawer-switchers")
+            .children(
+              versionSelect("drawer-version-select"),
+              dropdownSelect("drawer-dropdown-select")
+            )
+        : undefined
 
     return h.div
       .class("hc-app")
@@ -485,7 +587,7 @@ export const HolocronApp = Html.component({
                 siteName: config.name,
                 onOpen: HolocronAppMessage.SetDrawerOpen({ open: true }),
                 onClose: HolocronAppMessage.SetDrawerOpen({ open: false }),
-                content: sidebarNode
+                content: h.div.children(drawerSwitchers, sidebarNode)
               }),
               docLink(h, {
                 href: config.logo.href,
@@ -493,53 +595,13 @@ export const HolocronApp = Html.component({
                 basePath: config.basePath,
                 onNavigate
               }).children(
-                config.logo.light !== undefined
-                  ? h.img
-                      .attr("src", config.logo.light)
-                      .attr("alt", config.name)
-                      .class("hc-brand-logo")
+                logoSrc !== undefined
+                  ? h.img.attr("src", logoSrc).attr("alt", config.name).class("hc-brand-logo")
                   : undefined,
                 h.span.class("hc-brand-name").children(config.logo.text ?? config.name)
               ),
-              visibleVersions.length > 1 && activeVersion !== undefined
-                ? NavSelect(h, {
-                    key: "version-select",
-                    props: {
-                      label: "Documentation version",
-                      value: activeVersion.version,
-                      items: visibleVersions.map((v) => ({ value: v.version, label: v.version }))
-                    },
-                    onEmit: {
-                      Changed: ({ value }) => {
-                        const target = visibleVersions.find((v) => v.version === value)
-                        return target !== undefined
-                          ? HolocronAppMessage.Navigated({ href: firstHrefOfVersion(target) })
-                          : undefined
-                      }
-                    }
-                  })
-                : undefined,
-              visibleDropdowns.length > 1 && activeDropdown !== undefined
-                ? NavSelect(h, {
-                    key: "dropdown-select",
-                    props: {
-                      label: "Documentation product",
-                      value: activeDropdown.dropdown,
-                      items: visibleDropdowns.map((d) => ({
-                        value: d.dropdown,
-                        label: d.dropdown
-                      }))
-                    },
-                    onEmit: {
-                      Changed: ({ value }) => {
-                        const target = visibleDropdowns.find((d) => d.dropdown === value)
-                        return target !== undefined
-                          ? HolocronAppMessage.Navigated({ href: firstHrefOfDropdown(target) })
-                          : undefined
-                      }
-                    }
-                  })
-                : undefined
+              versionSelect("version-select"),
+              dropdownSelect("dropdown-select")
             ),
             h.div.class("hc-header-right").children(
               config.search.enabled
@@ -557,9 +619,9 @@ export const HolocronApp = Html.component({
                     }
                   })
                 : undefined,
-              config.navbar.links.map((link) =>
+              config.navbar.links.map((link, idx) =>
                 docLink(h, {
-                  key: link.href,
+                  key: `${link.href}-${idx}`,
                   href: link.href,
                   className: "hc-header-link",
                   basePath: config.basePath,
@@ -588,46 +650,57 @@ export const HolocronApp = Html.component({
           tabBarView(h, {
             tabs: effectiveNav,
             activeTabName: activeTab.tab,
+            basePath: config.basePath,
             onNavigate
           })
         ),
         h.div.class("hc-shell").children(
-          pageMode !== "custom" ? h.aside.class("hc-sidebar-col").children(sidebarNode) : undefined,
+          pageMode !== "custom" && pageMode !== "center"
+            ? h.aside.class("hc-sidebar-col").children(sidebarNode)
+            : undefined,
           h.main.class("hc-main-col").children(
             Option.isSome(pageOpt)
-              ? h.article.class("hc-article").children(
-                  breadcrumbs.length > 0
-                    ? h.div.class("hc-breadcrumbs").children(breadcrumbs.join(" / "))
-                    : undefined,
-                  h.header
-                    .class("hc-page-header")
-                    .children(
-                      h.h1.class("hc-page-title").children(pageOpt.value.meta.title),
-                      pageOpt.value.meta.description !== undefined
-                        ? h.p.class("hc-page-description").children(pageOpt.value.meta.description)
-                        : undefined
-                    ),
-                  renderHolocronDocument(h, pageOpt.value.document, {
-                    onNavigate,
-                    basePath: config.basePath,
-                    demoteH1: true,
-                    stripLeadingTitle: pageOpt.value.meta.title,
-                    highlightedCode: pageOpt.value.highlightedCode
-                  }),
-                  paginationView(h, {
-                    prev: prevNext.prev,
-                    next: prevNext.next,
-                    onNavigate
-                  }),
-                  footerView(h, config)
-                )
+              ? h.article
+                  .key(pageOpt.value.meta.slug)
+                  .class("hc-article")
+                  .children(
+                    breadcrumbs.length > 0
+                      ? h.div.class("hc-breadcrumbs").children(breadcrumbs.join(" / "))
+                      : undefined,
+                    h.header
+                      .class("hc-page-header")
+                      .children(
+                        h.h1.class("hc-page-title").children(pageOpt.value.meta.title),
+                        pageOpt.value.meta.description !== undefined
+                          ? h.p
+                              .class("hc-page-description")
+                              .children(pageOpt.value.meta.description)
+                          : undefined
+                      ),
+                    renderHolocronDocument(h, pageOpt.value.document, {
+                      onNavigate,
+                      basePath: config.basePath,
+                      currentPathname: model.pathname,
+                      demoteH1: true,
+                      stripLeadingTitle: pageOpt.value.meta.title,
+                      highlightedCode: pageOpt.value.highlightedCode
+                    }),
+                    paginationView(h, {
+                      prev: prevNext.prev,
+                      next: prevNext.next,
+                      basePath: config.basePath,
+                      onNavigate
+                    }),
+                    footerView(h, config, onNavigate)
+                  )
               : h.div.class("hc-article").children(
                   notFoundView(h, {
                     pathname: model.pathname,
                     homeHref: config.logo.href,
+                    basePath: config.basePath,
                     onNavigate
                   }),
-                  footerView(h, config)
+                  footerView(h, config, onNavigate)
                 )
           ),
           showToc && Option.isSome(pageOpt)

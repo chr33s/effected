@@ -7,19 +7,78 @@ import { Markdown } from "effect/ui/html"
 import type { Html } from "effect/ui/html"
 
 /**
- * Normalize a URL pathname for matching (strip query/hash, remove trailing
- * slash except root `/`).
+ * Safely percent-decode a URL pathname without throwing on malformed sequences.
+ *
+ * @internal
+ */
+export const safeDecodePathname = (pathname: string): string => {
+  try {
+    return decodeURIComponent(pathname)
+  } catch {
+    return pathname
+  }
+}
+
+/**
+ * Normalize a URL pathname for matching (strip query/hash, collapse repeated
+ * slashes, remove trailing slashes except root `/`).
  *
  * @since 0.1.0
  * @category utilities
  */
 export const normalizePathname = (pathname: string): string => {
   const withoutQuery = pathname.replace(/[?#].*$/, "")
-  if (withoutQuery.length === 0 || withoutQuery === "/") {
+  if (withoutQuery.length === 0) {
     return "/"
   }
-  const leading = withoutQuery.startsWith("/") ? withoutQuery : `/${withoutQuery}`
-  return leading.length > 1 && leading.endsWith("/") ? leading.slice(0, -1) : leading
+  const collapsed = withoutQuery.replaceAll(/\/+/g, "/")
+  const leading = collapsed.startsWith("/") ? collapsed : `/${collapsed}`
+  const trimmed = leading.replace(/\/+$/, "")
+  return trimmed.length === 0 ? "/" : trimmed
+}
+
+/**
+ * Resolve a relative Markdown href (`./install`, `../api`, `guide#sec`)
+ * against the current page pathname. Absolute paths, hash-only links, and
+ * external URLs are returned as-is.
+ *
+ * @internal
+ */
+export const resolveRelativeHref = (href: string, currentPathname?: string): string => {
+  if (
+    currentPathname === undefined ||
+    href.length === 0 ||
+    href.startsWith("/") ||
+    href.startsWith("#") ||
+    isExternalHref(href)
+  ) {
+    return href
+  }
+  try {
+    const base = normalizePathname(currentPathname)
+    const dir = base === "/" ? "/" : `${base.slice(0, base.lastIndexOf("/") + 1)}`
+    const resolved = new URL(href, `https://holocron.local${dir}`)
+    return `${resolved.pathname}${resolved.search}${resolved.hash}`
+  } catch {
+    return href
+  }
+}
+
+/**
+ * Whether a CSS color value from config is safe to emit inside an inline
+ * `style` declaration (blocks `;`, `{`, `}`, `url(`, comments, and backslashes).
+ *
+ * @internal
+ */
+export const isSafeCssColor = (value: string): boolean => {
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > 128) {
+    return false
+  }
+  if (/[;{}<>\\]|\/\*|\*\/|url\s*\(|expression\s*\(|@import/i.test(trimmed)) {
+    return false
+  }
+  return /^[#a-zA-Z0-9(),.%\s/+_-]+$/.test(trimmed)
 }
 
 /**
@@ -87,29 +146,40 @@ export const docLink = <Msg>(
     readonly active?: boolean | undefined
     readonly ariaCurrent?: "page" | "true" | undefined
     readonly basePath?: string | undefined
+    readonly currentPathname?: string | undefined
+    readonly forceFullReload?: boolean | undefined
     readonly onNavigate?: ((href: string) => Msg) | undefined
   }
 ) => {
   const { onNavigate } = options
-  const href = Markdown.isAllowedUrl(options.href) ? options.href : "#"
+  const rawHref = resolveRelativeHref(options.href, options.currentPathname)
+  const href = Markdown.isAllowedUrl(rawHref) ? rawHref : "#"
   const external = isExternalHref(href)
   const isHash = href.startsWith("#")
   const inScope =
-    options.basePath === undefined || options.basePath.length === 0
-      ? true
-      : isWithinBasePath(href, options.basePath)
+    options.forceFullReload === true
+      ? false
+      : options.basePath === undefined || options.basePath.length === 0
+        ? true
+        : isWithinBasePath(href, options.basePath)
+  const rel = external ? "noopener noreferrer" : !isHash && !inScope ? "external" : undefined
   const base = (options.key !== undefined ? h.a.key(options.key) : h.a)
     .attr("href", href)
     .attr("title", options.title)
     .attr("target", external ? "_blank" : undefined)
-    .attr("rel", external ? "noopener noreferrer" : undefined)
+    .attr("rel", rel)
     .attr("aria-current", options.active === true ? (options.ariaCurrent ?? "page") : undefined)
     .attr("data-active", options.active === true ? "" : undefined)
 
   const styled = options.className !== undefined ? base.class(options.className) : base
 
   if (!external && !isHash && inScope && onNavigate !== undefined) {
-    return styled.on("click", () => onNavigate(href), { preventDefault: true })
+    return styled.on(
+      "click",
+      (e) =>
+        e.button === 0 && !e.meta && !e.ctrl && !e.shift && !e.alt ? onNavigate(href) : undefined,
+      { preventDefault: true }
+    )
   }
   return styled
 }

@@ -12,22 +12,50 @@ import type { HolocronConfig } from "./config.ts"
 import type { NavPage, Navigation } from "./navigation.ts"
 import { collectVisiblePages } from "./navigation.ts"
 
+const parseAcceptQuality = (acceptHeader: string, mediaType: string): number | undefined => {
+  let best: number | undefined
+  for (const part of acceptHeader.split(",")) {
+    const segments = part.split(";").map((s) => s.trim().toLowerCase())
+    const type = segments[0]
+    if (type !== mediaType) {
+      continue
+    }
+    let q = 1
+    for (let i = 1; i < segments.length; i++) {
+      const seg = segments[i]
+      if (seg !== undefined && seg.startsWith("q=")) {
+        const parsed = Number(seg.slice(2))
+        if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) {
+          q = parsed
+        }
+      }
+    }
+    if (best === undefined || q > best) {
+      best = q
+    }
+  }
+  return best
+}
+
 /**
  * Whether an incoming HTTP request prefers raw Markdown over HTML
- * (e.g. `Accept: text/markdown` or `Accept: text/plain`).
+ * (e.g. `Accept: text/markdown` or `Accept: text/plain`), respecting HTTP
+ * quality (`q=`) preferences.
  *
  * @since 0.1.0
  * @category predicates
  */
 export const isAgentMarkdownRequest = (acceptHeader: string | null | undefined): boolean => {
-  if (acceptHeader === null || acceptHeader === undefined) {
+  if (acceptHeader === null || acceptHeader === undefined || acceptHeader.trim().length === 0) {
     return false
   }
-  const lower = acceptHeader.toLowerCase()
-  return (
-    lower.includes("text/markdown") ||
-    (lower.includes("text/plain") && !lower.includes("text/html"))
-  )
+  const mdQ = parseAcceptQuality(acceptHeader, "text/markdown") ?? 0
+  const plainQ = parseAcceptQuality(acceptHeader, "text/plain") ?? 0
+  const htmlQ = parseAcceptQuality(acceptHeader, "text/html") ?? 0
+  if (mdQ > 0) {
+    return mdQ >= htmlQ
+  }
+  return plainQ > 0 && htmlQ === 0
 }
 
 /**
@@ -37,8 +65,20 @@ export const isAgentMarkdownRequest = (acceptHeader: string | null | undefined):
  * @category utilities
  */
 export const stripFrontmatter = (source: string): string => {
-  const match = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/.exec(source)
-  return match !== null ? source.slice(match[0].length).trimStart() : source
+  const cleaned = source.startsWith("\uFEFF") ? source.slice(1) : source
+  const lines = cleaned.split(/\r?\n/)
+  if (lines[0] === undefined || !/^---[ \t]*$/.test(lines[0])) {
+    return source
+  }
+  for (let i = 1; i < lines.length; i++) {
+    if (/^(?:---|\.\.\.)[ \t]*$/.test(lines[i] ?? "")) {
+      return lines
+        .slice(i + 1)
+        .join("\n")
+        .trimStart()
+    }
+  }
+  return source
 }
 
 /**

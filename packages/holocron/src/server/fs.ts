@@ -21,9 +21,11 @@ const walkMarkdownFiles = (
   currentDir: string,
   out: Record<string, string>
 ): void => {
-  const entries = fs.readdirSync(currentDir, { withFileTypes: true })
+  const entries = fs
+    .readdirSync(currentDir, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name))
   for (const entry of entries) {
-    if (entry.name.startsWith(".") && entry.name !== ".") {
+    if (entry.name.startsWith(".")) {
       continue
     }
     const full = path.join(currentDir, entry.name)

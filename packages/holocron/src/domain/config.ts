@@ -9,7 +9,7 @@
  */
 import { Jsonc } from "@chr33s/effected-jsonc"
 import { Effect, Option, Schema } from "effect"
-import { RedirectRule } from "./redirects.ts"
+import { RedirectRule, normalizeRedirects } from "./redirects.ts"
 
 /**
  * Error raised when a Holocron config file cannot be parsed or decoded.
@@ -575,13 +575,25 @@ const normalizeNavBlock = (
   return { tabs, anchors }
 }
 
-const normalizeBasePath = (raw: unknown): string => {
+const normalizeBasePath = (raw: unknown): Effect.Effect<string, ConfigError> => {
   const s = asString(raw)
-  if (s === undefined || s === "/") {
-    return ""
+  if (s === undefined) {
+    return Effect.succeed("")
   }
-  const leading = s.startsWith("/") ? s : `/${s}`
-  return leading.endsWith("/") ? leading.slice(0, -1) : leading
+  const collapsed = s.replaceAll("\\", "/").replaceAll(/\/+/g, "/")
+  const trimmed = collapsed.replaceAll(/^\/+|\/+$/g, "")
+  if (trimmed.length === 0) {
+    return Effect.succeed("")
+  }
+  const segments = trimmed.split("/")
+  if (segments.some((seg) => seg === "." || seg === "..")) {
+    return Effect.fail(
+      new ConfigError({
+        message: `Invalid basePath "${s}": path traversal segments ("." or "..") are not allowed`
+      })
+    )
+  }
+  return Effect.succeed(`/${trimmed}`)
 }
 
 /**
@@ -591,14 +603,14 @@ const normalizeBasePath = (raw: unknown): string => {
  * @category constructors
  */
 export const normalizeConfig = (raw: unknown): Effect.Effect<HolocronConfig, ConfigError> =>
-  Effect.suspend(() => {
+  Effect.gen(function* () {
     if (!isRecord(raw)) {
-      return Effect.fail(new ConfigError({ message: "Holocron config must be a JSON object" }))
+      return yield* new ConfigError({ message: "Holocron config must be a JSON object" })
     }
 
     const name = asString(raw["name"]) ?? "Documentation"
     const description = asString(raw["description"])
-    const basePath = normalizeBasePath(raw["basePath"])
+    const basePath = yield* normalizeBasePath(raw["basePath"])
 
     // Logo
     const rawLogo = raw["logo"]
@@ -625,9 +637,11 @@ export const normalizeConfig = (raw: unknown): Effect.Effect<HolocronConfig, Con
       favicon = { light: rawFavicon, dark: rawFavicon }
     } else if (isRecord(rawFavicon)) {
       const light = asString(rawFavicon["light"])
-      const dark = asString(rawFavicon["dark"]) ?? light
-      if (light !== undefined && dark !== undefined) {
-        favicon = { light, dark }
+      const dark = asString(rawFavicon["dark"])
+      const resolvedLight = light ?? dark
+      const resolvedDark = dark ?? light
+      if (resolvedLight !== undefined && resolvedDark !== undefined) {
+        favicon = { light: resolvedLight, dark: resolvedDark }
       }
     }
 
@@ -791,14 +805,21 @@ export const normalizeConfig = (raw: unknown): Effect.Effect<HolocronConfig, Con
       }
     }
 
-    // If top-level tabs are empty and versions exist, lift the default version's tabs.
-    // A hidden version is never lifted: its pages would become public navigation.
+    // If top-level tabs are empty and versions or dropdowns exist, lift the
+    // default visible version's (or first visible dropdown's) tabs.
+    // A hidden version/dropdown is never lifted: its pages would become public navigation.
     const visibleVersions = versions.filter((v) => v.hidden !== true)
     const liftedVersion = visibleVersions.find((v) => v.default === true) ?? visibleVersions[0]
+    const visibleDropdowns = dropdowns.filter((d) => d.hidden !== true)
+    const liftedDropdown = visibleDropdowns.find((d) => d.navigation !== undefined)
     const effectiveTabs =
-      baseNav.tabs.length > 0 ? baseNav.tabs : (liftedVersion?.navigation.tabs ?? [])
+      baseNav.tabs.length > 0
+        ? baseNav.tabs
+        : (liftedVersion?.navigation.tabs ?? liftedDropdown?.navigation?.tabs ?? [])
     const effectiveAnchors =
-      baseNav.anchors.length > 0 ? baseNav.anchors : (liftedVersion?.navigation.anchors ?? [])
+      baseNav.anchors.length > 0
+        ? baseNav.anchors
+        : (liftedVersion?.navigation.anchors ?? liftedDropdown?.navigation?.anchors ?? [])
 
     // Footer
     const rawFooter = isRecord(raw["footer"]) ? raw["footer"] : {}
@@ -892,7 +913,7 @@ export const normalizeConfig = (raw: unknown): Effect.Effect<HolocronConfig, Con
       ...(twitterHandle !== undefined ? { twitterHandle } : null)
     }
 
-    return Effect.succeed({
+    return {
       name,
       ...(description !== undefined ? { description } : null),
       basePath,
@@ -916,10 +937,10 @@ export const normalizeConfig = (raw: unknown): Effect.Effect<HolocronConfig, Con
         links: footerLinks,
         ...(poweredBy !== undefined ? { poweredBy } : null)
       },
-      redirects,
+      redirects: normalizeRedirects(redirects),
       search,
       seo
-    })
+    }
   })
 
 /**

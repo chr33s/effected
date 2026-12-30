@@ -13,7 +13,7 @@ import { HolocronBlockIslandSchemas, HolocronInlineIslandSchemas } from "../mark
 import { HighlightLines, codeBlockKey } from "../markdown/tokens.ts"
 import { ConfigError, HolocronConfig, parseConfigSource } from "./config.ts"
 import type { ConfigNavGroup, ConfigNavTab } from "./config.ts"
-import { RawPageFrontmatter, normalizeFrontmatter } from "./frontmatter.ts"
+import { extractFrontmatterBlock, normalizeFrontmatter } from "./frontmatter.ts"
 import {
   NavDropdownItem,
   NavPage,
@@ -95,6 +95,12 @@ export interface BuildSiteInput {
   readonly highlight?: ((code: string, language?: string) => HighlightLines) | undefined
 }
 
+const hasTraversalSegment = (rawPath: string): boolean =>
+  rawPath
+    .replaceAll("\\", "/")
+    .split("/")
+    .some((seg) => seg === "." || seg === "..")
+
 const normalizeSlug = (filePath: string): string =>
   filePath
     .replaceAll("\\", "/")
@@ -115,9 +121,8 @@ const titleFromSlug = (slug: string): string => {
 
 const parserOptions = {
   islands: HolocronBlockIslandSchemas,
-  inlineIslands: HolocronInlineIslandSchemas,
-  frontmatter: RawPageFrontmatter
-} satisfies MarkdownParser.Options<typeof RawPageFrontmatter>
+  inlineIslands: HolocronInlineIslandSchemas
+} satisfies MarkdownParser.Options
 
 const RE_CODE_FENCE_OPEN = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/
 const RE_CONTAINER_ISLAND_OPEN =
@@ -143,6 +148,9 @@ const findIslandFenceProblems = (
 
   let codeFenceChar: "`" | "~" | undefined
   let codeFenceLen = 0
+  let inHtmlComment = false
+  let prevWasBlank = true
+  let inIndentedCode = false
   const openStack: Array<{
     readonly name: string
     readonly line: number
@@ -153,6 +161,14 @@ const findIslandFenceProblems = (
     const line = lines[i] ?? ""
     const lineNumber = i + 1
 
+    if (inHtmlComment) {
+      if (line.includes("-->")) {
+        inHtmlComment = false
+      }
+      prevWasBlank = false
+      continue
+    }
+
     if (codeFenceChar !== undefined) {
       const trimmed = line.replace(/^[ ]{0,3}/, "")
       if (
@@ -161,6 +177,29 @@ const findIslandFenceProblems = (
       ) {
         codeFenceChar = undefined
         codeFenceLen = 0
+      }
+      prevWasBlank = false
+      continue
+    }
+
+    const isBlank = /^[ \t]*$/.test(line)
+    if (isBlank) {
+      prevWasBlank = true
+      continue
+    }
+
+    const isIndented = /^(?: {4}|\t)/.test(line)
+    if (isIndented && (prevWasBlank || inIndentedCode)) {
+      inIndentedCode = true
+      prevWasBlank = false
+      continue
+    }
+    inIndentedCode = false
+    prevWasBlank = false
+
+    if (/^[ ]{0,3}<!--/.test(line)) {
+      if (!line.includes("-->")) {
+        inHtmlComment = true
       }
       continue
     }
@@ -215,6 +254,13 @@ const findIslandFenceProblems = (
     }
   }
 
+  for (const unclosed of openStack) {
+    problems.push({
+      line: unclosed.line,
+      message: `Unclosed island fence "${":".repeat(unclosed.fenceLength)}${unclosed.name}" (opened at line ${unclosed.line}).`
+    })
+  }
+
   return problems
 }
 
@@ -253,11 +299,12 @@ export const compileMarkdownPage = (
   highlight?: (code: string, language?: string) => HighlightLines
 ): CompiledPage => {
   const cleanSlug = normalizeSlug(slug)
-  const parsed = MarkdownParser.parseMarkdownLenient(raw, parserOptions)
-  const frontmatter = normalizeFrontmatter(parsed.frontmatter)
+  const { rawFields, body, bodyLineOffset } = extractFrontmatterBlock(raw)
+  const parsed = MarkdownParser.parseMarkdownLenient(body, parserOptions)
+  const frontmatter = normalizeFrontmatter(rawFields)
   const firstH1 = extractFirstH1(parsed.document)
   const title = frontmatter.title ?? firstH1 ?? titleFromSlug(cleanSlug)
-  const headings = extractHeadings(parsed.document)
+  const headings = extractHeadings(parsed.document, { stripLeadingTitle: title })
   const href = slugToHref(cleanSlug, basePath)
 
   const meta: NavPage = {
@@ -276,11 +323,15 @@ export const compileMarkdownPage = (
     collectHighlightedCode(parsed.document.blocks, highlight, highlightedCode)
   }
 
+  const parsedProblems =
+    bodyLineOffset === 0
+      ? parsed.problems
+      : parsed.problems.map((p) => ({ line: p.line + bodyLineOffset, message: p.message }))
   const fenceProblems = findIslandFenceProblems(raw)
   const problems =
     fenceProblems.length === 0
-      ? parsed.problems
-      : [...parsed.problems, ...fenceProblems].sort((a, b) => a.line - b.line)
+      ? parsedProblems
+      : [...parsedProblems, ...fenceProblems].sort((a, b) => a.line - b.line)
 
   return {
     meta,
@@ -306,7 +357,14 @@ export const buildSite = (input: BuildSiteInput): Effect.Effect<HolocronSite, Co
     const pagesBySlug: Record<string, CompiledPage> = {}
     const slugByHref: Record<string, string> = {}
 
-    for (const [rawKey, source] of Object.entries(input.files)) {
+    for (const rawKey of Object.keys(input.files).sort()) {
+      const source = input.files[rawKey] ?? ""
+      if (hasTraversalSegment(rawKey)) {
+        return yield* new ConfigError({
+          message: `Invalid page path "${rawKey}": path traversal segments ("." or "..") are not allowed`,
+          source: rawKey
+        })
+      }
       const slug = normalizeSlug(rawKey)
       const compiled = compileMarkdownPage(slug, source, config.basePath, input.highlight)
       if (input.strict === true && compiled.problems.length > 0) {
@@ -322,7 +380,7 @@ export const buildSite = (input: BuildSiteInput): Effect.Effect<HolocronSite, Co
 
     const resolvePageMeta = (rawSlug: string): NavPage => {
       const slug = normalizeSlug(rawSlug)
-      const existing = pagesBySlug[slug]
+      const existing = Object.hasOwn(pagesBySlug, slug) ? pagesBySlug[slug] : undefined
       if (existing !== undefined) {
         return existing.meta
       }
@@ -400,33 +458,27 @@ export const buildSite = (input: BuildSiteInput): Effect.Effect<HolocronSite, Co
     }))
 
     // Build search index across visible navigation pages + standalone pages
-    // (excluding any page placed inside a hidden tab or hidden group).
+    // (excluding any page placed only inside hidden tabs, groups, versions, or dropdowns).
+    const hiddenNavSlugs = collectHiddenNavSlugs({ navigation, versions, dropdowns })
     const searchIndex: Array<SearchEntry> = []
     const indexedSlugs = new Set<string>()
-    const hiddenNavSlugs = new Set<string>()
-
-    const markGroupHidden = (group: NavGroup): void => {
-      if (group.rootPage !== undefined) {
-        hiddenNavSlugs.add(group.rootPage.slug)
-      }
-      for (const entry of group.pages) {
-        if ("slug" in entry) {
-          hiddenNavSlugs.add(entry.slug)
-        } else {
-          markGroupHidden(entry)
-        }
-      }
-    }
+    const indexedHrefs = new Set<string>()
 
     const addSearchPage = (page: NavPage, section?: string): void => {
-      if (indexedSlugs.has(page.slug) || hiddenNavSlugs.has(page.slug) || !isVisibleNavPage(page)) {
+      if (
+        indexedSlugs.has(page.slug) ||
+        indexedHrefs.has(page.href) ||
+        hiddenNavSlugs.has(page.slug) ||
+        !isVisibleNavPage(page)
+      ) {
         return
       }
-      indexedSlugs.add(page.slug)
-      const compiled = pagesBySlug[page.slug]
+      const compiled = Object.hasOwn(pagesBySlug, page.slug) ? pagesBySlug[page.slug] : undefined
       if (compiled === undefined) {
         return
       }
+      indexedSlugs.add(page.slug)
+      indexedHrefs.add(page.href)
       searchIndex.push({
         id: page.slug,
         slug: page.slug,
@@ -441,7 +493,6 @@ export const buildSite = (input: BuildSiteInput): Effect.Effect<HolocronSite, Co
 
     const walkGroupForSearch = (group: NavGroup): void => {
       if (group.hidden === true) {
-        markGroupHidden(group)
         return
       }
       if (group.rootPage !== undefined) {
@@ -458,31 +509,23 @@ export const buildSite = (input: BuildSiteInput): Effect.Effect<HolocronSite, Co
 
     for (const tab of navigation) {
       if (tab.hidden === true) {
-        for (const group of tab.groups) {
-          markGroupHidden(group)
-        }
         continue
       }
       for (const group of tab.groups) {
         walkGroupForSearch(group)
       }
     }
-    // Pages only reachable through a hidden version or dropdown (or a hidden tab
-    // or group inside one) are not standalone pages, so keep them out as well.
-    const switcherSlugs = new Set<string>()
-    const visibleSwitcherSlugs = new Set<string>()
     for (const { hidden, navigation: nav } of [...versions, ...dropdowns]) {
-      const tabs = nav?.tabs ?? []
-      for (const page of collectAllPages(tabs)) {
-        switcherSlugs.add(page.slug)
+      if (hidden === true || nav === undefined) {
+        continue
       }
-      for (const page of hidden === true ? [] : collectVisiblePages(tabs)) {
-        visibleSwitcherSlugs.add(page.slug)
-      }
-    }
-    for (const slug of switcherSlugs) {
-      if (!visibleSwitcherSlugs.has(slug)) {
-        hiddenNavSlugs.add(slug)
+      for (const tab of nav.tabs) {
+        if (tab.hidden === true) {
+          continue
+        }
+        for (const group of tab.groups) {
+          walkGroupForSearch(group)
+        }
       }
     }
     for (const compiled of Object.values(pagesBySlug)) {
@@ -501,6 +544,53 @@ export const buildSite = (input: BuildSiteInput): Effect.Effect<HolocronSite, Co
   })
 
 /**
+ * Collect slugs that appear only inside hidden navigation containers (hidden
+ * tabs, hidden groups, hidden versions, or hidden dropdowns) and never in any
+ * visible navigation container. Used consistently by search indexing and
+ * `/sitemap.xml` generation.
+ *
+ * @since 0.1.5
+ * @category utilities
+ */
+export const collectHiddenNavSlugs = (site: {
+  readonly navigation: ReadonlyArray<NavTab>
+  readonly versions: ReadonlyArray<NavVersionItem>
+  readonly dropdowns: ReadonlyArray<NavDropdownItem>
+}): ReadonlySet<string> => {
+  const allNavSlugs = new Set<string>()
+  const visibleNavSlugs = new Set<string>()
+
+  const recordTabs = (tabs: ReadonlyArray<NavTab>, containerHidden: boolean): void => {
+    for (const page of collectAllPages(tabs)) {
+      allNavSlugs.add(page.slug)
+    }
+    if (!containerHidden) {
+      for (const page of collectVisiblePages(tabs)) {
+        visibleNavSlugs.add(page.slug)
+      }
+    }
+  }
+
+  recordTabs(site.navigation, false)
+  for (const v of site.versions) {
+    recordTabs(v.navigation.tabs, v.hidden === true)
+  }
+  for (const d of site.dropdowns) {
+    if (d.navigation !== undefined) {
+      recordTabs(d.navigation.tabs, d.hidden === true)
+    }
+  }
+
+  const hidden = new Set<string>()
+  for (const slug of allNavSlugs) {
+    if (!visibleNavSlugs.has(slug)) {
+      hidden.add(slug)
+    }
+  }
+  return hidden
+}
+
+/**
  * Look up a compiled page in a `HolocronSite` by URL pathname.
  *
  * @since 0.1.0
@@ -511,10 +601,10 @@ export const lookupPageByPathname = (
   pathname: string
 ): Option.Option<CompiledPage> => {
   const normalized = normalizePathname(pathname)
-  const slug = site.slugByHref[normalized]
+  const slug = Object.hasOwn(site.slugByHref, normalized) ? site.slugByHref[normalized] : undefined
   if (slug === undefined) {
     return Option.none()
   }
-  const page = site.pagesBySlug[slug]
+  const page = Object.hasOwn(site.pagesBySlug, slug) ? site.pagesBySlug[slug] : undefined
   return page !== undefined ? Option.some(page) : Option.none()
 }

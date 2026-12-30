@@ -58,7 +58,7 @@ export const SearchDialog = Html.component({
   },
   view: (h, model) => {
     const props = h.props
-    const results = searchDocs(props.entries, model.query)
+    const results = props.open ? searchDocs(props.entries, model.query) : []
 
     return Dialog(h, {
       props: {
@@ -95,21 +95,27 @@ export const SearchDialog = Html.component({
                     .attr("type", "search")
                     .attr("placeholder", props.prompt)
                     .attr("aria-label", props.prompt)
+                    .attr("autofocus", "")
                     .prop("value", model.query)
                     .on("input", ({ value }) => SearchDialogMessage.TypedQuery({ query: value }))
                     .on(
                       "keydown",
-                      ({ key }) => {
-                        const next = ListNavigation.target(key, {
-                          at: model.highlightedIndex,
-                          last: results.length - 1,
-                          orientation: "vertical",
-                          loop: "wrap"
-                        })
-                        if (next !== undefined && next >= 0) {
-                          return SearchDialogMessage.SetHighlight({ index: next })
+                      (e) => {
+                        if (e.composing || e.alt || e.ctrl || e.meta || e.shift) {
+                          return undefined
                         }
-                        if (key === "Enter") {
+                        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                          const next = ListNavigation.target(e.key, {
+                            at: model.highlightedIndex,
+                            last: results.length - 1,
+                            orientation: "vertical",
+                            loop: "wrap"
+                          })
+                          if (next !== undefined && next >= 0) {
+                            return SearchDialogMessage.SetHighlight({ index: next })
+                          }
+                        }
+                        if (e.key === "Enter") {
                           const target = results[model.highlightedIndex] ?? results[0]
                           if (target !== undefined) {
                             return SearchDialogMessage.PickedHref({ href: target.href })
@@ -145,7 +151,10 @@ export const SearchDialog = Html.component({
                             .class("hc-search-result")
                             .on(
                               "click",
-                              () => SearchDialogMessage.PickedHref({ href: result.href }),
+                              (e) =>
+                                e.button === 0 && !e.meta && !e.ctrl && !e.shift && !e.alt
+                                  ? SearchDialogMessage.PickedHref({ href: result.href })
+                                  : undefined,
                               {
                                 preventDefault: true
                               }

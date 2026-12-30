@@ -31,6 +31,9 @@ export interface ParsedCodeMeta {
   readonly showLineNumbers: boolean
 }
 
+const MAX_HIGHLIGHT_RANGE = 10_000
+const MAX_HIGHLIGHT_LINE = 1_000_000
+
 /**
  * Parse a fenced code block's `meta` string (e.g. `title="app.ts" {1,3-5} showLineNumbers`).
  *
@@ -44,9 +47,9 @@ export const parseCodeMeta = (meta: string | undefined): ParsedCodeMeta => {
   }
 
   let title: string | undefined
-  const titleMatch = /(?:title|filename)=["']([^"']+)["']/.exec(meta)
-  if (titleMatch?.[1] !== undefined) {
-    title = titleMatch[1]
+  const titleMatch = /(?:title|filename)=(["'])((?:(?!\1).)+)\1/.exec(meta)
+  if (titleMatch?.[2] !== undefined) {
+    title = titleMatch[2]
   }
 
   const rangeMatch = /\{([0-9,\s-]+)\}/.exec(meta)
@@ -57,14 +60,27 @@ export const parseCodeMeta = (meta: string | undefined): ParsedCodeMeta => {
         const [startRaw, endRaw] = trimmed.split("-")
         const start = Number(startRaw)
         const end = Number(endRaw)
-        if (Number.isInteger(start) && Number.isInteger(end) && start > 0 && end >= start) {
+        if (
+          Number.isInteger(start) &&
+          Number.isInteger(end) &&
+          start > 0 &&
+          end >= start &&
+          end <= MAX_HIGHLIGHT_LINE &&
+          end - start <= MAX_HIGHLIGHT_RANGE &&
+          highlightLines.size + (end - start + 1) <= MAX_HIGHLIGHT_RANGE
+        ) {
           for (let n = start; n <= end; n++) {
             highlightLines.add(n)
           }
         }
       } else {
         const n = Number(trimmed)
-        if (Number.isInteger(n) && n > 0) {
+        if (
+          Number.isInteger(n) &&
+          n > 0 &&
+          n <= MAX_HIGHLIGHT_LINE &&
+          highlightLines.size < MAX_HIGHLIGHT_RANGE
+        ) {
           highlightLines.add(n)
         }
       }
@@ -75,7 +91,7 @@ export const parseCodeMeta = (meta: string | undefined): ParsedCodeMeta => {
 
   if (title === undefined) {
     const stripped = meta
-      .replaceAll(/(?:title|filename)=["'][^"']+["']/g, "")
+      .replaceAll(/(?:title|filename)=(["'])(?:(?!\1).)+\1/g, "")
       .replaceAll(/\{[0-9,\s-]+\}/g, "")
       .replaceAll(/\b(showLineNumbers|lines|lineNumbers|expandable|wrap)\b/g, "")
       .trim()
@@ -102,24 +118,28 @@ const CodeBlockProps = Schema.Struct({
 
 const CodeBlockMessage = UiSchema.TaggedEnum({
   ClickedCopy: {},
-  Copied: {},
-  ResetCopied: {}
+  Copied: { seq: Schema.Int },
+  CopyFailed: { seq: Schema.Int },
+  ResetCopied: { seq: Schema.Int }
 })
 
 const CopyCodeCommand = Command.make(
   "Holocron.CopyCode",
-  { args: { text: Schema.String } },
-  ({ text }) =>
+  { args: { text: Schema.String, seq: Schema.Int } },
+  ({ text, seq }) =>
     Effect.tryPromise(async () => {
-      if (typeof navigator !== "undefined" && navigator.clipboard !== undefined) {
-        await navigator.clipboard.writeText(text)
+      if (typeof navigator === "undefined" || navigator.clipboard === undefined) {
+        return CodeBlockMessage.CopyFailed({ seq })
       }
-      return CodeBlockMessage.Copied()
-    }).pipe(Effect.orElseSucceed(() => CodeBlockMessage.Copied()))
+      await navigator.clipboard.writeText(text)
+      return CodeBlockMessage.Copied({ seq })
+    }).pipe(Effect.orElseSucceed(() => CodeBlockMessage.CopyFailed({ seq })))
 )
 
-const ResetCopiedCommand = Command.make("Holocron.ResetCopied", {}, () =>
-  Effect.sleep("1800 millis").pipe(Effect.as(CodeBlockMessage.ResetCopied()))
+const ResetCopiedCommand = Command.make(
+  "Holocron.ResetCopied",
+  { args: { seq: Schema.Int } },
+  ({ seq }) => Effect.sleep("1800 millis").pipe(Effect.as(CodeBlockMessage.ResetCopied({ seq })))
 )
 
 /**
@@ -132,14 +152,23 @@ const ResetCopiedCommand = Command.make("Holocron.ResetCopied", {}, () =>
 export const DocCodeBlock = Html.component({
   name: "HolocronCodeBlock",
   props: CodeBlockProps,
-  model: Schema.Struct({ copied: Schema.Boolean }),
+  model: Schema.Struct({ copied: Schema.Boolean, copySeq: Schema.Int }),
   message: CodeBlockMessage
 }).make({
-  init: () => ({ copied: false }),
+  init: () => ({ copied: false, copySeq: 0 }),
   update: {
-    ClickedCopy: ($) => $.set({ copied: true }).run(CopyCodeCommand.make({ text: $.props.code })),
-    Copied: ($) => $.set({ copied: true }).run(ResetCopiedCommand.make()),
-    ResetCopied: () => ({ copied: false })
+    ClickedCopy: ($) => {
+      const nextSeq = $.model.copySeq + 1
+      return $.evolve({ copySeq: nextSeq }).run(
+        CopyCodeCommand.make({ text: $.props.code, seq: nextSeq })
+      )
+    },
+    Copied: ($, { seq }) =>
+      seq === $.model.copySeq
+        ? $.evolve({ copied: true }).run(ResetCopiedCommand.make({ seq }))
+        : $.model,
+    CopyFailed: ($, { seq }) => (seq === $.model.copySeq ? $.evolve({ copied: false }) : $.model),
+    ResetCopied: ($, { seq }) => (seq === $.model.copySeq ? $.evolve({ copied: false }) : $.model)
   },
   view: (h, model) => {
     const props = h.props
@@ -437,25 +466,22 @@ export const DocTooltip = Html.component({
         RequestedClose: () => DocTooltipMessage.Closed()
       },
       view: (parts) =>
-        h.span
-          .class("hc-tooltip-root")
-          .children(
-            parts
-              .trigger(h.button.attr("type", "button").class("hc-tooltip-trigger"))
-              .children(h.slots.content),
-            parts
-              .positioner(h.div.class("hc-tooltip-positioner"))
-              .children(
-                parts
-                  .popup(h.div.class("hc-tooltip-popup"))
-                  .children(
-                    h.span.class("hc-tooltip-text").children(props.tip),
-                    props.cta !== undefined && props.href !== undefined
-                      ? h.a.attr("href", props.href).class("hc-tooltip-cta").children(props.cta)
-                      : undefined
-                  )
-              )
+        h.span.class("hc-tooltip-root").children(
+          parts
+            .trigger(h.button.attr("type", "button").class("hc-tooltip-trigger"))
+            .children(h.slots.content),
+          parts.positioner(h.div.class("hc-tooltip-positioner")).children(
+            parts.popup(h.div.class("hc-tooltip-popup")).children(
+              h.span.class("hc-tooltip-text").children(props.tip),
+              props.cta !== undefined && props.href !== undefined
+                ? docLink(h, {
+                    href: props.href,
+                    className: "hc-tooltip-cta"
+                  }).children(props.cta)
+                : undefined
+            )
           )
+        )
     })
   }
 })
@@ -548,6 +574,8 @@ export const cardView = <Msg, R = never>(
     readonly icon?: string | undefined
     readonly horizontal?: boolean | undefined
     readonly cta?: string | undefined
+    readonly basePath?: string | undefined
+    readonly currentPathname?: string | undefined
     readonly onNavigate?: ((href: string) => Msg) | undefined
   },
   content: ReadonlyArray<View.Content<Msg, R> | string>
@@ -570,6 +598,8 @@ export const cardView = <Msg, R = never>(
     return docLink(h, {
       href: props.href,
       className: `${cls} hc-card-link`,
+      basePath: props.basePath,
+      currentPathname: props.currentPathname,
       onNavigate: props.onNavigate
     }).children(inner)
   }
@@ -737,8 +767,8 @@ export const updateView = <Msg, R = never>(
             ? h.div
                 .class("hc-update-tags")
                 .children(
-                  props.tags.map((tag) =>
-                    h.span.key(tag).class("hc-badge hc-badge-gray").children(tag)
+                  props.tags.map((tag, idx) =>
+                    h.span.key(`${tag}-${idx}`).class("hc-badge hc-badge-gray").children(tag)
                   )
                 )
             : undefined

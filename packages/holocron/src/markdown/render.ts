@@ -49,12 +49,16 @@ export interface RenderDocumentOptions<Msg> {
   readonly onNavigate?: ((href: string) => Msg) | undefined
   /** Optional docs basePath (links outside `basePath` perform normal full-page navigation). */
   readonly basePath?: string | undefined
+  /** Optional current page pathname for resolving relative Markdown links (`./foo`, `../bar`). */
+  readonly currentPathname?: string | undefined
   /** Whether to demote H1 headings in the body to H2 (when page title is already rendered as H1). */
   readonly demoteH1?: boolean | undefined
   /** Optional page title; if the first block is an H1 matching this title, it is stripped to avoid duplicate H1s. */
   readonly stripLeadingTitle?: string | undefined
   /** Optional map of pre-tokenized code blocks (from `CompiledPage.highlightedCode`). */
   readonly highlightedCode?: Readonly<Record<string, HighlightLines>> | undefined
+  /** Optional initial heading slug counts inherited from an enclosing document renderer. */
+  readonly initialSlugCounts?: Readonly<Record<string, number>> | undefined
 }
 
 const parseBoolAttr = (value: string | undefined): boolean | undefined =>
@@ -104,11 +108,15 @@ const DocTabsProps = Schema.Struct({
     Schema.Struct({
       value: Schema.String,
       label: Schema.String,
-      blocks: Schema.Array(Markdown.Block)
+      blocks: Schema.Array(Markdown.Block),
+      slugCounts: Schema.optional(Schema.Record(Schema.String, Schema.Int))
     })
   ),
   defaultValue: Schema.optional(Schema.String),
   variant: Schema.optional(Schema.Literals(["default", "code"])),
+  basePath: Schema.optional(Schema.String),
+  currentPathname: Schema.optional(Schema.String),
+  demoteH1: Schema.optional(Schema.Boolean),
   highlightedCode: Schema.optional(Schema.Record(Schema.String, HighlightLines))
 })
 
@@ -173,7 +181,11 @@ export const DocTabs = Html.component({
               ?.children(
                 renderHolocronBlocks(h, tab.blocks, {
                   onNavigate: (href) => DocTabsMessage.Navigated({ href }),
-                  highlightedCode: props.highlightedCode
+                  basePath: props.basePath,
+                  currentPathname: props.currentPathname,
+                  demoteH1: props.demoteH1,
+                  highlightedCode: props.highlightedCode,
+                  initialSlugCounts: tab.slugCounts
                 })
               )
           )
@@ -191,10 +203,14 @@ const AccordionGroupProps = Schema.Struct({
       title: Schema.String,
       description: Schema.optional(Schema.String),
       defaultOpen: Schema.optional(Schema.Boolean),
-      blocks: Schema.Array(Markdown.Block)
+      blocks: Schema.Array(Markdown.Block),
+      slugCounts: Schema.optional(Schema.Record(Schema.String, Schema.Int))
     })
   ),
   multiple: Schema.optional(Schema.Boolean),
+  basePath: Schema.optional(Schema.String),
+  currentPathname: Schema.optional(Schema.String),
+  demoteH1: Schema.optional(Schema.Boolean),
   highlightedCode: Schema.optional(Schema.Record(Schema.String, HighlightLines))
 })
 
@@ -267,7 +283,11 @@ export const DocAccordionGroup = Html.component({
                     h.div.class("hc-accordion-content").children(
                       renderHolocronBlocks(h, item.blocks, {
                         onNavigate: (href) => AccordionGroupMessage.Navigated({ href }),
-                        highlightedCode: props.highlightedCode
+                        basePath: props.basePath,
+                        currentPathname: props.currentPathname,
+                        demoteH1: props.demoteH1,
+                        highlightedCode: props.highlightedCode,
+                        initialSlugCounts: item.slugCounts
                       })
                     )
                   )
@@ -289,12 +309,17 @@ export const DocAccordionGroup = Html.component({
  * @category rendering
  */
 export const createMarkdownConfig = <Msg>(
-  options?: RenderDocumentOptions<Msg> & { readonly slugger?: HeadingSlugger | undefined }
+  options?: RenderDocumentOptions<Msg> & {
+    readonly slugger?: HeadingSlugger | undefined
+    readonly nextTooltipKey?: (() => string) | undefined
+  }
 ): Markdown.ViewConfig<Msg, never, never> => {
-  const slugger = options?.slugger ?? new HeadingSlugger()
+  const slugger = options?.slugger ?? new HeadingSlugger(options?.initialSlugCounts)
   const onNavigate = options?.onNavigate
   const basePath = options?.basePath
+  const currentPathname = options?.currentPathname
   const demoteH1 = options?.demoteH1 ?? false
+  const nextTooltipKey = options?.nextTooltipKey
 
   const inlineIslands: Markdown.Islands<Msg, never> = Markdown.islandsFor(
     HolocronInlineIslandSchemas,
@@ -303,7 +328,7 @@ export const createMarkdownConfig = <Msg>(
         badgeView(h, { color: attrs.color, size: attrs.size }, content),
       Tooltip: (h: Html.H<Msg>, attrs, content, idx) =>
         DocTooltip(h, {
-          key: `tooltip-${idx}`,
+          key: nextTooltipKey !== undefined ? nextTooltipKey() : `tooltip-${idx}`,
           props: {
             tip: attrs.tip,
             ...(attrs.cta !== undefined ? { cta: attrs.cta } : null),
@@ -331,6 +356,7 @@ export const createMarkdownConfig = <Msg>(
           title: Option.getOrUndefined(link.title),
           className: isExternalHref(link.url) ? "hc-link hc-link-external" : "hc-link",
           basePath,
+          currentPathname,
           onNavigate
         }).children(content),
       Table: (h, _table, headerRow, bodyRows) =>
@@ -355,6 +381,23 @@ export const createMarkdownConfig = <Msg>(
   }
 }
 
+const advanceSlugger = (blocks: ReadonlyArray<Markdown.Block>, slugger: HeadingSlugger): void => {
+  for (const block of blocks) {
+    if (Predicate.isTagged(block, "Heading")) {
+      const text = extractInlineText(block.content).trim()
+      if (text.length > 0) {
+        slugger.slug(text)
+      }
+    } else if (Predicate.isTagged(block, "Island") || Predicate.isTagged(block, "Blockquote")) {
+      advanceSlugger(block.blocks, slugger)
+    } else if (Predicate.isTagged(block, "List")) {
+      for (const item of block.items) {
+        advanceSlugger(item.blocks, slugger)
+      }
+    }
+  }
+}
+
 /**
  * Recursively render an array of `Markdown.Block` nodes with full support for
  * all Holocron islands at any nesting depth.
@@ -367,11 +410,18 @@ export const renderHolocronBlocks = <Msg>(
   blocks: ReadonlyArray<Markdown.Block>,
   options?: RenderDocumentOptions<Msg>
 ): Array<View.Content<Msg>> => {
-  const slugger = new HeadingSlugger()
-  const config = createMarkdownConfig({ ...options, slugger })
-  const onNavigate = options?.onNavigate
-  const highlightedCode = options?.highlightedCode
+  const slugger = new HeadingSlugger(options?.initialSlugCounts)
   let counter = 0
+  const config = createMarkdownConfig({
+    ...options,
+    slugger,
+    nextTooltipKey: () => `tooltip-${counter++}`
+  })
+  const onNavigate = options?.onNavigate
+  const basePath = options?.basePath
+  const currentPathname = options?.currentPathname
+  const demoteH1 = options?.demoteH1
+  const highlightedCode = options?.highlightedCode
 
   const renderIsland = (island: Markdown.Island): View.Content<Msg> | undefined => {
     const attrs = island.attributes
@@ -385,7 +435,9 @@ export const renderHolocronBlocks = <Msg>(
       if (tabIslands.length > 0) {
         const tabItems = tabIslands.map((t, tIdx) => {
           const title = t.attributes["title"] ?? `Tab ${tIdx + 1}`
-          return { value: `${tIdx}-${title}`, label: title, blocks: t.blocks }
+          const slugCounts = slugger.snapshot()
+          advanceSlugger(t.blocks, slugger)
+          return { value: `${tIdx}-${title}`, label: title, blocks: t.blocks, slugCounts }
         })
         const defaultVal =
           attrs["defaultValue"] !== undefined
@@ -396,6 +448,9 @@ export const renderHolocronBlocks = <Msg>(
           props: {
             tabs: tabItems,
             ...(defaultVal !== undefined ? { defaultValue: defaultVal } : null),
+            ...(basePath !== undefined ? { basePath } : null),
+            ...(currentPathname !== undefined ? { currentPathname } : null),
+            ...(demoteH1 !== undefined ? { demoteH1 } : null),
             ...(highlightedCode !== undefined ? { highlightedCode } : null)
           },
           ...(onNavigate !== undefined
@@ -433,22 +488,30 @@ export const renderHolocronBlocks = <Msg>(
       )
       if (accIslands.length > 0) {
         const multiple = parseBoolAttr(attrs["multiple"]) === true
-        const items = accIslands.map((a, aIdx) => ({
-          id: `${aIdx}-${a.attributes["title"] ?? "item"}`,
-          title: a.attributes["title"] ?? `Item ${aIdx + 1}`,
-          blocks: a.blocks,
-          ...(a.attributes["description"] !== undefined
-            ? { description: a.attributes["description"] }
-            : null),
-          ...(parseBoolAttr(a.attributes["defaultOpen"]) !== undefined
-            ? { defaultOpen: parseBoolAttr(a.attributes["defaultOpen"]) }
-            : null)
-        }))
+        const items = accIslands.map((a, aIdx) => {
+          const slugCounts = slugger.snapshot()
+          advanceSlugger(a.blocks, slugger)
+          return {
+            id: `${aIdx}-${a.attributes["title"] ?? "item"}`,
+            title: a.attributes["title"] ?? `Item ${aIdx + 1}`,
+            blocks: a.blocks,
+            slugCounts,
+            ...(a.attributes["description"] !== undefined
+              ? { description: a.attributes["description"] }
+              : null),
+            ...(parseBoolAttr(a.attributes["defaultOpen"]) !== undefined
+              ? { defaultOpen: parseBoolAttr(a.attributes["defaultOpen"]) }
+              : null)
+          }
+        })
         return DocAccordionGroup(h, {
           key: `accgroup-${idx}`,
           props: {
             items,
             multiple,
+            ...(basePath !== undefined ? { basePath } : null),
+            ...(currentPathname !== undefined ? { currentPathname } : null),
+            ...(demoteH1 !== undefined ? { demoteH1 } : null),
             ...(highlightedCode !== undefined ? { highlightedCode } : null)
           },
           ...(onNavigate !== undefined
@@ -503,6 +566,8 @@ export const renderHolocronBlocks = <Msg>(
             icon: attrs["icon"],
             horizontal: parseBoolAttr(attrs["horizontal"]),
             cta: attrs["cta"],
+            basePath,
+            currentPathname,
             onNavigate
           },
           content
@@ -676,6 +741,27 @@ export const renderHolocronBlocks = <Msg>(
               ...(tokens !== undefined ? { tokens } : null)
             }
           })
+        )
+      } else if (Predicate.isTagged(block, "Blockquote")) {
+        out.push(h.blockquote.class("hc-blockquote").children(walk(block.blocks)))
+      } else if (Predicate.isTagged(block, "List")) {
+        const items = block.items.map((item) => {
+          const children = walk(item.blocks)
+          return h.li.children(
+            Option.isSome(item.checked)
+              ? [
+                  h.input.attr("type", "checkbox").disabled(true).checked(item.checked.value),
+                  ...children
+                ]
+              : children
+          )
+        })
+        out.push(
+          block.isOrdered
+            ? h.ol
+                .attr("start", Option.getOrUndefined(Option.map(block.startNumber, String)))
+                .children(items)
+            : h.ul.children(items)
         )
       } else {
         out.push(...Markdown.viewBlocks(h, { blocks: [block] }, config))

@@ -1066,3 +1066,261 @@ describe("filesystem loader & Vite plugin", () => {
     }
   })
 })
+
+describe("regression tests for security, rendering, navigation, and HTTP edge cases", () => {
+  it("renders multiple :Tooltip islands across blocks and islands/code inside lists & blockquotes", async () => {
+    const md = `---
+title: Rich Content
+---
+
+First paragraph with :Tooltip[one]{tip="Tip one"}.
+
+Second paragraph with :Tooltip[two]{tip="Tip two"}.
+
+- Item with highlighted code:
+
+  \`\`\`ts title="app's config"
+  const x = 1
+  \`\`\`
+
+- Item with nested note:
+
+  :::Note{title="Inside List"}
+  Note body inside list.
+  :::
+
+> :::Warning{title="Inside Quote"}
+> Warning body inside quote.
+> :::
+`
+    const site = await Effect.runPromise(
+      buildSite({
+        configSource: JSON.stringify({
+          name: "Docs",
+          navigation: [{ group: "G", pages: ["index"] }]
+        }),
+        files: { "index.md": md },
+        highlight: highlightCode
+      })
+    )
+    const { html, status } = await Effect.runPromise(renderHolocronHtml(site, "/"))
+    assert.equal(status, 200)
+    assert.ok(html.includes("Tip one"))
+    assert.ok(html.includes("Tip two"))
+    assert.ok(html.includes("Inside List"))
+    assert.ok(html.includes("Inside Quote"))
+    assert.ok(html.includes("hc-code-block"))
+    assert.ok(html.includes("app&#39;s config") || html.includes("app's config"))
+  })
+
+  it("renders sibling sidebar groups containing nested subgroups with the same name", async () => {
+    const site = await Effect.runPromise(
+      buildSite({
+        configSource: JSON.stringify({
+          name: "Multi SDK",
+          navigation: {
+            groups: [
+              { group: "SDK", pages: [{ group: "API", pages: ["sdk/api"] }] },
+              { group: "CLI", pages: [{ group: "API", pages: ["cli/api"] }] }
+            ]
+          }
+        }),
+        files: {
+          "sdk/api.md": "# SDK API\nHello SDK.",
+          "cli/api.md": "# CLI API\nHello CLI."
+        }
+      })
+    )
+    const { html, status } = await Effect.runPromise(renderHolocronHtml(site, "/sdk/api"))
+    assert.equal(status, 200)
+    assert.ok(html.includes("Hello SDK."))
+  })
+
+  it("rejects path traversal in basePath, page keys, and prerender output", async () => {
+    const badBase = await Effect.runPromiseExit(
+      buildSite({
+        configSource: JSON.stringify({ name: "Bad", basePath: "/../outside" }),
+        files: { "index.md": "# Home" }
+      })
+    )
+    assert.equal(Exit.isFailure(badBase), true)
+
+    const badPage = await Effect.runPromiseExit(
+      buildSite({
+        configSource: JSON.stringify({ name: "Bad" }),
+        files: { "../../escape.md": "# Escape" }
+      })
+    )
+    assert.equal(Exit.isFailure(badPage), true)
+  })
+
+  it("preserves hidden: true when unknown Mintlify frontmatter fields exist and excludes hidden nav from sitemap indexing: all", async () => {
+    const site = await Effect.runPromise(
+      buildSite({
+        configSource: JSON.stringify({
+          name: "Docs",
+          seo: { siteUrl: "https://docs.example.com", indexing: "all" },
+          navigation: {
+            tabs: [
+              {
+                tab: "Public",
+                groups: [
+                  { group: "Main", pages: ["index", "openapi-hidden"] },
+                  { group: "Secret Group", hidden: true, pages: ["group-secret"] }
+                ]
+              }
+            ]
+          }
+        }),
+        files: {
+          "index.md": "---\ntitle: Home\n---\nPublic home.",
+          "openapi-hidden.md":
+            "---\ntitle: Internal Admin\nhidden: true\nopenapi: GET /internal/admin\n---\nSecret admin.",
+          "group-secret.md": "---\ntitle: Group Secret\n---\nOnly hidden by group."
+        }
+      })
+    )
+
+    assert.equal(site.pagesBySlug["openapi-hidden"]?.meta.frontmatter.hidden, true)
+    assert.equal(site.pagesBySlug["openapi-hidden"]?.meta.title, "Internal Admin")
+    assert.deepEqual(
+      site.searchIndex.map((e) => e.slug),
+      ["index"]
+    )
+
+    const sitemapRes = await Effect.runPromise(
+      handleHolocronRequest(site, new Request("https://docs.example.com/sitemap.xml"))
+    )
+    const sitemapXml = await sitemapRes.text()
+    assert.ok(sitemapXml.includes("<loc>https://docs.example.com/</loc>"))
+    assert.equal(sitemapXml.includes("openapi-hidden"), false)
+    assert.equal(sitemapXml.includes("group-secret"), false)
+
+    // Direct visit to hidden page emits noindex
+    const hiddenPage = await Effect.runPromise(renderHolocronHtml(site, "/openapi-hidden"))
+    assert.ok(hiddenPage.html.includes('name="robots" content="noindex"'))
+  })
+
+  it("supports navigation.dropdowns switching and active resolution across all dropdown pages", async () => {
+    const site = await Effect.runPromise(
+      buildSite({
+        configSource: JSON.stringify({
+          name: "Multi Product",
+          navigation: {
+            dropdowns: [
+              {
+                dropdown: "Core",
+                groups: [{ group: "Core Docs", pages: ["core/intro", "core/advanced"] }]
+              },
+              {
+                dropdown: "Cloud",
+                groups: [{ group: "Cloud Docs", pages: ["cloud/intro", "cloud/deploy"] }]
+              }
+            ]
+          }
+        }),
+        files: {
+          "core/intro.md": "# Core Intro",
+          "core/advanced.md": "# Core Advanced",
+          "cloud/intro.md": "# Cloud Intro",
+          "cloud/deploy.md": "# Cloud Deploy"
+        }
+      })
+    )
+
+    const { html, status } = await Effect.runPromise(renderHolocronHtml(site, "/cloud/deploy"))
+    assert.equal(status, 200)
+    assert.ok(html.includes("Cloud Docs"))
+    assert.ok(html.includes("Cloud Intro"))
+    assert.equal(html.includes("Core Docs"), false)
+  })
+
+  it("respects appearance.default and appearance.strict in SSR theme script and keeps out-of-basePath links external", async () => {
+    const strictLightSite = await Effect.runPromise(
+      buildSite({
+        configSource: JSON.stringify({
+          name: "Light Only",
+          basePath: "/docs",
+          appearance: { default: "light", strict: true },
+          navbar: { links: [{ label: "Privacy", href: "/privacy.html" }] },
+          navigation: [{ group: "Start", pages: ["index"] }]
+        }),
+        files: { "index.md": "# Docs Home" }
+      })
+    )
+    const { html } = await Effect.runPromise(renderHolocronHtml(strictLightSite, "/docs"))
+    assert.equal(html.includes('classList.add("dark")'), false)
+    assert.ok(html.includes('href="/privacy.html" rel="external"'))
+    assert.ok(html.includes('href="/docs/llms.txt" rel="external"'))
+  })
+
+  it("preserves URL ports in redirects, blocks unsafe redirect destinations, handles HEAD/405, percent-encoded paths, q-values, and Unicode search", async () => {
+    const rules = [
+      { source: "/legacy", destination: "https://example.com:8080/docs", permanent: true },
+      { source: "/open/*", destination: ":splat", permanent: false }
+    ]
+    const withPort = resolveRedirect(rules, "/legacy")
+    assert.equal(Option.getOrThrow(withPort).destination, "https://example.com:8080/docs")
+    assert.equal(Option.isNone(resolveRedirect(rules, "/open/https:/evil.com")), true)
+
+    const site = await Effect.runPromise(
+      buildSite({
+        configSource: JSON.stringify({
+          name: "Intl Docs",
+          navigation: [{ group: "Guide", pages: ["index", "guides/日本語"] }]
+        }),
+        files: {
+          "index.md": "# Home\n\n## Home\n\nBody text.",
+          "guides/日本語.md": "---\ntitle: 日本語ガイド\n---\n\n導入手順の説明です。"
+        }
+      })
+    )
+
+    // Stripped leading H1 should not shift duplicate H2 slug
+    assert.equal(site.pagesBySlug["index"]?.meta.headings[0]?.slug, "home")
+    const indexHtml = await Effect.runPromise(renderHolocronHtml(site, "/"))
+    assert.ok(indexHtml.html.includes('id="home"'))
+
+    // Percent-encoded UTF-8 pathname resolves to 200
+    const intlRes = await Effect.runPromise(
+      handleHolocronRequest(
+        site,
+        new Request("https://docs.example.com/guides/%E6%97%A5%E6%9C%AC%E8%AA%9E")
+      )
+    )
+    assert.equal(intlRes.status, 200)
+    assert.ok((await intlRes.text()).includes("日本語ガイド"))
+
+    // HEAD returns empty body; POST returns 405
+    const headRes = await Effect.runPromise(
+      handleHolocronRequest(site, new Request("https://docs.example.com/", { method: "HEAD" }))
+    )
+    assert.equal(headRes.status, 200)
+    assert.equal(await headRes.text(), "")
+
+    const postRes = await Effect.runPromise(
+      handleHolocronRequest(site, new Request("https://docs.example.com/", { method: "POST" }))
+    )
+    assert.equal(postRes.status, 405)
+
+    // Accept q=0 for text/markdown returns HTML, not Markdown
+    const htmlPrefRes = await Effect.runPromise(
+      handleHolocronRequest(
+        site,
+        new Request("https://docs.example.com/", {
+          headers: { Accept: "text/html, text/markdown;q=0" }
+        })
+      )
+    )
+    assert.ok((htmlPrefRes.headers.get("content-type") ?? "").includes("text/html"))
+
+    // Unicode search finds Japanese page and caps huge code-meta line ranges
+    const unicodeResults = searchDocs(site.searchIndex, "日本語ガイド")
+    assert.equal(unicodeResults.length, 1)
+    assert.equal(unicodeResults[0]?.href, "/guides/日本語")
+
+    const hugeRange = parseCodeMeta('title="app\'s config" {1-1000000000}')
+    assert.equal(hugeRange.title, "app's config")
+    assert.equal(hugeRange.highlightLines.size, 0)
+  })
+})

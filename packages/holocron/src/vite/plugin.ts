@@ -13,9 +13,11 @@
  * @since 0.1.0
  */
 import path from "node:path"
-import { Effect, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 import { CONFIG_FILENAMES } from "../domain/config.ts"
-import { HolocronSite } from "../domain/site.ts"
+import { resolveRedirect } from "../domain/redirects.ts"
+import { HolocronSite, lookupPageByPathname } from "../domain/site.ts"
+import { safeDecodePathname } from "../internal/helpers.ts"
 import { loadSiteFromDir } from "../server/fs.ts"
 import { handleHolocronRequest, isHolocronPath } from "../server/http.ts"
 import { prerenderSite } from "../server/prerender.ts"
@@ -122,6 +124,11 @@ export interface ViteDevServerLike {
   readonly ws: {
     readonly send: (payload: { readonly type: string }) => void
   }
+  readonly watcher?:
+    | {
+        readonly on: (event: string, listener: (filePath: string) => void) => void
+      }
+    | undefined
   readonly transformIndexHtml?: (url: string, html: string) => Promise<string>
 }
 
@@ -217,20 +224,28 @@ export interface HolocronVitePlugin {
 
 const encodeSite = Schema.encodeSync(HolocronSite)
 
-const isWatchedDocsFile = (filePath: string): boolean => {
-  const base = path.basename(filePath)
-  if ((CONFIG_FILENAMES as ReadonlyArray<string>).includes(base)) {
-    return true
-  }
-  return /\.(mdx?|markdown)$/i.test(base)
+const isPathWithinDir = (filePath: string, dirPath: string): boolean => {
+  const resolvedFile = path.resolve(filePath)
+  const resolvedDir = path.resolve(dirPath)
+  return resolvedFile === resolvedDir || resolvedFile.startsWith(`${resolvedDir}${path.sep}`)
 }
 
-const isViteInternalPath = (urlPath: string): boolean =>
-  urlPath.startsWith("/@") ||
-  urlPath.startsWith("/__") ||
-  urlPath.startsWith("/node_modules/") ||
-  urlPath.startsWith("/src/") ||
+const isViteInternalPrefix = (urlPath: string): boolean =>
+  urlPath.startsWith("/@") || urlPath.startsWith("/__") || urlPath.startsWith("/node_modules/")
+
+const isStaticAssetExtension = (urlPath: string): boolean =>
   /\.(?:html?|js|mjs|cjs|ts|tsx|css|map|svg|png|jpe?g|webp|gif|ico|woff2?|ttf)$/i.test(urlPath)
+
+const sanitizeHostHeader = (raw: string | ReadonlyArray<string> | undefined): string => {
+  const candidate = typeof raw === "string" ? raw.trim() : ""
+  if (
+    /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(candidate) ||
+    /^\[[0-9a-fA-F:]+\](?::\d{1,5})?$/.test(candidate)
+  ) {
+    return candidate
+  }
+  return "localhost"
+}
 
 const resolveAssetUrl = (base: string, fileName: string): string => {
   const cleanFile = fileName.replace(/^\/+/, "")
@@ -269,20 +284,68 @@ export const holocron = (options?: HolocronVitePluginOptions): HolocronVitePlugi
   let builtClientEntry: string | undefined
   let builtStylesheets: ReadonlyArray<string> = []
   let cachedSite: HolocronSite | undefined
+  let inFlightSite: Promise<HolocronSite> | undefined
+  let siteGeneration = 0
+
+  const invalidateSite = (): void => {
+    siteGeneration += 1
+    cachedSite = undefined
+    inFlightSite = undefined
+  }
+
+  const isWatchedDocsFile = (filePath: string): boolean => {
+    const resolvedFile = path.resolve(filePath)
+    if (options?.configFile !== undefined) {
+      const configPath = path.isAbsolute(options.configFile)
+        ? path.resolve(options.configFile)
+        : path.resolve(rootDir, options.configFile)
+      if (resolvedFile === configPath) {
+        return true
+      }
+    }
+    const base = path.basename(resolvedFile)
+    if (
+      (CONFIG_FILENAMES as ReadonlyArray<string>).includes(base) &&
+      isPathWithinDir(resolvedFile, rootDir)
+    ) {
+      return true
+    }
+    const pagesRoot =
+      options?.pagesDir !== undefined ? path.resolve(rootDir, options.pagesDir) : rootDir
+    return /\.(mdx?|markdown)$/i.test(base) && isPathWithinDir(resolvedFile, pagesRoot)
+  }
 
   const getSite = async (): Promise<HolocronSite> => {
     if (cachedSite !== undefined) {
       return cachedSite
     }
-    const loaded = await Effect.runPromise(
+    if (inFlightSite !== undefined) {
+      return inFlightSite
+    }
+    const gen = siteGeneration
+    const promise = Effect.runPromise(
       loadSiteFromDir(rootDir, {
         pagesDir: options?.pagesDir,
         configFile: options?.configFile,
         strict: options?.strict
       })
+    ).then(
+      (loaded) => {
+        if (siteGeneration === gen) {
+          cachedSite = loaded
+          inFlightSite = undefined
+        }
+        return loaded
+      },
+      (error: unknown) => {
+        if (siteGeneration === gen) {
+          inFlightSite = undefined
+        }
+        throw error
+      }
     )
-    cachedSite = loaded
-    return loaded
+    inFlightSite = promise
+    return promise
   }
 
   return {
@@ -296,7 +359,7 @@ export const holocron = (options?: HolocronVitePluginOptions): HolocronVitePlugi
       hasClientInput = rollupInputIncludesClient(config.build?.rollupOptions?.input)
       builtClientEntry = undefined
       builtStylesheets = []
-      cachedSite = undefined
+      invalidateSite()
     },
 
     buildStart() {
@@ -425,7 +488,7 @@ export const holocron = (options?: HolocronVitePluginOptions): HolocronVitePlugi
       if (!isWatchedDocsFile(ctx.file)) {
         return undefined
       }
-      cachedSite = undefined
+      invalidateSite()
       const mod = ctx.server.moduleGraph.getModuleById(RESOLVED_VIRTUAL_SITE_ID)
       if (mod !== undefined && mod !== null) {
         ctx.server.moduleGraph.invalidateModule(mod)
@@ -435,15 +498,29 @@ export const holocron = (options?: HolocronVitePluginOptions): HolocronVitePlugi
     },
 
     configureServer(server) {
+      const onFileChange = (filePath: string): void => {
+        if (!isWatchedDocsFile(filePath)) {
+          return
+        }
+        invalidateSite()
+        const mod = server.moduleGraph.getModuleById(RESOLVED_VIRTUAL_SITE_ID)
+        if (mod !== undefined && mod !== null) {
+          server.moduleGraph.invalidateModule(mod)
+        }
+        server.ws.send({ type: "full-reload" })
+      }
+      server.watcher?.on("add", onFileChange)
+      server.watcher?.on("unlink", onFileChange)
+
       server.middlewares.use((req, res, next) => {
-        const method = req.method ?? "GET"
+        const method = (req.method ?? "GET").toUpperCase()
         const rawUrl = req.url ?? "/"
         if (method !== "GET" && method !== "HEAD") {
           next()
           return
         }
-        const pathname = rawUrl.split("?")[0] ?? "/"
-        if (isViteInternalPath(pathname)) {
+        const pathname = safeDecodePathname(rawUrl.split("?")[0] ?? "/")
+        if (isViteInternalPrefix(pathname)) {
           next()
           return
         }
@@ -451,11 +528,22 @@ export const holocron = (options?: HolocronVitePluginOptions): HolocronVitePlugi
         void (async () => {
           try {
             const site = await getSite()
+            const hasExplicitMatch =
+              Option.isSome(resolveRedirect(site.config.redirects, pathname)) ||
+              Option.isSome(lookupPageByPathname(site, pathname))
+            if (
+              !hasExplicitMatch &&
+              (pathname.startsWith("/src/") || isStaticAssetExtension(pathname))
+            ) {
+              next()
+              return
+            }
             if (!isHolocronPath(site, pathname)) {
               next()
               return
             }
-            const host = typeof req.headers["host"] === "string" ? req.headers["host"] : "localhost"
+            const host = sanitizeHostHeader(req.headers["host"])
+            const safePath = rawUrl.startsWith("/") ? rawUrl : `/${rawUrl}`
             const headers = new Headers()
             for (const [key, val] of Object.entries(req.headers)) {
               if (typeof val === "string") {
@@ -464,7 +552,7 @@ export const holocron = (options?: HolocronVitePluginOptions): HolocronVitePlugi
                 headers.set(key, val.join(", "))
               }
             }
-            const request = new Request(`http://${host}${rawUrl}`, { method, headers })
+            const request = new Request(`http://${host}${safePath}`, { method, headers })
             const response = await Effect.runPromise(
               handleHolocronRequest(site, request, {
                 stylesheets: options?.stylesheets,
@@ -476,6 +564,10 @@ export const holocron = (options?: HolocronVitePluginOptions): HolocronVitePlugi
             response.headers.forEach((value, key) => {
               res.setHeader(key, value)
             })
+            if (method === "HEAD") {
+              res.end()
+              return
+            }
             let body = await response.text()
             const contentType = response.headers.get("content-type") ?? ""
             if (contentType.includes("text/html") && server.transformIndexHtml !== undefined) {

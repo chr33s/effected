@@ -141,3 +141,72 @@ export const normalizeFrontmatter = (
     ...(canonical !== undefined ? { canonical } : null)
   }
 }
+
+const unquoteYamlScalar = (value: string): string => {
+  const trimmed = value.trim()
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1)
+  }
+  return trimmed
+}
+
+/**
+ * Extract a leading YAML frontmatter block (`---` ... `---` or `...`) into a
+ * raw key/value map and remaining Markdown body, preserving unknown Mintlify
+ * fields instead of discarding the entire block.
+ *
+ * @since 0.1.5
+ * @category parsing
+ */
+export const extractFrontmatterBlock = (
+  source: string
+): {
+  readonly rawFields: Readonly<Record<string, string>> | undefined
+  readonly body: string
+  readonly bodyLineOffset: number
+} => {
+  const cleaned = source.startsWith("\uFEFF") ? source.slice(1) : source
+  const lines = cleaned.split(/\r?\n/)
+  if (lines[0] === undefined || !/^---[ \t]*$/.test(lines[0])) {
+    return { rawFields: undefined, body: cleaned, bodyLineOffset: 0 }
+  }
+
+  let closeIndex = -1
+  for (let i = 1; i < lines.length; i++) {
+    if (/^(?:---|\.\.\.)[ \t]*$/.test(lines[i] ?? "")) {
+      closeIndex = i
+      break
+    }
+  }
+  if (closeIndex === -1) {
+    return { rawFields: undefined, body: cleaned, bodyLineOffset: 0 }
+  }
+
+  const rawFields: Record<string, string> = {}
+  for (let i = 1; i < closeIndex; i++) {
+    const line = lines[i] ?? ""
+    const trimmed = line.trim()
+    if (trimmed.length === 0 || trimmed.startsWith("#")) {
+      continue
+    }
+    const colon = line.indexOf(":")
+    if (colon <= 0) {
+      continue
+    }
+    const key = line.slice(0, colon).trim()
+    if (key.length === 0 || key === "__proto__" || key === "constructor" || key === "prototype") {
+      continue
+    }
+    rawFields[key] = unquoteYamlScalar(line.slice(colon + 1))
+  }
+
+  return {
+    rawFields,
+    body: lines.slice(closeIndex + 1).join("\n"),
+    bodyLineOffset: closeIndex + 1
+  }
+}

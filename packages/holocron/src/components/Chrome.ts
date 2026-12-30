@@ -65,6 +65,7 @@ export const tabBarView = <Msg>(
   options: {
     readonly tabs: ReadonlyArray<NavTab>
     readonly activeTabName: string
+    readonly basePath?: string | undefined
     readonly onNavigate?: ((href: string) => Msg) | undefined
   }
 ) => {
@@ -72,6 +73,8 @@ export const tabBarView = <Msg>(
   if (visible.length <= 1) {
     return undefined
   }
+  const fallbackHref =
+    options.basePath !== undefined && options.basePath.length > 0 ? options.basePath : "/"
 
   return NavigationLinks(h, {
     key: "tab-bar",
@@ -79,15 +82,17 @@ export const tabBarView = <Msg>(
     view: (nav) =>
       nav.root(h.nav.class("hc-tab-bar").attr("aria-label", "Documentation sections")).children(
         nav.list(h.ul.class("hc-tab-list")).children(
-          visible.map((tab) => {
+          visible.map((tab, idx) => {
             const firstPage = findFirstPageInTab(tab)
-            const href = tab.href ?? (Option.isSome(firstPage) ? firstPage.value.href : "/")
-            return nav.item(h.li.key(tab.tab)).children(
+            const href =
+              tab.href ?? (Option.isSome(firstPage) ? firstPage.value.href : fallbackHref)
+            return nav.item(h.li.key(`${tab.tab}-${idx}`)).children(
               nav
                 .link({
                   element: docLink(h, {
                     href,
                     className: "hc-tab-link",
+                    basePath: options.basePath,
                     onNavigate: options.onNavigate
                   }),
                   active: tab.tab === options.activeTabName
@@ -218,6 +223,7 @@ export const paginationView = <Msg>(
   options: {
     readonly prev: Option.Option<NavPage>
     readonly next: Option.Option<NavPage>
+    readonly basePath?: string | undefined
     readonly onNavigate?: ((href: string) => Msg) | undefined
   }
 ) => {
@@ -229,6 +235,7 @@ export const paginationView = <Msg>(
     docLink(h, {
       href: page.href,
       className: `hc-pagination-link hc-pagination-${direction}`,
+      basePath: options.basePath,
       onNavigate: options.onNavigate
     }).children(
       h.span.class("hc-pagination-label").children(direction === "prev" ? "← Previous" : "Next →"),
@@ -250,7 +257,11 @@ export const paginationView = <Msg>(
  * @since 0.1.0
  * @category views
  */
-export const footerView = <Msg>(h: Html.H<Msg>, config: HolocronConfig) => {
+export const footerView = <Msg>(
+  h: Html.H<Msg>,
+  config: HolocronConfig,
+  onNavigate?: (href: string) => Msg
+) => {
   const socialEntries = Object.entries(config.footer.socials)
   const hasLinks = config.footer.links.length > 0
   const hasSocials = socialEntries.length > 0
@@ -268,46 +279,45 @@ export const footerView = <Msg>(h: Html.H<Msg>, config: HolocronConfig) => {
                 col.header !== undefined
                   ? h.div.class("hc-footer-column-header").children(col.header)
                   : undefined,
-                h.ul
-                  .class("hc-footer-column-list")
-                  .children(
-                    col.items.map((item) =>
-                      h.li
-                        .key(item.href)
-                        .children(
-                          docLink(h, { href: item.href, className: "hc-footer-link" }).children(
-                            item.label
-                          )
-                        )
+                h.ul.class("hc-footer-column-list").children(
+                  col.items.map((item, itemIdx) =>
+                    h.li.key(`${item.href}-${itemIdx}`).children(
+                      docLink(h, {
+                        href: item.href,
+                        className: "hc-footer-link",
+                        basePath: config.basePath,
+                        onNavigate
+                      }).children(item.label)
                     )
                   )
+                )
               )
           )
         )
       : undefined,
-    h.div
-      .class("hc-footer-bottom")
-      .children(
-        hasSocials
-          ? h.div
-              .class("hc-footer-socials")
-              .children(
-                socialEntries.map(([name, url]) =>
-                  docLink(h, { key: name, href: url, className: "hc-footer-social" }).children(name)
-                )
+    h.div.class("hc-footer-bottom").children(
+      hasSocials
+        ? h.div
+            .class("hc-footer-socials")
+            .children(
+              socialEntries.map(([name, url]) =>
+                docLink(h, { key: name, href: url, className: "hc-footer-social" }).children(name)
               )
-          : h.span.class("hc-footer-copy").children(config.name),
-        h.div
-          .class("hc-footer-meta")
-          .children(
-            h.a.attr("href", llmsHref).class("hc-footer-llms").children("llms.txt"),
-            poweredBy !== undefined
-              ? docLink(h, { href: poweredBy.url, className: "hc-footer-powered" }).children(
-                  `Powered by ${poweredBy.name}`
-                )
-              : undefined
-          )
+            )
+        : h.span.class("hc-footer-copy").children(config.name),
+      h.div.class("hc-footer-meta").children(
+        docLink(h, {
+          href: llmsHref,
+          className: "hc-footer-llms",
+          forceFullReload: true
+        }).children("llms.txt"),
+        poweredBy !== undefined
+          ? docLink(h, { href: poweredBy.url, className: "hc-footer-powered" }).children(
+              `Powered by ${poweredBy.name}`
+            )
+          : undefined
       )
+    )
   )
 }
 
@@ -322,6 +332,7 @@ export const notFoundView = <Msg>(
   options: {
     readonly pathname: string
     readonly homeHref: string
+    readonly basePath?: string | undefined
     readonly onNavigate?: ((href: string) => Msg) | undefined
   }
 ) => {
@@ -339,6 +350,7 @@ export const notFoundView = <Msg>(
     docLink(h, {
       href: options.homeHref,
       className: "hc-not-found-link",
+      basePath: options.basePath,
       onNavigate: options.onNavigate
     }).children("Back to documentation")
   )
