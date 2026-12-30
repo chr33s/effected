@@ -158,6 +158,12 @@ describe("parse", () => {
     )
   })
 
+  it("cannot bypass maxDepth via mismatched brackets inside deep containers", () => {
+    const evil = "[".repeat(500) + '{],"a":'.repeat(5000)
+    const { errors } = Jsonc.parseWithErrors(evil)
+    assert.equal(errors[0]?.error, "NestingTooDeep")
+  })
+
   it("safely handles __proto__ keys without prototype pollution", () => {
     const parsed = parse('{"__proto__": {"polluted": true}}')
     assert.ok(typeof parsed === "object" && parsed !== null && !Array.isArray(parsed))
@@ -235,6 +241,15 @@ describe("AST and navigation", () => {
     const afterNestedObj = `{ "a": {}  }`
     const locAfter = Jsonc.getLocation(afterNestedObj, afterNestedObj.indexOf("}") + 2)
     assert.equal(locAfter.isAtPropertyKey, false)
+
+    // Repeated `**` wildcards match in polynomial time without backtracking blowup.
+    const deepText = '{"a":'.repeat(30) + "1" + "}".repeat(30)
+    const deepLoc = Jsonc.getLocation(deepText, deepText.indexOf("1"))
+    const { result, ms } = timed(() =>
+      deepLoc.matches(["**", "**", "**", "**", "**", "**", "**", "nope"])
+    )
+    assert.equal(result, false)
+    assert.ok(ms < 100, `took ${ms} ms`)
   })
 
   it("returns the root object with valid length in parseTreeWithErrors even when unclosed", () => {
@@ -414,6 +429,24 @@ describe("modify and applyEdits", () => {
     const middleRemoved = Jsonc.remove('{\n  "a": 1, // keep\n  "b": 2,\n  "c": 3\n}', ["b"])
     assert.ok(middleRemoved.includes("// keep"))
     assert.deepEqual(parse(middleRemoved), { a: 1, c: 3 })
+
+    // Single-line block comments before the removed last entry do not produce overlapping edits.
+    const singleLineObj = Jsonc.remove('{ "a": 1, /* keep */ "b": 2 }', ["b"])
+    assert.ok(singleLineObj.includes("/* keep */"))
+    assert.deepEqual(parse(singleLineObj), { a: 1 })
+
+    const singleLineArr = Jsonc.remove("[ 1, /* keep */ 2 ]", [1])
+    assert.ok(singleLineArr.includes("/* keep */"))
+    assert.deepEqual(parse(singleLineArr), [1])
+
+    // Trailing comma on the removed last entry is removed rather than pulled into the preceding comment.
+    const trailingWithComment = Jsonc.remove('{\n  "a": 1, // keep\n  "b": 2,\n}', ["b"])
+    assert.equal(trailingWithComment, '{\n  "a": 1 // keep\n}')
+    assert.deepEqual(parse(trailingWithComment), { a: 1 })
+
+    // Updating a malformed property that already has a colon does not insert a duplicate colon.
+    const fixedColon = Jsonc.update('{"a": }', ["a"], 2)
+    assert.deepEqual(parse(fixedColon), { a: 2 })
   })
 
   it("ignores non-JSON values in modify without corrupting the document", () => {
@@ -462,6 +495,11 @@ describe("modify and applyEdits", () => {
       )
     )
     assert.equal(err._tag, "@chr33s/effected-jsonc/EditError")
+
+    const negLenErr = Effect.runSync(
+      Effect.flip(Jsonc.applyEditsEffect("abcdef", [{ offset: 2, length: -1, content: "X" }]))
+    )
+    assert.equal(negLenErr._tag, "@chr33s/effected-jsonc/EditError")
   })
 })
 

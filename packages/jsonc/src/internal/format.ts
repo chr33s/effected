@@ -40,7 +40,7 @@ export const stripComments = (text: string, replaceCh?: string): string => {
           parts.push(text.slice(offset, pos))
         }
         if (replaceCh !== undefined && kind !== "EOF") {
-          parts.push(scanner.getTokenValue().replaceAll(/[^\r\n]/g, replaceCh))
+          parts.push(scanner.getTokenValue().replaceAll(/[^\r\n]/g, () => replaceCh))
         }
         offset = scanner.getPosition()
         break
@@ -90,8 +90,8 @@ export const format = (
   let rangeEnd: number
 
   if (range !== undefined) {
-    rangeStart = range.offset
-    rangeEnd = rangeStart + range.length
+    rangeStart = Math.max(0, Math.min(range.offset, documentText.length))
+    rangeEnd = Math.max(rangeStart, Math.min(range.offset + range.length, documentText.length))
 
     formatTextStart = rangeStart
     while (formatTextStart > 0 && !isEOL(documentText, formatTextStart - 1)) {

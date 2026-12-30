@@ -311,23 +311,25 @@ export const visit = (
     }
   }
 
-  const enterContainer = (): void => {
+  const enterContainer = (): boolean => {
     depth += 1
     if (depth > maxDepth) {
       handleError("NestingTooDeep")
       skipContents()
-    } else {
-      scanNext()
+      return true
     }
+    scanNext()
+    return false
   }
 
   const parseObject = (): boolean => {
     const beginResult = onObjectBegin()
     suppressedCallbacks.push(beginResult === false || isSuppressed())
-    enterContainer()
+    const skipped = enterContainer()
 
     let needsComma = false
     while (
+      !skipped &&
       scanner.getToken() !== "CloseBraceToken" &&
       scanner.getToken() !== "EOF" &&
       !isStopped()
@@ -362,11 +364,12 @@ export const visit = (
   const parseArray = (): boolean => {
     const beginResult = onArrayBegin()
     suppressedCallbacks.push(beginResult === false || isSuppressed())
-    enterContainer()
+    const skipped = enterContainer()
 
     let isFirstElement = true
     let needsComma = false
     while (
+      !skipped &&
       scanner.getToken() !== "CloseBracketToken" &&
       scanner.getToken() !== "EOF" &&
       !isStopped()
@@ -466,6 +469,7 @@ export const parseWithErrors = (text: string, options?: ParseOptions): ParseWith
       currentParent.push(value)
     } else if (currentProperty !== undefined) {
       putProperty(currentParent, currentProperty, value)
+      currentProperty = undefined
     }
   }
 
@@ -575,7 +579,7 @@ export const parseTreeWithErrors = (
         })
       },
       onObjectEnd: (offset, length) => {
-        ensurePropertyComplete(offset + length)
+        ensurePropertyComplete(offset)
         currentParent.length = offset + length - currentParent.offset
         if (currentParent.parent !== undefined) {
           currentParent = currentParent.parent
@@ -760,29 +764,29 @@ export const getLocation = (text: string, position: number): Location => {
     path: segments,
     previousNode: Option.fromNullishOr(previousNodeInst),
     isAtPropertyKey,
-    matches: (patterns: ReadonlyArray<Segment>): boolean => matchSegments(segments, patterns, 0, 0)
+    matches: (patterns: ReadonlyArray<Segment>): boolean => matchSegments(segments, patterns)
   }
 }
 
 const matchSegments = (
   segments: ReadonlyArray<Segment>,
-  patterns: ReadonlyArray<Segment>,
-  si: number,
-  pi: number
+  patterns: ReadonlyArray<Segment>
 ): boolean => {
-  while (pi < patterns.length && si < segments.length) {
+  let si = 0
+  let pi = 0
+  let starPi = -1
+  let starSi = 0
+  while (si < segments.length) {
     const pattern = patterns[pi]
     if (pattern === "**") {
-      for (let skip = si; skip <= segments.length; skip++) {
-        if (matchSegments(segments, patterns, skip, pi + 1)) {
-          return true
-        }
-      }
-      return false
-    }
-    if (pattern === "*" || pattern === segments[si]) {
+      starPi = pi++
+      starSi = si
+    } else if (pi < patterns.length && (pattern === "*" || pattern === segments[si])) {
       pi++
       si++
+    } else if (starPi !== -1) {
+      pi = starPi + 1
+      si = ++starSi
     } else {
       return false
     }
@@ -790,7 +794,7 @@ const matchSegments = (
   while (pi < patterns.length && patterns[pi] === "**") {
     pi++
   }
-  return pi === patterns.length && si === segments.length
+  return pi === patterns.length
 }
 
 export const findNodeAtLocation = (root: Node, path: JSONPath): Option.Option<Node> => {

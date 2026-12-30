@@ -22,7 +22,13 @@ export const applyEdits = (text: string, edits: ReadonlyArray<Edit>): string => 
   const parts: Array<string> = []
   let end = 0
   for (const e of sortedEdits) {
-    if (e.offset < end || e.offset + e.length > text.length) {
+    if (
+      !Number.isInteger(e.offset) ||
+      !Number.isInteger(e.length) ||
+      e.length < 0 ||
+      e.offset < end ||
+      e.offset + e.length > text.length
+    ) {
       throw new Error("Overlapping edit")
     }
     parts.push(text.slice(end, e.offset), e.content)
@@ -111,23 +117,19 @@ const findNextComma = (text: string, startOffset: number, limitOffset: number): 
   return -1
 }
 
-const hasInlineCommentBeforeLineBreak = (
-  text: string,
-  startOffset: number,
-  limitOffset: number
-): boolean => {
+const findInlineCommentEnd = (text: string, startOffset: number, limitOffset: number): number => {
   const scanner = createScanner(text, false)
   scanner.setPosition(startOffset)
+  let commentEnd = -1
   while (scanner.getPosition() < limitOffset) {
     const token = scanner.scan()
     if (token === "LineCommentTrivia" || token === "BlockCommentTrivia") {
-      return true
-    }
-    if (token !== "Trivia") {
+      commentEnd = scanner.getPosition()
+    } else if (token !== "Trivia") {
       break
     }
   }
-  return false
+  return commentEnd
 }
 
 const removeProperty = (
@@ -155,27 +157,29 @@ const removeProperty = (
     }
     const prevEnd = prev.offset + prev.length
     const commaOffset = findNextComma(text, prevEnd, property.offset)
-    if (
-      commaOffset !== -1 &&
-      hasInlineCommentBeforeLineBreak(text, commaOffset + 1, property.offset)
-    ) {
+    const commentEnd =
+      commaOffset !== -1 ? findInlineCommentEnd(text, commaOffset + 1, property.offset) : -1
+    if (commaOffset !== -1 && commentEnd !== -1) {
       let propStart = property.offset
-      while (propStart > 0 && !isEOL(text, propStart - 1)) {
+      while (propStart > commentEnd && !isEOL(text, propStart - 1)) {
         propStart--
       }
-      if (propStart > 0 && text.charCodeAt(propStart - 1) === 0x0a) {
+      if (propStart > commentEnd && text.charCodeAt(propStart - 1) === 0x0a) {
         propStart--
-        if (propStart > 0 && text.charCodeAt(propStart - 1) === 0x0d) {
+        if (propStart > commentEnd && text.charCodeAt(propStart - 1) === 0x0d) {
           propStart--
         }
-      } else if (propStart > 0 && text.charCodeAt(propStart - 1) === 0x0d) {
+      } else if (propStart > commentEnd && text.charCodeAt(propStart - 1) === 0x0d) {
         propStart--
       }
+      const propEnd = property.offset + property.length
+      const trailingComma = findNextComma(text, propEnd, parent.offset + parent.length - 1)
+      const deleteEnd = trailingComma !== -1 ? trailingComma + 1 : propEnd
       return [
         { offset: commaOffset, length: 1, content: "" },
         {
           offset: propStart,
-          length: property.offset + property.length - propStart,
+          length: deleteEnd - propStart,
           content: ""
         }
       ]
@@ -335,11 +339,18 @@ const setProperty = (
         return withFormatting(text, edit, formattingOptions)
       }
       // Malformed property without value
-      const edit: Edit = {
-        offset: existingProp.offset + existingProp.length,
-        length: 0,
-        content: `: ${serializedValue}`
-      }
+      const edit: Edit =
+        existingProp.colonOffset !== undefined
+          ? {
+              offset: existingProp.colonOffset + 1,
+              length: existingProp.offset + existingProp.length - (existingProp.colonOffset + 1),
+              content: ` ${serializedValue}`
+            }
+          : {
+              offset: existingProp.offset + existingProp.length,
+              length: 0,
+              content: `: ${serializedValue}`
+            }
       return withFormatting(text, edit, formattingOptions)
     }
 
