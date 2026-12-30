@@ -299,4 +299,15 @@ describe("QueryInput", () => {
         yield* play.expect(Locator.attr("data-invalid", "")).toHaveCount(2)
       })
     ))
+
+  it("strips line breaks emitted from input updates", () =>
+    runPlay(
+      Effect.gen(function* () {
+        const play = yield* HtmlPlay.make(Search, { initial: "" })
+        yield* play.focus(input)
+        yield* play.type(input, "label:Dial\n year:2026")
+        yield* play.expect(input).toHaveValue("label:Dial year:2026")
+        yield* play.expect(testId("issues")).toHaveText("")
+      })
+    ))
 })

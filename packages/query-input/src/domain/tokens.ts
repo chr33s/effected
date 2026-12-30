@@ -121,10 +121,10 @@ export const quote = (value: string, syntax: QuerySyntax): string => {
   const special =
     value === "" ||
     /[\s"\\]/.test(value) ||
-    value.includes(syntax.separator) ||
+    (syntax.separator !== "" && value.includes(syntax.separator)) ||
     syntax.and.includes(value) ||
     syntax.or.includes(value) ||
-    syntax.operators.some((operator) => value.startsWith(operator)) ||
+    syntax.operators.some((operator) => operator !== "" && value.startsWith(operator)) ||
     (delimiters !== null && (value.includes(delimiters.open) || value.includes(delimiters.close)))
   return special ? `"${value.replaceAll(/["\\]/g, String.raw`\$&`)}"` : value
 }
@@ -157,6 +157,9 @@ export const tokenize = (text: string, syntax: QuerySyntax): ReadonlyArray<Query
   const tokens: Array<QueryToken> = []
   const delimiters = delimitersOf(syntax)
   const n = text.length
+  const operators = syntax.operators
+    .filter((op) => op !== "")
+    .toSorted((a, b) => b.length - a.length)
   const isOpen = (at: number) => delimiters !== null && text.startsWith(delimiters.open, at)
   const isClose = (at: number) => delimiters !== null && text.startsWith(delimiters.close, at)
   const isBoundary = (at: number) => isSpace(text[at]) || isOpen(at) || isClose(at)
@@ -182,11 +185,8 @@ export const tokenize = (text: string, syntax: QuerySyntax): ReadonlyArray<Query
       continue
     }
 
-    const operator = syntax.operators.find(
-      (op) =>
-        op !== "" &&
-        text.startsWith(op, i) &&
-        (i + op.length === n || !isSpace(text[i + op.length]))
+    const operator = operators.find(
+      (op) => text.startsWith(op, i) && (i + op.length === n || !isSpace(text[i + op.length]))
     )
     if (operator !== undefined) {
       tokens.push(token("operator", text, i, i + operator.length))

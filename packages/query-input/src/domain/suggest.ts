@@ -113,7 +113,9 @@ const contextAt = (tokens: ReadonlyArray<QueryToken>, text: string, caret: numbe
   switch (token.kind) {
     case "open":
     case "operator":
-      return { mode: "keyword", partial: "", from: caret, to: caret, combinators: false }
+      return caret < token.end
+        ? { mode: "none" }
+        : { mode: "keyword", partial: "", from: caret, to: caret, combinators: false }
     case "close":
       return { mode: "none" }
     case "combinator":
@@ -252,7 +254,10 @@ export const suggest = (input: SuggestInput): ReadonlyArray<QuerySuggestion> => 
         return keywords
       }
       const combinators = byRank(
-        [...syntax.and, ...syntax.or].map((word) => ({ word, rank: rank(partial, word) }))
+        Array.dedupe([...syntax.and, ...syntax.or].filter((word) => word !== "")).map((word) => ({
+          word,
+          rank: rank(partial, word)
+        }))
       ).map(({ word }) =>
         make(
           {

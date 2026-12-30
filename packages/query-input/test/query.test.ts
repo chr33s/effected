@@ -2,13 +2,16 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import { Effect, Exit, Result, Schema } from "effect"
 import {
+  And,
   Filter,
   Operator,
+  Or,
   QueryFromString,
   Text,
   decodeQuery,
   parseQuery,
   printQuery,
+  quote,
   suggest,
   toSqlWhere,
   foldQuery,
@@ -107,6 +110,15 @@ describe("tokenize", () => {
   it("treats a lone operator before whitespace as text", () => {
     assert.deepEqual(kinds("a - b"), ["text:a", "whitespace: ", "text:-", "whitespace: ", "text:b"])
   })
+
+  it("matches longest overlapping operator first and ignores empty separator/operator in quote", () => {
+    const syntax = { ...defaultSyntax, operators: ["-", "--", ""], separator: "" }
+    assert.deepEqual(
+      tokenize("--foo", syntax).map((t) => `${t.kind}:${t.text}`),
+      ["operator:--", "text:foo"]
+    )
+    assert.equal(quote("plain", syntax), "plain")
+  })
 })
 
 describe("parseQuery", () => {
@@ -169,6 +181,11 @@ describe("parseQuery", () => {
     assert.deepEqual(
       parseQuery("year:2025", { fields: strict }).issues.map((i) => i._tag),
       ["UnknownOption"]
+    )
+    // Non-numeric input on a strict number field reports InvalidNumber only, not UnknownOption too.
+    assert.deepEqual(
+      parseQuery("year:abc", { fields: strict }).issues.map((i) => i._tag),
+      ["InvalidNumber"]
     )
   })
 
@@ -383,6 +400,22 @@ describe("suggest", () => {
     assert.deepEqual(labels('"foo'), [])
     assert.deepEqual(labels("year:"), [])
   })
+
+  it("deduplicates combinator suggestions and does not split multi-char delimiters or operators", () => {
+    const syntax = {
+      ...defaultSyntax,
+      and: ["AND", "AND", ""],
+      or: ["OR", "OR"],
+      delimiters: { open: "((", close: "))" },
+      operators: ["~~"]
+    }
+    assert.deepEqual(
+      suggest({ text: "year:1 AN", caret: 9, fields, syntax }).map((s) => s.id),
+      ["combinator:AND"]
+    )
+    assert.deepEqual(suggest({ text: "((foo))", caret: 1, fields, syntax }), [])
+    assert.deepEqual(suggest({ text: "~~foo", caret: 1, fields, syntax }), [])
+  })
 })
 
 describe("toSqlWhere", () => {
@@ -400,6 +433,14 @@ describe("toSqlWhere", () => {
 
   it("matches everything for an empty query", async () => {
     assert.deepEqual(await compile(""), { sql: "1 = 1", params: [] })
+    assert.deepEqual(
+      await Effect.runPromise(toSqlWhere(And.make({ nodes: [] }), { columns: {} })),
+      { sql: "1 = 1", params: [] }
+    )
+    assert.deepEqual(await Effect.runPromise(toSqlWhere(Or.make({ nodes: [] }), { columns: {} })), {
+      sql: "1 = 0",
+      params: []
+    })
   })
 
   it("fails on unmapped keywords", async () => {

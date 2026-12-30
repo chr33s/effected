@@ -175,8 +175,17 @@ export const toSqlWhere = Effect.fnUntraced(function* (
   }
 
   const join =
-    (joiner: string) => (parts: ReadonlyArray<Effect.Effect<string, QueryCompileError>>) =>
-      Effect.map(Effect.all(parts), (sqls) => `(${sqls.join(joiner)})`)
+    (joiner: string, empty: string) =>
+    (parts: ReadonlyArray<Effect.Effect<string, QueryCompileError>>) =>
+      Effect.map(Effect.all(parts), (sqls) => {
+        if (sqls.length === 0) {
+          return empty
+        }
+        if (sqls.length === 1) {
+          return sqls[0] ?? empty
+        }
+        return `(${sqls.join(joiner)})`
+      })
 
   // Leaves add their parameters as the fold reaches them, left to right,
   // which is the order their placeholders appear in the SQL.
@@ -200,8 +209,8 @@ export const toSqlWhere = Effect.fnUntraced(function* (
       negate.includes(operator)
         ? Effect.map(operand, (sql) => `(${sql}) IS NOT TRUE`)
         : Effect.fail(new QueryCompileError({ reason: "UnsupportedOperator", detail: operator })),
-    And: join(" AND "),
-    Or: join(" OR ")
+    And: join(" AND ", "1 = 1"),
+    Or: join(" OR ", "1 = 0")
   })
 
   const sql = yield* compiled

@@ -121,6 +121,12 @@ export const parseQuery = (text: string, options: QueryOptions = {}): ParsedQuer
     const raw = unquote(value.text)
     const span = { start: keyword.start, end: value.end }
     const number = field?.type === "number" ? decimal(raw) : undefined
+    if (number !== undefined && Number.isNaN(number)) {
+      issues.push(
+        Issue.InvalidNumber.make({ keyword: key, value: raw, start: value.start, end: value.end })
+      )
+      return { _tag: "Filter", keyword: key, value: raw, span }
+    }
     // A number field's options match by value, so `2026.0` is `2026`.
     const matches = (option: string) =>
       number === undefined ? option === raw : decimal(option) === number
@@ -129,15 +135,7 @@ export const parseQuery = (text: string, options: QueryOptions = {}): ParsedQuer
         Issue.UnknownOption.make({ keyword: key, value: raw, start: value.start, end: value.end })
       )
     }
-    if (number !== undefined) {
-      if (!Number.isNaN(number)) {
-        return { _tag: "Filter", keyword: key, value: number, span }
-      }
-      issues.push(
-        Issue.InvalidNumber.make({ keyword: key, value: raw, start: value.start, end: value.end })
-      )
-    }
-    return { _tag: "Filter", keyword: key, value: raw, span }
+    return { _tag: "Filter", keyword: key, value: number ?? raw, span }
   }
 
   const parseGroup = (open: QueryToken): QueryNode | null => {

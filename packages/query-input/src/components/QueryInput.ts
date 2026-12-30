@@ -150,13 +150,15 @@ const settings = (props: QueryInputProps) => ({
   fields: props.fields
 })
 
+const stripBreaks = (value: string): string => value.replaceAll(/[\r\n]/g, "")
+
 /** The text the input shows: `value` without the line breaks it drops. */
-const textOf = (props: QueryInputProps): string => props.value.replaceAll(/[\r\n]/g, "")
+const textOf = (props: QueryInputProps): string => stripBreaks(props.value)
 
 /** The caret, or the end when the text changed since it was measured. */
 const caretOf = (model: QueryInputModel, props: QueryInputProps): number => {
   const text = textOf(props)
-  return model.text === text ? Math.min(model.caret, text.length) : text.length
+  return model.text === text ? Math.max(0, Math.min(model.caret, text.length)) : text.length
 }
 
 // The last few parses, so a render, the update before it and renders that
@@ -331,7 +333,7 @@ export const QueryInput = Html.component({
       }
       if ($.model.picked) {
         return $.model.reopen
-          ? $.evolve({ reopen: false, picked: false })
+          ? $.evolve({ reopen: false, picked: false, held: null })
           : $.evolve({ open: false, picked: false })
       }
       const text = textOf($.props)
@@ -345,22 +347,24 @@ export const QueryInput = Html.component({
         .run(HtmlCommand.waitForPaint(() => QueryInputMessage.PaintedPick({ caret: same.caret })))
     },
     UpdatedText: ($, { value, reason }) => {
-      const picked = reason === "item-press" ? pickOf($.model, $.props, value) : undefined
+      const clean = stripBreaks(value)
+      const picked = reason === "item-press" ? pickOf($.model, $.props, clean) : undefined
       if (picked === undefined) {
         return $.evolve({
-          caret: caretAfterEdit(textOf($.props), value, caretOf($.model, $.props)),
-          text: value,
+          caret: caretAfterEdit(textOf($.props), clean, caretOf($.model, $.props)),
+          text: clean,
+          reopen: false,
           picked: false
-        }).emit(updated(value, $.props))
+        }).emit(updated(clean, $.props))
       }
       return $.evolve({
         caret: picked.caret,
-        text: value,
+        text: clean,
         reopen: reopens(picked, $.props),
         picked: true,
         held: suggestionsOf($.model, $.props)
       })
-        .emit(updated(value, $.props))
+        .emit(updated(clean, $.props))
         .emit(QueryInputEvents.Picked({ suggestion: picked }))
         .run(HtmlCommand.waitForPaint(() => QueryInputMessage.PaintedPick({ caret: picked.caret })))
     },
