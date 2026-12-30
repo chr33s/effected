@@ -339,7 +339,7 @@ const directoryMessage =
 
 /** Where a Worker's `cloudflare.config.ts` is written, relative to `cwd`. */
 export const WorkerDirectory = Schema.String.check(
-  Schema.isPattern(/^(?![\\/])(?![A-Za-z]:)(?!(?:.*[\\/])?\.\.(?:[\\/]|$)).+$/, {
+  Schema.isPattern(/^(?![\\/])(?![A-Za-z]:)(?!(?:.*[\\/])?\.\.(?:[\\/]|$))[^\0\r\n]+$/, {
     message: directoryMessage
   })
 )

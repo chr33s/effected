@@ -97,9 +97,13 @@ const uploadedModules = (worker: string, configText: string): Option.Option<Read
     }
     return Option.some(
       new Set(
-        Object.entries(modules).flatMap(([name, module]) =>
-          module.type === "sourcemap" ? [] : [`${worker}/bundle/${name}`]
-        )
+        Object.entries(modules).flatMap(([name, module]) => {
+          if (module.type === "sourcemap") {
+            return []
+          }
+          const normalized = name.replaceAll("\\", "/").replace(/^\.\//, "")
+          return [`${worker}/bundle/${normalized}`]
+        })
       )
     )
   })

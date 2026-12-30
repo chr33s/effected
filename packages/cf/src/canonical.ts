@@ -126,7 +126,10 @@ const originHash = Effect.fnUntraced(function* (origin: string, previous: string
       Effect.map((stale) => !stale),
       Effect.orElseSucceed(() => false)
     )
-    if (current && (yield* Effect.orDie(passwords.verify(origin, stored)))) {
+    if (
+      current &&
+      (yield* passwords.verify(origin, stored).pipe(Effect.orElseSucceed(() => false)))
+    ) {
       return stored
     }
   }

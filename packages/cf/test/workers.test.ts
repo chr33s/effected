@@ -9,6 +9,7 @@ import { Effect, FileSystem, Layer, Option, Path, Predicate, Schema } from "effe
 import { Account } from "../src/account.ts"
 import type { CloudflareApi } from "../src/client.ts"
 import { Cloudflare } from "../src/cloudflare.ts"
+import { configDirectory, lockDirectories, removeStaleConfigs } from "../src/config.ts"
 import { ApiError, ImmutableProp, UnexpectedResponse } from "../src/errors.ts"
 import { fileLocks } from "../src/fs.ts"
 import { reconcile } from "../src/reconcile.ts"
@@ -1466,5 +1467,26 @@ describe("workers", () => {
       (await readdir(cwd)).filter((name) => name.endsWith(".old")),
       []
     )
+  })
+
+  it("normalizes configDirectory and deduplicates equivalent directory locks", async () => {
+    const cwd = await tempDir()
+    assert.equal(configDirectory("./api/cloudflare.config.ts"), "api")
+    assert.equal(configDirectory(String.raw`api\sub\cloudflare.config.ts`), "api/sub")
+    await Effect.runPromise(
+      lockDirectories(cwd, ["api", "./api", "api/."], {
+        app: "shop",
+        stage: "staging",
+        owner: "me",
+        kind: "apply",
+        ttlMillis: 60_000
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+    )
+    const removed = await Effect.runPromise(
+      removeStaleConfigs(cwd, [{ file: "../outside.ts", physicalName: "x" }], []).pipe(
+        Effect.provide(NodeServices.layer)
+      )
+    )
+    assert.equal(removed.length, 0)
   })
 })

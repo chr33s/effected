@@ -962,12 +962,7 @@ const renewLock = (
   const renewOthers = withRetry(
     Effect.flatten(Ref.get(renewals)),
     `the Worker directory locks for ${key.app}/${key.stage}`
-  ).pipe(
-    Effect.mapError(
-      (cause) =>
-        new StateError({ reason: new LockRenewal({ app: key.app, stage: key.stage, cause }) })
-    )
-  )
+  ).pipe(Effect.catchTag("@chr33s/effected-cf/StateError", lost))
   const loop = <E>(renew: Effect.Effect<void, E>) =>
     Effect.sleep(interval).pipe(Effect.andThen(renew), Effect.forever)
   return Effect.raceFirst(loop(renewOnce), loop(renewOthers))

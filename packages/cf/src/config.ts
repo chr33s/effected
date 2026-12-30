@@ -77,12 +77,14 @@ const describeHosted = (resource: HostedResource) =>
     : { label: "workflow", declare: "Workflow.of" }
 
 /** `.` for `cwd`. Separators become `/`. Empty and `.` segments are dropped. */
-export const workerDirectory = (worker: WorkerResource): string => {
-  const parts = (worker.props.directory ?? ".")
-    .split(/[\\/]+/)
-    .filter((part) => part !== "" && part !== ".")
+const normalizeDirectory = (directory: string): string => {
+  const parts = directory.split(/[\\/]+/).filter((part) => part !== "" && part !== ".")
   return parts.length === 0 ? "." : parts.join("/")
 }
+
+/** `.` for `cwd`. Separators become `/`. Empty and `.` segments are dropped. */
+export const workerDirectory = (worker: WorkerResource): string =>
+  normalizeDirectory(worker.props.directory ?? ".")
 
 /** Relative to `cwd`, with `/` separators. */
 export const workerConfigFile = (worker: WorkerResource): string => {
@@ -645,7 +647,13 @@ export const resolveIn = (path: Path.Path, cwd: string, file: string) =>
   path.join(cwd, ...file.split("/"))
 
 /** The directory of a config file, relative to `cwd`. */
-export const configDirectory = (file: string) => file.split("/").slice(0, -1).join("/") || "."
+export const configDirectory = (file: string) =>
+  normalizeDirectory(
+    file
+      .split(/[\\/]+/)
+      .slice(0, -1)
+      .join("/")
+  )
 
 /**
  * Whether the file is the config this package wrote for that script: its hash matches what
@@ -722,12 +730,18 @@ export const removeStaleConfigs = Effect.fn("effected-cf/removeStaleConfigs")(fu
   const removed: Array<string> = []
   for (const candidate of stale) {
     const { file } = candidate
+    if (!isInsideCwd(file)) {
+      continue
+    }
     const target = resolve(file)
     const identity = yield* fileIdentity(fs, target)
     if (Option.isNone(identity) || kept.has(identity.value)) {
       continue
     }
-    const text = yield* readFileOptional(fs, target).pipe(Effect.mapError(ioError))
+    const text = yield* readFileOptional(fs, target).pipe(
+      Effect.catchReason("PlatformError", "BadResource", () => Effect.succeedNone),
+      Effect.mapError(ioError)
+    )
     if (yield* writtenFor(text, candidate)) {
       yield* fs.remove(target).pipe(Effect.mapError(ioError))
       removed.push(file)
@@ -787,7 +801,7 @@ export const lockDirectories = Effect.fn("effected-cf/lockDirectories")(function
         })
       }
     })
-  for (const directory of Arr.sort(new Set(directories), Order.String)) {
+  for (const directory of Arr.sort(new Set(directories.map(normalizeDirectory)), Order.String)) {
     const folder = path.join(resolveIn(path, cwd, directory), ".cloudflare")
     const file = path.join(folder, "effected-cf.lock")
     // Folders the lock creates, deepest first, to remove again if they are left empty.

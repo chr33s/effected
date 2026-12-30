@@ -81,7 +81,7 @@ export interface FileLocks {
  * A lock closer than this to expiring is not renewed, since another caller may take it
  * meanwhile: a tenth of its lifetime, at most a second.
  */
-const renewMargin = (lifetime: number) => Math.min(1000, lifetime / 10)
+const renewMargin = (lifetime: number) => Math.max(0, Math.min(1000, lifetime / 10))
 
 /** The longest any lock lasts: the largest `lockTtl`. */
 const longestLock = 86_400_000
@@ -224,6 +224,9 @@ export const fileLocks = (fs: FileSystem.FileSystem, path: Path.Path): FileLocks
         if (lock.owner === owner) {
           const renewed = yield* renew(file, owner, expiresAt, labels)
           if (Option.isNone(renewed)) {
+            return renewed
+          }
+          if (held(renewed.value, time)) {
             return renewed
           }
         }

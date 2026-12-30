@@ -108,7 +108,7 @@ const makeD1StateStore = Effect.fnUntraced(function* (name: string) {
     catch: apiCallError
   }).pipe(
     Effect.flatMap((created) =>
-      created.uuid === undefined
+      created.uuid === undefined || created.uuid === ""
         ? Effect.fail(new StateError({ reason: new MissingId({ field: "a uuid" }) }))
         : Effect.succeed(created.uuid)
     ),
@@ -151,12 +151,15 @@ const makeD1StateStore = Effect.fnUntraced(function* (name: string) {
     }
     const tables = yield* query(
       found.value,
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effected_state'"
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('effected_state', 'effected_lock')"
     ).pipe(Effect.flatMap(decodeTableRows))
-    if (tables.length === 0) {
+    const names = new Set(tables.map((row) => row.name))
+    if (!names.has("effected_state")) {
       return Option.none<string>()
     }
-    yield* Ref.set(tablesReady, true)
+    if (names.has("effected_lock")) {
+      yield* Ref.set(tablesReady, true)
+    }
     return found
   })
 

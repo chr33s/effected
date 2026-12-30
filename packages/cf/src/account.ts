@@ -328,7 +328,13 @@ const makeAccount = Effect.gen(function* () {
     const created = yield* attempt(resource, (options) =>
       api.kv.namespaces.create({ ...account, title: resource.physicalName }, options)
     )
-    return created.exists ? exists : createdWith(created.value.id)
+    if (created.exists) {
+      return exists
+    }
+    if (created.value.id === "") {
+      return yield* missingId(resource, "an id")
+    }
+    return createdWith(created.value.id)
   })
 
   const createD1 = Effect.fnUntraced(function* (resource: D1Resource) {
@@ -338,7 +344,7 @@ const makeAccount = Effect.gen(function* () {
     if (created.exists) {
       return exists
     }
-    if (created.value.uuid === undefined) {
+    if (created.value.uuid === undefined || created.value.uuid === "") {
       return yield* missingId(resource, "a uuid")
     }
     return createdWith(created.value.uuid)
@@ -362,7 +368,7 @@ const makeAccount = Effect.gen(function* () {
     if (created.exists) {
       return exists
     }
-    if (created.value.queue_id === undefined) {
+    if (created.value.queue_id === undefined || created.value.queue_id === "") {
       return yield* missingId(resource, "a queue_id")
     }
     return createdWith(created.value.queue_id)
@@ -381,7 +387,7 @@ const makeAccount = Effect.gen(function* () {
     if (created.exists) {
       return exists
     }
-    if (created.value.id === undefined) {
+    if (created.value.id === undefined || created.value.id === "") {
       return yield* missingId(resource, "an id")
     }
     return createdWith(created.value.id)

@@ -5,7 +5,14 @@ import path from "node:path"
 import { describe, it } from "node:test"
 import { Effect, Option, Schema } from "effect"
 import { apiPropsHash, canonicalProps, layerHashing, matchesLegacyHash } from "../src/canonical.ts"
-import { DnsName, MessageRetention, Origin, R2Name, decodeResource } from "../src/props.ts"
+import {
+  DnsName,
+  MessageRetention,
+  Origin,
+  R2Name,
+  WorkerDirectory,
+  decodeResource
+} from "../src/props.ts"
 import type { Resource } from "../src/resource.ts"
 import type { StateResource } from "../src/state-model.ts"
 import { fileStore } from "./fake-api.ts"
@@ -266,5 +273,18 @@ describe("canonical properties", () => {
     // A cost state names is not run: this one would take hours.
     const costly = first.hash.replace("i=600000", "i=2147483647")
     assert.match((await hashPg(declarePg("secret"), costly)).hash, /i=600000/)
+
+    // A malformed hash with valid params rehashes instead of dying on verify.
+    const malformedHash = JSON.stringify({
+      origin: "$pbkdf2-sha256$i=600000,l=32$not-valid-base64$!!!"
+    })
+    assert.match((await hashPg(declarePg("secret"), malformedHash)).hash, /i=600000/)
+  })
+
+  it("WorkerDirectory rejects NUL and CR characters", () => {
+    const isValidDir = Schema.is(WorkerDirectory)
+    assert.equal(isValidDir("workers/api"), true)
+    assert.equal(isValidDir("workers/api\0bad"), false)
+    assert.equal(isValidDir("workers/api\rbad"), false)
   })
 })
