@@ -79,7 +79,21 @@ export type Leaf =
 
 export type LeafKind = Leaf["_tag"]
 
-export const isLeaf = (u: unknown): u is Leaf => Predicate.hasProperty(u, LeafTypeId)
+const LEAF_TAGS: ReadonlySet<string> = new Set([
+  "Integer",
+  "Float",
+  "OffsetDateTime",
+  "LocalDateTime",
+  "LocalDate",
+  "LocalTime"
+])
+
+export const isLeaf = (u: unknown): u is Leaf =>
+  !isTable(u) &&
+  Predicate.hasProperty(u, LeafTypeId) &&
+  Predicate.hasProperty(u, "_tag") &&
+  Predicate.isString(u._tag) &&
+  LEAF_TAGS.has(u._tag)
 
 // oxlint-disable-next-line quality/no-unsafe-dictionary-type -- schemas decode the tree
 export type Table = Record<string, unknown>
@@ -128,6 +142,14 @@ export const isValidTime = ({ hour, minute, second, millisecond }: TimeParts): b
 // Plain objects are always tables, even when their keys imitate a DateTime
 export const isDateTime = (u: unknown): u is DateTime.DateTime =>
   !isTable(u) && DateTime.isDateTime(u)
+
+export const isValidOffset = (dt: DateTime.DateTime): boolean => {
+  if (!DateTime.isZoned(dt)) {
+    return true
+  }
+  const offset = DateTime.zonedOffset(dt)
+  return Number.isInteger(offset) && offset % 60_000 === 0 && Math.abs(offset) < 24 * 60 * 60 * 1000
+}
 
 export const ESCAPES: ReadonlyArray<readonly [escape: string, char: string]> = [
   ["b", "\b"],
@@ -184,7 +206,8 @@ export const isValidLeaf: (leaf: Leaf) => boolean = Match.type<Leaf>().pipe(
   Match.tagsExhaustive({
     Integer: ({ value }) => Predicate.isBigInt(value) && isInt64(value),
     Float: ({ value }) => Predicate.isNumber(value),
-    OffsetDateTime: ({ value }) => isDateTime(value) && isValidDateTime(DateTime.toParts(value)),
+    OffsetDateTime: ({ value }) =>
+      isDateTime(value) && isValidDateTime(DateTime.toParts(value)) && isValidOffset(value),
     LocalDateTime: isValidDateTime,
     LocalDate: isValidDate,
     LocalTime: isValidTime

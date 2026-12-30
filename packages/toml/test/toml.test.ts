@@ -205,6 +205,16 @@ w = 1.0
   it("reports unterminated strings in CRLF files", () => {
     assert.match(parseError('a = "abc\r\nb = 1'), /^Unterminated string/)
   })
+
+  it("allows dotted keys to extend implicit super-tables", () => {
+    assert.deepEqual(parse("[a.b.c]\nz = 9\n[a]\nb.y = 1\nb.w = 2\n[a.b.d]\nq = 3"), {
+      a: { b: { c: { z: 9n }, y: 1n, w: 2n, d: { q: 3n } } }
+    })
+    assert.deepEqual(parse("[[a.b.c]]\nx = 1\n[a]\nb.y = 2"), {
+      a: { b: { c: [{ x: 1n }], y: 2n } }
+    })
+    assert.match(parseError("[a.b.c]\nz = 9\n[a]\nb.y = 1\n[a.b]\nw = 2"), /at line 5, column 1$/)
+  })
 })
 
 describe("stringify", () => {
@@ -413,6 +423,71 @@ k = 'l'
     const sparse = [1n, , 2n]
     const error = Effect.runSync(Effect.flip(Schema.encodeEffect(Toml.Tree)({ a: sparse })))
     assert.equal(error.message, 'TOML cannot represent undefined\n  at ["a"][1]')
+    // oxlint-disable-next-line no-sparse-arrays -- the hole is the case under test
+    const sparseTables = [{ x: 1n }, , { x: 2n }]
+    const tableError = Effect.runSync(
+      Effect.flip(Schema.encodeEffect(Toml.Tree)({ a: sparseTables }))
+    )
+    assert.equal(tableError.message, 'TOML cannot represent undefined\n  at ["a"][1]')
+  })
+
+  it("rejects out-of-range and sub-minute timezone offsets", () => {
+    const valid = DateTime.makeZonedUnsafe(0, {
+      timeZone: DateTime.zoneMakeOffset((23 * 60 + 59) * 60_000)
+    })
+    assert.deepEqual(parse(stringify({ at: valid })), { at: valid })
+
+    for (const ms of [24 * 3_600_000, 25 * 3_600_000, -24 * 3_600_000, 30_000, -30_000]) {
+      const dt = DateTime.makeZonedUnsafe(0, { timeZone: DateTime.zoneMakeOffset(ms) })
+      assert.match(
+        stringifyError({ at: dt }),
+        /Time offset must be between -23:59 and \+23:59 in whole minutes/
+      )
+      assert.throws(
+        () => encode(Schema.Struct({ at: Toml.OffsetDateTime }))({ at: dt }),
+        /Time offset must be between -23:59 and \+23:59 in whole minutes/
+      )
+    }
+  })
+
+  it("rejects NaN maxHeaderLength on documents with table headers", () => {
+    const invalidLimit = Toml.document(Toml.Table, { maxHeaderLength: Number.NaN })
+    assert.throws(() => Schema.encodeSync(invalidLimit)({ a: { b: 1n } }), /Table headers/)
+  })
+
+  it("rejects circular trees and forged leaves without defects", () => {
+    const circular: { self?: unknown } = {}
+    circular.self = circular
+    const circularError = Effect.runSync(Effect.flip(Schema.decodeEffect(Toml.Table)(circular)))
+    assert.match(circularError.message, /Values nest deeper than 500 levels/)
+
+    const leafSymbol = Symbol.for("~@chr33s/effected-toml/Leaf")
+    const forgedBogus = Object.assign(Object.create({}), {
+      [leafSymbol]: leafSymbol,
+      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the forged tag is the case under test
+      _tag: "Bogus"
+    })
+    assert.match(
+      Effect.runSync(Effect.flip(Schema.encodeEffect(Toml.Tree)({ a: forgedBogus }))).message,
+      /TOML cannot represent object/
+    )
+    assert.match(
+      Effect.runSync(Effect.flip(Schema.decodeEffect(Toml.Table)({ a: forgedBogus }))).message,
+      /Expected a TOML value/
+    )
+
+    const forgedBadDate = Object.assign(Object.create({}), {
+      [leafSymbol]: leafSymbol,
+      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the forged tag is the case under test
+      _tag: "LocalDate",
+      year: 2023,
+      month: 2,
+      day: 30
+    })
+    assert.match(
+      Effect.runSync(Effect.flip(Schema.decodeEffect(Toml.Table)({ a: forgedBadDate }))).message,
+      /Invalid LocalDate\n {2}at \["a"\]/
+    )
   })
 })
 

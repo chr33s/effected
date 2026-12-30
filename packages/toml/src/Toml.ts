@@ -24,6 +24,8 @@ import {
   isLeaf,
   isTable,
   isValidDate,
+  isValidLeaf,
+  isValidOffset,
   LocalDateLeaf,
   LocalDateTimeLeaf,
   LocalTimeLeaf,
@@ -206,10 +208,12 @@ const isYearInRange = (dt: DateTime.DateTime): boolean => {
 }
 
 const yearMessage = `Year must be between ${YEAR.minimum} and ${YEAR.maximum}`
+const offsetMessage = "Time offset must be between -23:59 and +23:59 in whole minutes"
 
 const OffsetDateTimeType = Schema.Union([Schema.DateTimeUtc, Schema.DateTimeZoned]).check(
   Schema.makeFilter((dt: DateTime.DateTime) => isDateTime(dt), { message: "Expected a DateTime" }),
-  Schema.makeFilter(isYearInRange, { message: yearMessage })
+  Schema.makeFilter(isYearInRange, { message: yearMessage }),
+  Schema.makeFilter(isValidOffset, { message: offsetMessage })
 )
 
 export const OffsetDateTime = leaf(
@@ -277,7 +281,10 @@ const decodeValue = (u: unknown, path: Path): Convert<Value> => {
     return Result.succeed(u)
   }
   if (isLeaf(u)) {
-    return Result.succeed(fromLeaf(u))
+    return isValidLeaf(u) ? Result.succeed(fromLeaf(u)) : failAt(path, `Invalid ${u._tag}`, u)
+  }
+  if (path.depth > MAX_DEPTH && (Array.isArray(u) || isTable(u))) {
+    return failAt(path, TOO_DEEP, u)
   }
   if (Array.isArray(u)) {
     return Result.all(Array.from(u, (item: unknown, i) => decodeValue(item, child(path, i))))
@@ -308,9 +315,12 @@ const encodeValue = (u: unknown, path: Path): Convert<unknown> => {
     return mapTable(u, path, encodeValue)
   }
   if (isDateTime(u)) {
-    return isYearInRange(u)
+    if (!isYearInRange(u)) {
+      return failAt(path, yearMessage, u)
+    }
+    return isValidOffset(u)
       ? Result.succeed(new OffsetDateTimeLeaf({ value: u }))
-      : failAt(path, yearMessage, u)
+      : failAt(path, offsetMessage, u)
   }
   if (Schema.is(LocalDateTime)(u)) {
     return Result.succeed(new LocalDateTimeLeaf({ ...dateOf(u), ...timeOf(u) }))

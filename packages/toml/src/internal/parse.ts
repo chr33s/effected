@@ -393,8 +393,12 @@ const assign = (
         continue
       }
       const next = current[part]
-      if (!isTable(next) || originOf(c, next) !== "dotted") {
+      const origin = originOf(c, next)
+      if (!isTable(next) || (origin !== "dotted" && origin !== "implicit")) {
         return yield* fail(c, `Cannot extend key "${part}" with a dotted key`, at)
+      }
+      if (origin === "implicit") {
+        c.origins.set(next, "dotted")
       }
       current = next
     }

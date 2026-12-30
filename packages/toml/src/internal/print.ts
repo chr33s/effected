@@ -62,8 +62,17 @@ const BARE_KEY_EXACT = new RegExp(`^${BARE_KEY}$`)
 const formatKey = (key: string, path: Path): Print<string> =>
   BARE_KEY_EXACT.test(key) ? Result.succeed(key) : quote(key, path)
 
-const isTableArray = (u: unknown): u is ReadonlyArray<Table> =>
-  Array.isArray(u) && Arr.isReadonlyArrayNonEmpty(u) && u.every(isTable)
+const isTableArray = (u: unknown): u is ReadonlyArray<Table> => {
+  if (!Array.isArray(u) || u.length === 0) {
+    return false
+  }
+  for (let i = 0; i < u.length; i++) {
+    if (!Object.hasOwn(u, i) || !isTable(u[i])) {
+      return false
+    }
+  }
+  return true
+}
 
 const entriesOf = (table: Table) =>
   Record.toEntries(table).filter(([, value]) => !Predicate.isUndefined(value))
@@ -135,7 +144,7 @@ const section = (out: Output, table: Table, path: Path, header: Header | undefin
     if (header !== undefined && (header.isArray || own.length > 0 || nested.length === 0)) {
       const line = header.isArray ? `[[${header.name}]]` : `[${header.name}]`
       out.headerLength += line.length
-      if (out.headerLength > out.maxHeaderLength) {
+      if (!(out.headerLength <= out.maxHeaderLength)) {
         return yield* unrepresentable(
           path,
           table,
