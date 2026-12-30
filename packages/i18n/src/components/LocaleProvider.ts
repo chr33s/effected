@@ -125,8 +125,15 @@ export const LocaleProvider = Html.component({
   update: ($, message) =>
     LocaleProviderMessage.match(message, {
       RequestedLocale: ({ locale }) => {
-        if (locale === $.model.locale) {
+        const isPlaceholder =
+          $.model.sourceLocale === null &&
+          $.model.locale === DefaultSourceLocale &&
+          $.props.initialLocale !== DefaultSourceLocale
+        if (locale === $.model.locale && !isPlaceholder) {
           return $.evolve({ pending: null })
+        }
+        if (isPlaceholder && locale === DefaultSourceLocale) {
+          return $.evolve({ pending: locale })
         }
         return isReady(locale, $.model.sourceLocale)
           ? $.evolve({ locale, pending: null }).emit(LocaleProviderEvents.Switched({ locale }))
@@ -138,8 +145,13 @@ export const LocaleProvider = Html.component({
         if (pending !== null && isSource(pending, sourceLocale)) {
           return $.evolve({ locale: pending, pending: null, sourceLocale })
         }
-        // Until now `locale` was the placeholder unless it was preloaded.
-        return $.evolve({ locale: isPreloaded(locale) ? locale : sourceLocale, sourceLocale })
+        const seededOrSwitched =
+          locale !== DefaultSourceLocale || $.props.initialLocale === DefaultSourceLocale
+        // Until now `locale` was the placeholder unless it was seeded or already switched.
+        return $.evolve({
+          locale: seededOrSwitched && isPreloaded(locale) ? locale : sourceLocale,
+          sourceLocale
+        })
       },
       LoadedCatalog: ({ locale }) =>
         $.model.pending !== locale

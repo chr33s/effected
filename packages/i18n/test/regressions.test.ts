@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
-import { UiSchema } from "effect/ui"
+import { Component, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { HtmlPlay, HtmlScene } from "effect/ui/html/testing"
 import { Locator, TestHost } from "effect/ui/testing"
@@ -17,6 +17,8 @@ import {
   availableLocaleChain,
   canonicalLocale,
   isPreloaded,
+  localeFallbackChain,
+  localeHierarchy,
   negotiateLocale,
   parseAcceptLanguage,
   preload,
@@ -434,6 +436,65 @@ describe("code review regressions", () => {
     assert.deepEqual(loaded, [{ "4y0Mvp": "Gauta" }, { "4y0Mvp": "Gauta" }, { "4y0Mvp": "Gauta" }])
     assert.equal(calls, 2)
   })
+
+  it("falls back to source when an outdated catalog lacks an enum branch or hash matches Object.prototype", async () => {
+    await withRecord(preload("es-ES"), {
+      "es-ES": { media: { photo: "una foto" } }
+    })
+    const t = compiledFbs("es-ES")
+    const source = { photo: "a photo", audio: "an audio" }
+    assert.equal(t._(source, [t._enum("photo")], { hk: "media" }), "una foto")
+    assert.equal(t._(source, [t._enum("audio")], { hk: "media" }), "an audio")
+    // Prototype keys on catalogs or tables never resolve to Object.prototype members.
+    assert.equal(t._("Fallback", null, { hk: "toString" }), "Fallback")
+    assert.equal(
+      t._({ photo: "a photo" }, [[["__proto__", "photo"], null]], { hk: "other" }),
+      "a photo"
+    )
+  })
+
+  it("deduplicates English possessives across multiple tokens in the same message", () => {
+    const t = compiledFbs("en-US")
+    assert.equal(
+      t._("{a}'s and {b}'s", [t._param("a", "James's"), t._param("b", "Chris's")], {
+        hk: "possessives"
+      }),
+      "James's and Chris's"
+    )
+  })
+
+  it("handles case-insensitive q params, rejects out-of-range q values, and canonicalizes fallback keys", () => {
+    assert.deepEqual(
+      parseAcceptLanguage("fr;Q=0.5, de;q=0.9, evil;q=Infinity, big;q=2, neg;q=-0.1, en;q=1"),
+      ["en", "de", "fr"]
+    )
+    assert.deepEqual(
+      localeFallbackChain(tag("de-DE"), {
+        fallbackLocales: { de_de: [tag("fr-FR")] }
+      }).slice(0, 5),
+      [tag("de-DE"), tag("de-Latn-DE"), tag("de-Latn"), tag("de"), tag("fr-FR")]
+    )
+    assert.equal(localeHierarchy(tag("en-US-u-ca-gregory"))[1], tag("en-US"))
+    const zero = new BoundedCache<string, number>(0)
+    assert.equal(zero.set("a", 1), 1)
+    assert.equal(zero.size, 0)
+  })
+
+  it("switches LocaleProvider to a non-default sourceLocale even when en-US is preloaded", () =>
+    Effect.gen(function* () {
+      yield* preload("en-US").pipe(
+        Effect.provide(Catalogs.fromRecord({ "en-US": { "4y0Mvp": "Inbox" } }))
+      )
+      const FrenchSourceApp = App.pipe(
+        Component.provide(I18nConfig.layer({ sourceLocale: "fr-FR" }))
+      )
+      const play = yield* HtmlPlay.make(FrenchSourceApp, {})
+      yield* play.expect(Locator.tag("section")).toHaveAttribute("lang", "fr-FR")
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Catalogs.fromRecord({}).pipe(Layer.provideMerge(TestHost.layer()))),
+      Effect.runPromise
+    ))
 })
 
 describe("list", () => {

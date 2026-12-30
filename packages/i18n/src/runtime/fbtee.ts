@@ -209,7 +209,7 @@ const isPair = (table: FbtTable | number): table is readonly [string, string] =>
 const isPattern = (table: FbtTable | number): table is Pattern =>
   typeof table === "string" || isPair(table)
 const isBranch = (table: FbtTable | number): table is Exclude<FbtTable, Pattern> =>
-  typeof table === "object" && !isPair(table)
+  table !== null && typeof table === "object" && !isPair(table)
 
 function access(
   table: FbtTable | number,
@@ -228,6 +228,9 @@ function access(
     return null
   }
   for (const key of keys) {
+    if (!Object.hasOwn(table, key)) {
+      continue
+    }
     const sub = table[key]
     if (sub === undefined || typeof sub === "number") {
       continue
@@ -409,9 +412,9 @@ export interface RuntimeOptions extends FallbackOptions {
 }
 
 interface Resolved {
-  /** The locale whose catalog supplied the table (or the source locale). */
+  /** The locale whose catalog supplied the pattern (or the source locale). */
   readonly locale: LocaleTag
-  readonly table: FbtTable
+  readonly pattern: string
   readonly args: ReadonlyArray<TableArg> | null
 }
 
@@ -444,6 +447,21 @@ export function createRuntime<M = never>(options: RuntimeOptions): FbteeRuntime<
     return chain
   }
 
+  const resolveTable = (
+    table: FbtTable,
+    args: ReadonlyArray<TableArg> | null,
+    targetLocale: LocaleTag,
+    sameLocale: boolean
+  ): Resolved | null => {
+    let localized = args && !sameLocale ? localizeArgs(args, targetLocale) : args
+    if (isBranch(table) && Object.hasOwn(table, "__vcg") && table["__vcg"] === 1) {
+      localized = [[genderVariations(viewerGender), null], ...(localized ?? [])]
+    }
+    const matched = localized && !isPattern(table) ? (access(table, localized, 0) ?? table) : table
+    const pattern = typeof matched === "string" ? matched : isPair(matched) ? matched[0] : null
+    return pattern === null ? null : { locale: targetLocale, pattern, args: localized }
+  }
+
   const lookup = (
     source: FbtTable,
     args: ReadonlyArray<TableArg> | null,
@@ -452,10 +470,16 @@ export function createRuntime<M = never>(options: RuntimeOptions): FbteeRuntime<
     if (hk !== undefined) {
       const all = catalogs()
       for (const { id, same } of currentChain()) {
-        const table = all.get(id)?.[hk]
+        const catalog = all.get(id)
+        if (catalog === undefined || !Object.hasOwn(catalog, hk)) {
+          continue
+        }
+        const table = catalog[hk]
         if (table !== undefined) {
-          const localized = args && !same ? localizeArgs(args, id) : args
-          return { locale: id, table, args: localized }
+          const hit = resolveTable(table, args, id, same)
+          if (hit !== null) {
+            return hit
+          }
         }
       }
       if (onMissingTranslation && !isSourceLocale) {
@@ -466,8 +490,11 @@ export function createRuntime<M = never>(options: RuntimeOptions): FbteeRuntime<
         }
       }
     }
-    const localized = args && !sourceIsLocale ? localizeArgs(args, sourceLocale) : args
-    return { locale: sourceLocale, table: source, args: localized }
+    const fallback = resolveTable(source, args, sourceLocale, sourceIsLocale)
+    if (fallback === null) {
+      throw new Error(`fbtee: table access did not yield a string for ${hk ?? "(no hash)"}`)
+    }
+    return fallback
   }
 
   const numberResult = (count: number, substitution: Substitution | null): TableArg => {
@@ -506,20 +533,8 @@ export function createRuntime<M = never>(options: RuntimeOptions): FbteeRuntime<
       inputArgs?: ReadonlyArray<TableArg> | null,
       opts?: { hk?: string } | null
     ): Output => {
-      const hk = opts?.hk
-      const resolved = lookup(source, inputArgs ?? null, hk)
-      let { args } = resolved
-      if (isBranch(resolved.table) && resolved.table["__vcg"] === 1) {
-        args = [[genderVariations(viewerGender), null], ...(args ?? [])]
-      }
-      const table =
-        args && !isPattern(resolved.table)
-          ? (access(resolved.table, args, 0) ?? resolved.table)
-          : resolved.table
-      const pattern = typeof table === "string" ? table : isPair(table) ? table[0] : null
-      if (pattern === null) {
-        throw new Error(`fbtee: table access did not yield a string for ${hk ?? "(no hash)"}`)
-      }
+      const resolved = lookup(source, inputArgs ?? null, opts?.hk)
+      const { args, pattern } = resolved
       const substitutions = args ? collectSubstitutions(args) : null
       if (substitutions === null) {
         const cached = cache.get(pattern)

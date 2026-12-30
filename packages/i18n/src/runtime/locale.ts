@@ -32,12 +32,12 @@ export function localeHierarchy(tag: LocaleTag): ReadonlyArray<LocaleTag> {
     const script = likelyScript(tag)
     const parents: Array<string> = []
     if (region !== undefined) {
-      if (script !== undefined) {
-        parents.push(`${language}-${script}-${region}`)
-      }
       // `zh-Hant-TW` ↔ `zh-TW` only when `zh-TW` implies the same script.
       if (likelyScript(`${language}-${region}`) === script) {
         parents.push(`${language}-${region}`)
+      }
+      if (script !== undefined) {
+        parents.push(`${language}-${script}-${region}`)
       }
     }
     if (script !== undefined) {
@@ -79,7 +79,10 @@ export function localeFallbackChain(
   const mapped = new Map<string, ReadonlyArray<LocaleTag>>(
     fallbackLocales === undefined || isLocaleList(fallbackLocales)
       ? []
-      : Object.entries(fallbackLocales)
+      : Object.entries(fallbackLocales).map(([key, locales]) => [
+          canonicalLocale(key) ?? key,
+          locales
+        ])
   )
   const append = (value: LocaleTag): void => {
     const added: Array<LocaleTag> = []
@@ -167,8 +170,10 @@ export function parseAcceptLanguage(header: string | null | undefined): Readonly
     .slice(0, 32)
     .map((part) => {
       const [tag = "", ...params] = part.trim().split(";")
-      const q = params.map((p) => p.trim()).find((p) => p.startsWith("q="))
-      return { tag: tag.trim(), q: q === undefined ? 1 : Number(q.slice(2)) || 0 }
+      const q = params.map((p) => p.trim()).find((p) => p.toLowerCase().startsWith("q="))
+      const raw = q === undefined ? 1 : Number(q.slice(2).trim())
+      const weight = Number.isFinite(raw) && raw >= 0 && raw <= 1 ? raw : 0
+      return { tag: tag.trim(), q: weight }
     })
     .filter(({ tag, q }) => tag !== "" && tag !== "*" && q > 0)
   return Arr.sort(weighted, byQuality).map(({ tag }) => tag)

@@ -29,6 +29,9 @@ export class BoundedCache<K, V> {
   }
 
   set(key: K, value: V): V {
+    if (this.#max <= 0) {
+      return value
+    }
     this.#entries.delete(key)
     if (this.#entries.size >= this.#max) {
       const oldest = this.#entries.keys().next()

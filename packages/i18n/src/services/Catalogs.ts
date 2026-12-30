@@ -110,7 +110,11 @@ const decodeCatalogFile = (
   Option.match(decodeCatalogsByLocale(input), {
     onSome: (byLocale) => {
       const entries = Object.values(byLocale)
-      const match = byLocale[locale] ?? (entries.length === 1 ? entries[0] : undefined)
+      const match = Object.hasOwn(byLocale, locale)
+        ? byLocale[locale]
+        : entries.length === 1
+          ? entries[0]
+          : undefined
       return match === undefined
         ? Effect.fail(new CatalogError({ locale, reason: new NotFound() }))
         : Effect.succeed(match)
