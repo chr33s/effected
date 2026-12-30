@@ -78,6 +78,10 @@ export const statementCompiler = (
         continue
       }
 
+      if (part.join !== "AND" && part.join !== "OR") {
+        throw new Error("Invalid checked expression join")
+      }
+
       const group = groups.get(part.group)
 
       if (!group) {
@@ -151,6 +155,9 @@ export const statementCompiler = (
             text.push(") ")
           }
         } else {
+          if (!Object.hasOwn(scope, part.repeat)) {
+            throw new Error(`Missing encoded expression list: ${part.repeat}`)
+          }
           const values = scope[part.repeat]
 
           if (!isList(values)) {
@@ -170,6 +177,9 @@ export const statementCompiler = (
           for (const [index, value] of values.entries()) {
             if (!isRecord(value)) {
               throw new Error(`Expected encoded expression record: ${part.repeat}`)
+            }
+            if (!Object.hasOwn(value, "_tag")) {
+              throw new Error("Unknown checked expression case")
             }
             const tag = value._tag
             const branch = group.cases.find((candidate) => candidate.tag === tag)

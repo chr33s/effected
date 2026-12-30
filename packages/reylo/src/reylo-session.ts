@@ -630,7 +630,21 @@ async function openConnection(
         await originDb?.then((db) => db.close()).catch(() => undefined)
         await conn.close()
       },
-      drivers: () => (drivers ??= openProjectDrivers(root, path))
+      drivers: () => {
+        if (closed) {
+          return Promise.resolve([])
+        }
+
+        return (drivers ??= openProjectDrivers(root, path).then(async (opened) => {
+          if (closed) {
+            await Promise.all(opened.map((driver) => driver.close().catch(() => undefined)))
+
+            return []
+          }
+
+          return opened
+        }))
+      }
     }
   }
 

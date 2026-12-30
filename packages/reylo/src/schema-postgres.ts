@@ -104,7 +104,14 @@ const openWithRoles = (
 ): Effect.Effect<PGlite, SchemaLoadError, Scope.Scope> =>
   Effect.uninterruptibleMask((restore) =>
     Effect.gen(function* () {
-      const database = yield* Effect.promise(() => PGlite.create({ extensions }))
+      const database = yield* Effect.tryPromise({
+        try: () => PGlite.create({ extensions }),
+        catch: (cause) =>
+          new SchemaLoadError({
+            message: `Cannot initialize PGlite: ${describeCause(cause)}`,
+            cause
+          })
+      })
       const close = Effect.promise(() => database.close()).pipe(Effect.ignore)
 
       // A failed or interrupted attempt closes at once; a populated database closes with the caller's scope.

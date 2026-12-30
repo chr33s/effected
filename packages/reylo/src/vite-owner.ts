@@ -1,5 +1,5 @@
 import { statSync } from "node:fs"
-import { basename, dirname, join, sep } from "node:path"
+import { basename, dirname, join } from "node:path"
 import {
   Cause,
   Deferred,
@@ -105,6 +105,16 @@ type Primitives = {
 
 const norm = (value: string) => value.replaceAll("\\", "/")
 
+const normDir = (value: string) => {
+  const normalized = norm(value)
+  return normalized.endsWith("/") ? normalized : `${normalized}/`
+}
+
+type OpeningSession = {
+  readonly revision: number
+  readonly deferred: Deferred.Deferred<Session, ReyloError>
+}
+
 /** Sessions, watches, and revisions for one Vite environment instance. */
 export class AnalysisOwner {
   invalidate: InvalidateQueries | undefined
@@ -119,6 +129,8 @@ export class AnalysisOwner {
   readonly #retire: FiberHandle.FiberHandle<void, never>
   /** Close and release run one at a time. */
   readonly #lifecycle: Semaphore.Semaphore
+  /** Watcher reconciliation runs one pass at a time so concurrent projects cannot close each other's watchers. */
+  readonly #watcherSync = Semaphore.makeUnsafe(1)
   readonly #fs: FileSystem.FileSystem
   readonly #accepting = MutableRef.make(true)
   readonly #closed = MutableRef.make(false)
@@ -128,7 +140,7 @@ export class AnalysisOwner {
   readonly #sessions = MutableHashMap.empty<string, Session>()
   /** Weak on purpose: a session's identity is forgotten with the session. */
   readonly #sqliteIdentities = new WeakMap<Session, string | undefined>()
-  readonly #opening = MutableHashMap.empty<string, Deferred.Deferred<Session, ReyloError>>()
+  readonly #opening = MutableHashMap.empty<string, OpeningSession>()
   readonly #retiring = MutableHashSet.empty<Session>()
   /** Weak on purpose: closed sessions must not be retained by the guard. */
   readonly #closedSessions = new WeakSet<Session>()
@@ -313,16 +325,16 @@ export class AnalysisOwner {
 
   #compile(path: string): Effect.Effect<Compilation, CompileError, HostServices> {
     const from = dirname(path)
-    const root = projectDirectory(from)
 
     return Effect.gen({ self: this }, function* () {
       const sql = yield* Ref.make(yield* this.#readSql(path))
 
       const attempt = Effect.gen({ self: this }, function* () {
+        const root = projectDirectory(from)
         const revision = this.#revision(root)
-        const session = yield* this.#session(root, from)
+        const session = yield* this.#session(root)
 
-        if (this.#revision(root) !== revision) {
+        if (this.#revision(root) !== revision || projectDirectory(from) !== root) {
           return yield* new InputsChanged()
         }
 
@@ -400,7 +412,7 @@ export class AnalysisOwner {
     })
   }
 
-  #session(root: string, from: string): Effect.Effect<Session, ReyloError, HostServices> {
+  #session(root: string): Effect.Effect<Session, ReyloError, HostServices> {
     return Effect.gen({ self: this }, function* () {
       const existing = Option.getOrUndefined(MutableHashMap.get(this.#sessions, root))
 
@@ -418,19 +430,24 @@ export class AnalysisOwner {
         this.#bump(root, true)
       }
 
+      const revision = this.#revision(root)
       const pending = MutableHashMap.get(this.#opening, root)
 
-      if (Option.isSome(pending)) {
-        return yield* Deferred.await(pending.value)
+      if (Option.isSome(pending) && pending.value.revision === revision) {
+        return yield* Deferred.await(pending.value.deferred)
       }
 
-      const revision = this.#revision(root)
-      const opening = yield* Deferred.make<Session, ReyloError>()
+      const opening: OpeningSession = {
+        revision,
+        deferred: yield* Deferred.make<Session, ReyloError>()
+      }
 
       MutableHashMap.set(this.#opening, root, opening)
 
       const open = Effect.gen({ self: this }, function* () {
-        const session = yield* openOwnedSession(from)
+        const session = yield* openOwnedSession(root)
+        const sqlite = sqliteDatabase(session.project)
+        const identity = sqlite === undefined ? undefined : yield* fileIdentity(this.#fs, sqlite)
 
         if (this.#revision(root) !== revision || !this.#accepting.current) {
           MutableHashSet.add(this.#retiring, session)
@@ -446,10 +463,8 @@ export class AnalysisOwner {
           return current.value
         }
 
-        const sqlite = sqliteDatabase(session.project)
-
         if (sqlite !== undefined) {
-          this.#sqliteIdentities.set(session, yield* fileIdentity(this.#fs, sqlite))
+          this.#sqliteIdentities.set(session, identity)
         }
 
         MutableHashMap.set(this.#sessions, root, session)
@@ -458,14 +473,16 @@ export class AnalysisOwner {
       }).pipe(
         Effect.ensuring(
           Effect.sync(() => {
-            MutableHashMap.remove(this.#opening, root)
+            if (Option.contains(MutableHashMap.get(this.#opening, root), opening)) {
+              MutableHashMap.remove(this.#opening, root)
+            }
           })
         )
       )
 
-      yield* Deferred.into(open, opening)
+      yield* Deferred.into(open, opening.deferred)
 
-      return yield* Deferred.await(opening)
+      return yield* Deferred.await(opening.deferred)
     })
   }
 
@@ -480,6 +497,10 @@ export class AnalysisOwner {
     return Effect.gen({ self: this }, function* () {
       const project = session.project
       const root = project.root
+      // Resolve schema files before touching shared state so concurrent compiles do not overwrite `queries`.
+      const files =
+        project.schema === undefined ? [] : (yield* schemaFiles(root, project.schema)).files
+
       const previousKey = MutableHashMap.get(this.#queries, path)
 
       if (Option.isSome(previousKey) && previousKey.value !== key) {
@@ -505,9 +526,7 @@ export class AnalysisOwner {
         watched: emitted.watch,
         watchDirs: emitted.watchDirs ?? [],
         schema: project.schema,
-        schemaFiles: MutableRef.make(
-          project.schema === undefined ? [] : (yield* schemaFiles(root, project.schema)).files
-        ),
+        schemaFiles: MutableRef.make(files),
         sqlite: sqliteDatabase(project),
         catalog: MutableRef.make(catalog),
         queries
@@ -525,6 +544,8 @@ export class AnalysisOwner {
     if (!dropSession) {
       return
     }
+
+    MutableHashMap.remove(this.#opening, root)
 
     const session = MutableHashMap.get(this.#sessions, root)
 
@@ -618,7 +639,7 @@ export class AnalysisOwner {
         }
 
         this.#bump(root.value, false)
-        MutableHashSet.add(changed, path)
+        MutableHashSet.add(changed, queryKey)
       }
 
       for (const root of catalogs) {
@@ -676,7 +697,7 @@ export class AnalysisOwner {
         return true
       }
 
-      const session = yield* this.#session(root, dirname(first.value))
+      const session = yield* this.#session(root)
       const value = yield* catalogOwnedSession(session)
       const previous = MutableRef.getAndSet(project.catalog, value)
 
@@ -692,24 +713,34 @@ export class AnalysisOwner {
       return true
     }
 
-    if (!path.replaceAll("\\", "/").includes("/node_modules/")) {
+    const normalizedPath = norm(path)
+
+    if (!normalizedPath.includes("/node_modules/")) {
       return false
     }
 
-    if (MutableHashMap.has(this.#queries, path)) {
+    if (
+      MutableHashMap.has(this.#queries, path) ||
+      MutableHashMap.has(this.#queries, normalizedPath)
+    ) {
       return false
     }
 
     for (const project of MutableHashMap.values(this.#projects)) {
-      if (project.watched.includes(path) || underWatch(project, path)) {
+      if (
+        project.watched.some((watched) => norm(watched) === normalizedPath) ||
+        underWatch(project, normalizedPath)
+      ) {
         return false
       }
 
-      const sqlite = project.sqlite
+      const sqlite = project.sqlite === undefined ? undefined : norm(project.sqlite)
 
       if (
         sqlite !== undefined &&
-        (path === sqlite || path === `${sqlite}-wal` || path === `${sqlite}-shm`)
+        (normalizedPath === sqlite ||
+          normalizedPath === `${sqlite}-wal` ||
+          normalizedPath === `${sqlite}-shm`)
       ) {
         return false
       }
@@ -719,37 +750,39 @@ export class AnalysisOwner {
   }
 
   get #syncWatchers(): Effect.Effect<void, never, HostServices> {
-    return Effect.gen({ self: this }, function* () {
-      if (this.#closed.current) {
-        return
-      }
-
-      const dirs = MutableHashSet.empty<string>()
-      const databases = MutableHashSet.empty<string>()
-
-      for (const project of MutableHashMap.values(this.#projects)) {
-        MutableHashSet.add(dirs, yield* directoryOf(this.#fs, project.root))
-
-        if (project.sqlite !== undefined) {
-          MutableHashSet.add(dirs, yield* directoryOf(this.#fs, dirname(project.sqlite)))
-          MutableHashSet.add(databases, project.sqlite)
+    return this.#watcherSync.withPermits(1)(
+      Effect.gen({ self: this }, function* () {
+        if (this.#closed.current) {
+          return
         }
 
-        for (const file of project.watched) {
-          MutableHashSet.add(dirs, yield* directoryOf(this.#fs, dirname(file)))
+        const dirs = MutableHashSet.empty<string>()
+        const databases = MutableHashSet.empty<string>()
+
+        for (const project of MutableHashMap.values(this.#projects)) {
+          MutableHashSet.add(dirs, yield* directoryOf(this.#fs, project.root))
+
+          if (project.sqlite !== undefined) {
+            MutableHashSet.add(dirs, yield* directoryOf(this.#fs, dirname(project.sqlite)))
+            MutableHashSet.add(databases, project.sqlite)
+          }
+
+          for (const file of project.watched) {
+            MutableHashSet.add(dirs, yield* directoryOf(this.#fs, dirname(file)))
+          }
+
+          for (const dir of project.watchDirs) {
+            MutableHashSet.add(dirs, yield* directoryOf(this.#fs, dir))
+          }
         }
 
-        for (const dir of project.watchDirs) {
-          MutableHashSet.add(dirs, yield* directoryOf(this.#fs, dir))
-        }
-      }
+        yield* this.#reconcile(this.#sqliteWatchers, databases, (database) =>
+          this.#watchSqlite(database)
+        )
 
-      yield* this.#reconcile(this.#sqliteWatchers, databases, (database) =>
-        this.#watchSqlite(database)
-      )
-
-      yield* this.#reconcile(this.#watchers, dirs, (dir) => this.#watchDirectory(dir))
-    })
+        yield* this.#reconcile(this.#watchers, dirs, (dir) => this.#watchDirectory(dir))
+      })
+    )
   }
 
   #reconcile(
@@ -976,11 +1009,13 @@ function schemaChanged(
     return Effect.succeed(false)
   }
 
-  if (project.schemaFiles.current.includes(path)) {
+  const normalizedPath = norm(path)
+
+  if (project.schemaFiles.current.some((file) => norm(file) === normalizedPath)) {
     return Effect.succeed(true)
   }
 
-  if (!path.endsWith(".sql") && !underWatch(project, path)) {
+  if (!normalizedPath.endsWith(".sql") && !underWatch(project, normalizedPath)) {
     return Effect.succeed(false)
   }
 
@@ -1008,12 +1043,16 @@ function collect(project: ProjectWatch, changed: MutableHashSet.MutableHashSet<s
 function nestedProjectFile(key: string, path: string): boolean {
   const name = basename(path)
 
-  return PROJECT_FILES.some((file) => file === name) && path.startsWith(`${key}${sep}`)
+  return PROJECT_FILES.some((file) => file === name) && norm(path).startsWith(normDir(key))
 }
 
 function underWatch(project: ProjectWatch, path: string): boolean {
+  const normalizedPath = norm(path)
+
   for (const dir of project.watchDirs) {
-    if (path === dir || path.startsWith(`${dir}${sep}`)) {
+    const normalizedDir = norm(dir)
+
+    if (normalizedPath === normalizedDir || normalizedPath.startsWith(normDir(normalizedDir))) {
       return true
     }
   }

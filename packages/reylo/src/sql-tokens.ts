@@ -12,7 +12,7 @@ const DOLLAR_TAG = /\$(?:[A-Za-z_][\w]*)?\$/uy
 /** SQL tokens with source ranges; optionally retain comments for schema-file directives. */
 export function* sqlTokens(
   sql: string,
-  dialect: SqlDialect = "sqlite",
+  dialect?: SqlDialect,
   comments = false
 ): Generator<SqlToken> {
   for (let index = 0; index < sql.length;) {
@@ -57,7 +57,7 @@ export function* sqlTokens(
 
           while (index < sql.length) {
             if (backslash && sql[index] === "\\") {
-              index += 2
+              index = Math.min(index + 2, sql.length)
             } else if (sql[index++] === q) {
               if (sql[index] === q) {
                 index++
@@ -93,7 +93,7 @@ export function* sqlTokens(
       quote === "'" ||
       quote === '"' ||
       (dialect !== "postgres" && quote === "`") ||
-      (dialect === "sqlite" && quote === "[")
+      ((dialect ?? "sqlite") === "sqlite" && quote === "[")
     ) {
       const close = quote === "[" ? "]" : quote
       const backslash = escaped || (dialect === "mysql" && quote !== "`")
@@ -101,7 +101,7 @@ export function* sqlTokens(
 
       while (index < sql.length) {
         if (backslash && sql[index] === "\\") {
-          index += 2
+          index = Math.min(index + 2, sql.length)
         } else if (sql[index++] === close) {
           if (quote !== "[" && sql[index] === close) {
             index++
@@ -115,7 +115,7 @@ export function* sqlTokens(
       continue
     }
 
-    if (ch === "$" && dialect !== "mysql") {
+    if (ch === "$" && (dialect === "postgres" || dialect === undefined)) {
       DOLLAR_TAG.lastIndex = index
       const tag = DOLLAR_TAG.exec(sql)?.[0]
 
@@ -130,8 +130,8 @@ export function* sqlTokens(
       }
     }
 
-    if (/[A-Za-z_]/u.test(ch)) {
-      while (/[\w$]/u.test(sql[++index] ?? "")) {
+    if (/[A-Za-z_\u0080-\uFFFF]/u.test(ch)) {
+      while (/[\w$\u0080-\uFFFF]/u.test(sql[++index] ?? "")) {
         /* identifier */
       }
 

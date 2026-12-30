@@ -1,10 +1,23 @@
 import { sqlTokens } from "./sql-tokens.ts"
 import type { SqlDialect } from "./sql-tokens.ts"
 
-const STATEMENT_START = /^(?:select|insert|update|delete|replace|with|end)\b/iu
+const STATEMENT_START = /^(?:select|insert|update|delete|replace|with|values|end)\b/iu
 
 /** `END IF` closes a compound statement. It does not close the routine that contains it. */
 const COMPOUND_END = new Set(["IF", "LOOP", "WHILE", "REPEAT", "FOREACH", "CASE"])
+
+const ATTACHED_PREFIX = new Set([".", ":", "@", "$"])
+const SINGLE_STATEMENT_BODY = new Set([
+  "SET",
+  "SELECT",
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "REPLACE",
+  "RETURN",
+  "CALL",
+  "DO"
+])
 
 /**
  * Split on semicolons outside quotes, comments, routine/trigger bodies, and `CASE` expressions.
@@ -13,12 +26,13 @@ const COMPOUND_END = new Set(["IF", "LOOP", "WHILE", "REPEAT", "FOREACH", "CASE"
  * `END` closes a block only as its own statement, so `END IF` and a column named `end` don't.
  * Transaction `BEGIN`/`COMMIT`/`ROLLBACK` stay separate statements.
  */
-export function splitSql(sql: string, dialect: SqlDialect = "sqlite"): Array<string> {
+export function splitSql(sql: string, dialect?: SqlDialect): Array<string> {
   const statements: Array<string> = []
   const tokens = [...sqlTokens(sql, dialect)]
   let start = 0
   let hasSql = false
   let caseDepth = 0
+  let parenDepth = 0
   let mode: "sql" | "create" | "create-definer" | "trigger" | "routine" = "sql"
   let body = 0
   let routineDepth = 0
@@ -33,6 +47,7 @@ export function splitSql(sql: string, dialect: SqlDialect = "sqlite"): Array<str
         start = token.end
         hasSql = false
         mode = "sql"
+        parenDepth = 0
       }
 
       statementStart = true
@@ -43,9 +58,24 @@ export function splitSql(sql: string, dialect: SqlDialect = "sqlite"): Array<str
     const initial = statementStart
     statementStart = false
 
+    if (token.kind === "symbol") {
+      if (token.text === "(") {
+        parenDepth++
+      } else if (token.text === ")" && parenDepth > 0) {
+        parenDepth--
+      }
+      continue
+    }
+
     if (token.kind !== "word") {
       continue
     }
+
+    const prev = tokens[index - 1]
+    if (prev?.kind === "symbol" && prev.end === token.start && ATTACHED_PREFIX.has(prev.text)) {
+      continue
+    }
+
     const upper = token.text.toUpperCase()
     const next = tokens[index + 1]
     const nextWord = next?.kind === "word" ? next.text.toUpperCase() : ""
@@ -53,11 +83,7 @@ export function splitSql(sql: string, dialect: SqlDialect = "sqlite"): Array<str
     if (mode === "routine") {
       // Branches and loops can open a block without a preceding semicolon.
       // CASE expressions also contain THEN/ELSE, but their values are not statements.
-      if (
-        upper === "CASE" &&
-        (!initial || caseDepth > 0) &&
-        tokens[index - 1]?.text.toUpperCase() !== "END"
-      ) {
+      if (upper === "CASE" && (!initial || caseDepth > 0) && prev?.text.toUpperCase() !== "END") {
         caseDepth++
       } else if (upper === "END" && caseDepth > 0) {
         caseDepth--
@@ -68,10 +94,28 @@ export function splitSql(sql: string, dialect: SqlDialect = "sqlite"): Array<str
         statementStart = true
       }
 
-      // The opening BEGIN follows the parameter list; a later one nests at statement start or after a label (`lbl: BEGIN`).
-      const labeled = tokens[index - 1]?.kind === "symbol" && tokens[index - 1]?.text === ":"
+      // A single-statement MySQL trigger or routine body (e.g. `SET NEW.begin = 1` or `SELECT begin ...`) has no BEGIN/END block.
+      // Exclude trigger event keywords (`BEFORE|AFTER INSERT|UPDATE|DELETE`).
+      const prevUpper = prev?.kind === "word" ? prev.text.toUpperCase() : ""
+      if (
+        dialect === "mysql" &&
+        routineDepth === 0 &&
+        parenDepth === 0 &&
+        prevUpper !== "BEFORE" &&
+        prevUpper !== "AFTER" &&
+        SINGLE_STATEMENT_BODY.has(upper)
+      ) {
+        mode = "sql"
+        continue
+      }
 
-      if (upper === "BEGIN" && (routineDepth === 0 || initial || labeled)) {
+      // The opening BEGIN follows the parameter list; a later one nests at statement start or after a label (`lbl: BEGIN`).
+      const labeled = prev?.kind === "symbol" && prev.text === ":"
+      const opensRoutine =
+        parenDepth === 0 &&
+        (routineDepth === 0 ? dialect !== "postgres" || nextWord === "ATOMIC" : initial || labeled)
+
+      if (upper === "BEGIN" && opensRoutine) {
         routineDepth++
         statementStart = true
       } else if (upper === "END" && routineDepth > 0 && initial && !COMPOUND_END.has(nextWord)) {

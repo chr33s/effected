@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto"
+import { existsSync, readFileSync } from "node:fs"
 import { glob as nodeGlob } from "node:fs/promises"
 import { createRequire } from "node:module"
+import { dirname, join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { Effect, FileSystem, Path, Predicate, Semaphore } from "effect"
 import type { Scope } from "effect"
@@ -20,7 +22,14 @@ const GLOB = /[*?[\]{}()]/u
 
 const PGLITE_VERSION = (() => {
   try {
-    const pkg: unknown = createRequire(import.meta.url)("@electric-sql/pglite/package.json")
+    const entry = createRequire(import.meta.url).resolve("@electric-sql/pglite")
+    let dir = dirname(entry)
+
+    while (dirname(dir) !== dir && !existsSync(join(dir, "package.json"))) {
+      dir = dirname(dir)
+    }
+
+    const pkg: unknown = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"))
 
     if (Predicate.hasProperty(pkg, "version") && Predicate.isString(pkg.version)) {
       return `pglite/${pkg.version}`

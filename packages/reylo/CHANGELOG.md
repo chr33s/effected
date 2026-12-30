@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.2 — 2026-12-30
+
+### Fixed
+
+- SQL lexing & splitting: restricted `$tag$` dollar-quoting off explicit SQLite dialect, clamped unterminated backslash-escape token ends, kept non-ASCII identifiers whole, skipped attached parameter/column prefixes (`.`, `:`, `@`, `$`) when tracking `CASE`/`BEGIN`, ignored `BEGIN` inside routine parameter lists and single-statement MySQL bodies, and handled SQLite trigger `VALUES` bodies.
+- Runtime & engine: guarded optional parameter lookup with `Object.hasOwn`, fixed `QueryCacheStore` invalidation/eviction races with in-flight lookups, prevented `Channel.ask` from leaking pending entries and ref'd timers on serialization errors, guarded SQLite `drivers()` against concurrent `close()`, validated `StatementProgram` joins and own keys, and flushed `rpc` stdout before exiting.
+- Analysis, migrations & codegen: resolved `@electric-sql/pglite` version for schema fingerprints, wrapped `PGlite.create` errors in `SchemaLoadError`, fixed `Session.for` interruption cleanup and `fileSession.schema`/`recheck` serialization, stopped `workspaceRoot` at `$HOME`, fixed SQLite generated column and `INTEGER PRIMARY KEY DESC` origins, skipped `.down.sql` migrations and pre-ensured Postgres schema migration tables outside the outer transaction, rejected named Postgres composite parameters and MySQL `SET` arrays, fixed SQLite JSON blobs, nested `{ not: {} }` bottom schemas, empty JSON arrays, contravariant repeated-parameter merging, and empty-column diagnostics.
+- Tooling & watchers: prevented symlink cycles in `watchDirectories`, reference-counted `mapper.ts` project locks and resolved `.reylo.yaml` dirs, fixed `AnalysisOwner` concurrency races (`#remember`, `#syncWatchers`, `#session`, `#compile`) and Windows path normalization, and hardened `register.ts` worker error/restart/Windows `NODE_OPTIONS` handling.
+
 ## 0.13.1 — 2026-12-28
 
 ### Performance

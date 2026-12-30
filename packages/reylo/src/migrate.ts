@@ -66,9 +66,34 @@ function runMigrator<R>(loader: Migrator.Loader<R>, options?: MigrateOptions) {
       })
     }
 
-    return yield* sql.withTransaction(
-      Effect.andThen(sql.unsafe(`set local search_path to "${schema}"`).withoutTransform, run)
-    )
+    // Pre-create the ledger table outside the outer migration transaction so a concurrent
+    // CREATE TABLE race cannot abort the outer transaction (PostgreSQL 25P02).
+    const setSearchPath = sql.unsafe(`set local search_path to "${schema}"`).withoutTransform
+    yield* sql
+      .withTransaction(
+        Effect.andThen(
+          setSearchPath,
+          sql`CREATE TABLE IF NOT EXISTS ${sql(table)} (
+            migration_id integer primary key,
+            created_at timestamp with time zone not null default now(),
+            name text not null
+          )`.withoutTransform
+        )
+      )
+      .pipe(
+        Effect.catch((error) =>
+          sql
+            .withTransaction(
+              Effect.andThen(
+                setSearchPath,
+                sql`select 1 where to_regclass(${table}) is not null`.withoutTransform
+              )
+            )
+            .pipe(Effect.flatMap((rows) => (rows.length > 0 ? Effect.void : Effect.fail(error))))
+        )
+      )
+
+    return yield* sql.withTransaction(Effect.andThen(setSearchPath, run))
   })
 }
 
@@ -83,6 +108,10 @@ const dialectOf = (sql: SqlClient.SqlClient): SqlDialect =>
 function parseEntries<T extends { readonly name: string }>(entries: ReadonlyArray<T>) {
   return entries
     .flatMap((entry) => {
+      if (/\.down\.sql$/iu.test(entry.name)) {
+        return []
+      }
+
       const match = FILE.exec(entry.name)
 
       if (match === null) {

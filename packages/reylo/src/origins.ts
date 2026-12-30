@@ -68,10 +68,13 @@ async function sqliteOrigins(io: EngineIo, sql: string) {
   const tables = new Map<string, Map<string, boolean>>()
 
   for (const table of new Set(origins.flatMap((origin) => (origin ? [origin.table] : [])))) {
-    const rows = await io.query(
-      `select name, "notnull", pk, type from pragma_table_info('${table.replaceAll("'", "''")}')`,
-      []
-    )
+    const rows = await io.query(`select name, "notnull", pk, type from pragma_table_xinfo(?)`, [
+      table
+    ])
+    const indexes = await io.query(`select origin from pragma_index_list(?)`, [table])
+    // A true rowid-alias `INTEGER PRIMARY KEY` has no autoindex with origin = 'pk';
+    // `INTEGER PRIMARY KEY DESC` creates one and permits NULL.
+    const hasPkIndex = indexes.some(([origin]) => String(origin) === "pk")
 
     const pkCount = rows.filter(([, , pk]) => Number(pk) > 0).length
 
@@ -81,7 +84,7 @@ async function sqliteOrigins(io: EngineIo, sql: string) {
         rows.map(([name, notNull, pk, type]) => [
           String(name),
           Number(notNull) === 0 &&
-            !(pkCount === 1 && Number(pk) > 0 && /^integer$/iu.test(String(type)))
+            !(pkCount === 1 && !hasPkIndex && Number(pk) > 0 && /^integer$/iu.test(String(type)))
         ])
       )
     )

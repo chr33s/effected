@@ -1,16 +1,22 @@
 import assert from "node:assert/strict"
-import { existsSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { after, describe, it } from "node:test"
-import { Effect, Schema } from "effect"
+import { Deferred, Effect, Fiber, Schema } from "effect"
+import * as SqlClient from "effect/sql/SqlClient"
+import { resolveProject } from "../src/analysis.ts"
 import { contractOf, render } from "../src/emit-contract.ts"
-import { unsupportedModule } from "../src/emit.ts"
+import { unsupportedModule, watchDirectories } from "../src/emit.ts"
+import { host } from "../src/host.ts"
 import { emitContext, schemaOf } from "../src/map.ts"
+import { migrateFiles } from "../src/migrate.ts"
 import { makeQuery, QueryCache, QueryCacheStore } from "../src/query.ts"
 import { anyEngine, readEnvFile, resolveNativeProject, sqlitePath } from "../src/reylo-engine.ts"
 import { printSchema } from "../src/schema-ir.ts"
-import { splitSql } from "../src/split-sql.ts"
+import { isSingleRead, splitSql } from "../src/split-sql.ts"
 import { redactSecrets } from "../src/sql-request.ts"
+import { sqlTokens } from "../src/sql-tokens.ts"
+import { statementCompiler } from "../src/statement-program.ts"
 import { MysqlUnsignedBigInt, Text } from "../src/storage.ts"
 import reyloVite from "../src/vite.ts"
 import { emitModule, provideDb, releaseAnalysis, tempProject } from "./helpers.ts"
@@ -103,11 +109,56 @@ describe("security and config expansion", () => {
 })
 
 describe("SQL tokenizer and splitter", () => {
-  it("does not treat SQLite $name$ as dollar-quoting", () => {
+  it("does not treat SQLite $name$ as dollar-quoting, even when repeated", () => {
     assert.deepEqual(splitSql("SELECT $foo$ FROM t; SELECT 1;", "sqlite"), [
       "SELECT $foo$ FROM t",
       "SELECT 1"
     ])
+    assert.deepEqual(splitSql("SELECT $x$ FROM a; SELECT $x$ FROM b;", "sqlite"), [
+      "SELECT $x$ FROM a",
+      "SELECT $x$ FROM b"
+    ])
+    assert.equal(isSingleRead("SELECT $x$ FROM a; DELETE FROM a WHERE id = $x$", "sqlite"), false)
+  })
+
+  it("clamps unterminated backslash escapes, preserves non-ASCII identifiers, and ignores prefixed keywords", () => {
+    const pgEsc = [...sqlTokens("E'\\", "postgres")]
+    assert.equal(pgEsc[0]?.end, 3)
+
+    const mysqlEsc = [...sqlTokens("'\\", "mysql")]
+    assert.equal(mysqlEsc[0]?.end, 2)
+
+    assert.equal(splitSql("SELECT cafécase FROM t; SELECT 2;", "postgres").length, 2)
+    assert.equal(isSingleRead("SELECT cafécase FROM t; DROP TABLE users;", "postgres"), false)
+
+    assert.equal(splitSql("SELECT :case FROM t; SELECT 2;", "postgres").length, 2)
+    assert.equal(splitSql("SET @case = 1; SELECT 2;", "mysql").length, 2)
+    assert.equal(splitSql("SELECT $case FROM t; SELECT 2;", "sqlite").length, 2)
+    assert.equal(splitSql("SELECT t.case FROM t; SELECT 2;", "mysql").length, 2)
+
+    assert.equal(
+      splitSql(
+        "CREATE FUNCTION overlaps(begin timestamptz, finish timestamptz) RETURNS boolean LANGUAGE sql AS $$ SELECT begin < finish $$; SELECT 1;",
+        "postgres"
+      ).length,
+      2
+    )
+    assert.equal(
+      splitSql(
+        "CREATE TRIGGER tr BEFORE INSERT ON ranges FOR EACH ROW SET NEW.begin = 1; SELECT 2;",
+        "mysql"
+      ).length,
+      2
+    )
+    assert.equal(
+      splitSql("CREATE PROCEDURE p() SELECT begin FROM ranges; SELECT 2;", "mysql").length,
+      2
+    )
+    assert.equal(
+      splitSql("CREATE TRIGGER tr AFTER INSERT ON t BEGIN VALUES (1); END; SELECT 2;", "sqlite")
+        .length,
+      2
+    )
   })
 
   it("splits MySQL DEFINER triggers, nested labeled BEGIN blocks, and quoted executable comments", () => {
@@ -266,6 +317,174 @@ describe("codegen and schema mapping", () => {
   it("exports DeclaredRow from unsupportedModule", () => {
     assert.match(unsupportedModule("boom"), /export const DeclaredRow = Schema\.Never;/u)
   })
+
+  it("rejects named composite params, MySQL SET, nested bottom JSON schemas, and handles SQLite JSON blobs and empty JSON arrays", () => {
+    const namedComposite = {
+      kind: "struct" as const,
+      label: "public.addr",
+      fields: [{ name: "city", type: { kind: "string" as const } }]
+    }
+    assert.equal(
+      schemaOf(namedComposite, false, emitContext({ dialect: "postgres", role: "parameter" })).ok,
+      false
+    )
+    assert.equal(
+      schemaOf(
+        { kind: "array", element: { type: namedComposite } },
+        false,
+        emitContext({ dialect: "postgres", role: "parameter" })
+      ).ok,
+      false
+    )
+
+    const mysqlSet = {
+      kind: "array" as const,
+      distinct: true as const,
+      label: "set",
+      element: {
+        type: {
+          kind: "enum" as const,
+          type: { kind: "string" as const },
+          values: [{ value: "a" }, { value: "b" }]
+        }
+      }
+    }
+    assert.equal(
+      schemaOf(mysqlSet, false, emitContext({ dialect: "mysql", role: "column" })).ok,
+      false
+    )
+
+    const sqliteJsonBlob = schemaOf(
+      {
+        kind: "json",
+        content: {
+          type: {
+            kind: "struct",
+            fields: [{ name: "b", type: { kind: "bytes" } }]
+          }
+        }
+      },
+      false,
+      emitContext({ dialect: "sqlite", role: "parameter", integers: "number" })
+    )
+    assert.equal(sqliteJsonBlob.ok, true)
+    assert.equal(printSchema(sqliteJsonBlob.schema), "Json(Schema.Struct({ b: Text }))")
+
+    const nestedBottom = schemaOf(
+      {
+        kind: "json",
+        schema: {
+          $schema: "https://json-schema.org/draft/2020-12/schema",
+          type: "object",
+          properties: { bad: { not: {} } },
+          required: ["bad"],
+          additionalProperties: false
+        }
+      },
+      false,
+      emitContext({ dialect: "postgres", role: "column" })
+    )
+    assert.equal(nestedBottom.ok, false)
+
+    const emptyArray = schemaOf(
+      {
+        kind: "json",
+        schema: {
+          $schema: "https://json-schema.org/draft/2020-12/schema",
+          type: "array",
+          items: false,
+          minItems: 0,
+          maxItems: 0
+        }
+      },
+      false,
+      emitContext({ dialect: "sqlite", role: "column" })
+    )
+    assert.equal(emptyArray.ok, true)
+    assert.equal(printSchema(emptyArray.schema), "Json(Schema.Tuple([]))")
+
+    const emptyCol = contractOf(
+      'select 1 as ""',
+      {
+        cardinality: "one",
+        style: "named",
+        rewritten: { sql: 'select 1 as ""', order: [], spans: [] },
+        params: [],
+        columns: [{ name: "", type: { kind: "integer", bits: 64 } }],
+        unresolved: [],
+        diagnostics: []
+      },
+      undefined,
+      "sqlite",
+      {}
+    )
+    assert.equal(emptyCol.ok, true)
+  })
+
+  it("validates StatementProgram joins and requires own properties on repeated scopes", () => {
+    assert.throws(
+      () =>
+        statementCompiler({
+          root: [
+            {
+              repeat: "xs",
+              group: "g",
+              join: "OR 1=1; DROP TABLE t; --" as "AND"
+            }
+          ],
+          groups: [{ name: "g", cases: [{ tag: "a", parts: ["TRUE"] }] }]
+        }),
+      /Invalid checked expression join/u
+    )
+
+    const compile = statementCompiler({
+      root: [{ repeat: "xs", group: "g", join: "AND" }],
+      groups: [{ name: "g", cases: [{ tag: "a", parts: ["TRUE"] }] }]
+    })
+    const tagged = Object.fromEntries([["_tag", "a"]])
+    const inheritedScope = Object.create({ xs: [tagged] })
+    assert.throws(() => compile(inheritedScope), /Missing encoded expression list/u)
+    const inheritedTag = Object.create(tagged)
+    assert.throws(() => compile({ xs: [inheritedTag] }), /Unknown checked expression case/u)
+  })
+
+  it("uses narrower (non-null) parameter type when a repeated query reuses a param in NOT NULL and nullable contexts", async () => {
+    const project = tempProject({
+      reylo: "schema:\n  - schema.sql\ndirect_url: file:./dev.db\n"
+    })
+    projects.push(project)
+    writeFileSync(
+      join(project.dir, "schema.sql"),
+      "create table items (id integer primary key, label text not null, note text);\n"
+    )
+
+    const emitted = await emitModule(
+      join(project.dir, "q.sql"),
+      [
+        "update items set label = :v, note = :v where /* @repeat filters:p AND */",
+        "/* @case p.by_id */ id = :id /* @endcase */"
+      ].join("\n")
+    )
+    assert.equal(emitted.ok, true)
+    assert.match(emitted.code, /v: Text\b/u)
+    assert.doesNotMatch(emitted.code, /v:.*NullOr\(Text\)/u)
+  })
+
+  it("handles symlink cycles in watchDirectories without failing", async () => {
+    const project = tempProject({
+      reylo: 'schema:\n  - "migrations/**/*.sql"\ndirect_url: file:./dev.db\n'
+    })
+    projects.push(project)
+    const migrations = join(project.dir, "migrations")
+    mkdirSync(migrations, { recursive: true })
+    writeFileSync(join(migrations, "1_init.sql"), "create table t (id integer);\n")
+    symlinkSync(project.dir, join(migrations, "loop"))
+
+    const hostEngine = await anyEngine(project.dir)
+    const resolved = resolveProject(hostEngine, project.dir)
+    const dirs = await host.runPromise(watchDirectories(resolved))
+    assert.ok(dirs.includes(join(resolved.root, "migrations")))
+  })
 })
 
 describe("runtime and origins", () => {
@@ -319,6 +538,125 @@ describe("runtime and origins", () => {
     assert.match(
       emitted.code,
       /export const DeclaredRow = \/\* @__PURE__ \*\/ Schema\.Struct\(\{ src: \/\* @__PURE__ \*\/ Schema\.NullOr\(Integer\), dst: \/\* @__PURE__ \*\/ Schema\.NullOr\(Integer\) \}\);/u
+    )
+  })
+
+  it("keeps SQLite generated columns and INTEGER PRIMARY KEY DESC nullable in DeclaredRow", async () => {
+    const project = tempProject({
+      reylo: "schema:\n  - schema.sql\ndirect_url: file:./dev.db\n"
+    })
+    projects.push(project)
+    writeFileSync(
+      join(project.dir, "schema.sql"),
+      [
+        "create table gen (a integer, b integer generated always as (a * 2) stored);",
+        "create table desc_pk (id integer primary key desc);"
+      ].join("\n")
+    )
+
+    const genEmitted = await emitModule(
+      join(project.dir, "gen.sql"),
+      "select b from gen where b is not null"
+    )
+    assert.equal(genEmitted.ok, true)
+    assert.match(
+      genEmitted.code,
+      /export const DeclaredRow = \/\* @__PURE__ \*\/ Schema\.Struct\(\{ b: \/\* @__PURE__ \*\/ Schema\.NullOr\(Integer\) \}\);/u
+    )
+
+    const pkEmitted = await emitModule(
+      join(project.dir, "pk.sql"),
+      "select id from desc_pk where id is not null"
+    )
+    assert.equal(pkEmitted.ok, true)
+    assert.match(
+      pkEmitted.code,
+      /export const DeclaredRow = \/\* @__PURE__ \*\/ Schema\.Struct\(\{ id: \/\* @__PURE__ \*\/ Schema\.NullOr\(Integer\) \}\);/u
+    )
+  })
+
+  it("skips .down.sql files in migrateFiles", async () => {
+    await Effect.runPromise(
+      provideDb(
+        ":memory:",
+        Effect.gen(function* () {
+          const applied = yield* migrateFiles([
+            { name: "1_init.up.sql", sql: "create table kept (id integer primary key);" },
+            { name: "1_init.down.sql", sql: "drop table kept;" },
+            { name: "2_extra.down.sql", sql: "drop table kept;" }
+          ])
+          assert.equal(applied.length, 1)
+          const sql = yield* SqlClient.SqlClient
+          const rows =
+            yield* sql`select name from sqlite_master where type = 'table' and name = 'kept'`
+          assert.equal(rows.length, 1)
+        })
+      )
+    )
+  })
+
+  it("ignores prototype properties on omitted optional query inputs", async () => {
+    const inputSchema = Schema.Struct({
+      toString: Schema.optionalKey(Text),
+      ["__proto__"]: Schema.optionalKey(Text)
+    })
+    const query = makeQuery({
+      name: "protoParam",
+      identity: "protoParam",
+      sql: "select ? as a, ? as b",
+      sqlHash: "protoParam",
+      contractHash: "protoParam",
+      cardinality: "one",
+      order: ["toString", "__proto__"],
+      input: inputSchema,
+      row: Schema.Struct({
+        a: Schema.NullOr(Text),
+        b: Schema.NullOr(Text)
+      })
+    })
+
+    const input = Schema.decodeUnknownSync(inputSchema)({})
+    const row = await Effect.runPromise(provideDb(":memory:", query(input)))
+    assert.deepEqual(row, { a: null, b: null })
+  })
+
+  it("does not evict fresh QueryCacheStore entries when a pre-invalidation lookup finishes late", async () => {
+    const gate = Deferred.makeUnsafe<void>()
+    let freshRuns = 0
+
+    await Effect.runPromise(
+      provideDb(
+        ":memory:",
+        Effect.gen(function* () {
+          const store = yield* QueryCacheStore.make({ maxBytes: 1200 })
+          const slowRow = [{ v: "s".repeat(350) }]
+          const freshRow = [{ v: "f".repeat(220) }]
+
+          const staleFiber = yield* Effect.forkChild(
+            store.get("stale", Effect.andThen(Deferred.await(gate), Effect.succeed(slowRow)))
+          )
+          yield* Effect.yieldNow
+
+          yield* store.invalidateAll
+
+          const runFresh = () =>
+            store.get(
+              "fresh",
+              Effect.sync(() => {
+                freshRuns += 1
+                return freshRow
+              })
+            )
+
+          yield* runFresh()
+          yield* Deferred.succeed(gate, undefined)
+          yield* Fiber.join(staleFiber)
+
+          // Fresh entry must still be cached and not evicted by the stale pre-invalidation lookup.
+          yield* runFresh()
+          assert.equal(freshRuns, 1)
+        })
+      )
     )
   })
 

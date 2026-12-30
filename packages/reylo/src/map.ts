@@ -2,6 +2,7 @@ import { Predicate } from "effect"
 import type { StorageKind } from "./storage.ts"
 import { bareName, isPatternField, jsonSchemaOf } from "./reylo.ts"
 import type { EngineType, JsonSchema } from "./reylo.ts"
+import { isMysqlSet } from "./reylo-types.ts"
 import type { Field } from "./reylo-types.ts"
 import { arrayOf, codec, effectSchema, json, nullOr, struct, union, SchemaIR } from "./schema-ir.ts"
 import type { SchemaFieldIR } from "./schema-ir.ts"
@@ -271,6 +272,10 @@ function combine(parts: ReadonlyArray<StorageKind>): StorageKind | undefined {
 
 /** Schema expression emitted for a SQLite column or parameter, plus the binding it needs. */
 function schemaExpr(storage: StorageKind, nullable: boolean, emit: Emit): SchemaMapping {
+  if (emit.insideJson && storage === "blob") {
+    return withNull(TEXT, nullable)
+  }
+
   const binding =
     (emit.integers === "number" ? NUMBER_BINDING[storage] : undefined) ??
     (emit.insideJson ? JSON_BINDING[storage] : undefined) ??
@@ -667,8 +672,15 @@ function arrayExpr(
   nullable: boolean,
   emit: Emit
 ): SchemaMapping {
+  if (isMysqlSet(type)) {
+    return { ok: false, reason: "MySQL SET has no storage representation" }
+  }
+
   const isRowsParam =
-    emit.role === "parameter" && !emit.insideJson && type.element.type.kind === "struct"
+    emit.role === "parameter" &&
+    !emit.insideJson &&
+    type.element.type.kind === "struct" &&
+    type.element.type.label === undefined
   const childEmit = isRowsParam ? forChild(emit, "rows") : forChild(emit, "keep")
   const item = schemaOf(type.element.type, type.element.nullable === true, childEmit)
 
@@ -726,9 +738,15 @@ function structKindExpr(
     return { ok: false, reason: "open JSON objects have no representation" }
   }
 
-  // Named Postgres composite columns outside JSON have no storage codec.
-  if (emit.role === "column" && !emit.insideJson && type.label !== undefined) {
-    return { ok: false, reason: `composite results have no storage representation` }
+  // Named Postgres composites outside JSON have no storage codec.
+  if (!emit.insideJson && type.label !== undefined) {
+    return {
+      ok: false,
+      reason:
+        emit.role === "column"
+          ? "composite results have no storage representation"
+          : "composite parameters have no storage representation"
+    }
   }
 
   if (fields.length === 0 && emit.role === "parameter" && !emit.insideJson) {
@@ -790,12 +808,30 @@ function structExpr(fields: ReadonlyArray<StructField>, emit: Emit): SchemaMappi
   return { ok: true, schema: struct(parts) }
 }
 
+function isFalseJsonSchema(schema: unknown): boolean {
+  if (schema === false) {
+    return true
+  }
+
+  if (!Predicate.isObject(schema) || Array.isArray(schema)) {
+    return false
+  }
+
+  const keys = Object.keys(schema)
+  if (keys.length !== 1 || keys[0] !== "not" || !Predicate.hasProperty(schema, "not")) {
+    return false
+  }
+
+  const negated = schema.not
+  return Predicate.isObject(negated) && !Array.isArray(negated) && Object.keys(negated).length === 0
+}
+
 function jsonSchemaExpr(schema: JsonSchema, emit: Emit): SchemaMapping {
   if (schema === true) {
     return withNull(UNKNOWN, false)
   }
 
-  if (schema === false) {
+  if (isFalseJsonSchema(schema)) {
     return { ok: false, reason: "the JSON schema admits no value" }
   }
 
@@ -887,7 +923,7 @@ function arraySchemaExpr(schema: Exclude<JsonSchema, boolean>, emit: Emit): Sche
       prefix.map((entry) => (isJsonSchema(entry) ? entry : false)),
       emit,
       (ok) => {
-        if (items !== false && items !== undefined) {
+        if (!isFalseJsonSchema(items) && items !== undefined) {
           return {
             ok: false,
             reason: "a JSON array with both a prefix and additional items has no representation"
@@ -899,7 +935,11 @@ function arraySchemaExpr(schema: Exclude<JsonSchema, boolean>, emit: Emit): Sche
     )
   }
 
-  if (isJsonSchema(items) && items !== false) {
+  if (isFalseJsonSchema(items)) {
+    return { ok: true, schema: SchemaIR.Tuple({ items: [] }) }
+  }
+
+  if (isJsonSchema(items)) {
     const item = jsonSchemaExpr(items, emit)
 
     if (!item.ok) {

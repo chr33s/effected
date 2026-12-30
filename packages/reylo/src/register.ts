@@ -2,7 +2,7 @@ import { registerHooks } from "node:module"
 import { fileURLToPath } from "node:url"
 import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads"
 import type { MessagePort } from "node:worker_threads"
-import { IDLE, PENDING } from "./loader-protocol.ts"
+import { EXITED, IDLE, PENDING } from "./loader-protocol.ts"
 import type { LoaderAnswer, LoaderWorkerData } from "./loader-protocol.ts"
 
 type Compiler = {
@@ -19,8 +19,12 @@ function startCompiler(): Compiler {
   const env = { ...process.env }
 
   // The application's `--import` preloads must not run again in the worker: one that imports
-  // `.sql` would start a worker of its own, and so on.
-  delete env.NODE_OPTIONS
+  // `.sql` would start a worker of its own, and so on. Match case-insensitively for Windows.
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === "NODE_OPTIONS") {
+      delete env[key]
+    }
+  }
 
   const workerData: LoaderWorkerData = { port: port2, signal }
 
@@ -31,6 +35,9 @@ function startCompiler(): Compiler {
     workerData
   })
 
+  // Prevent unhandled `'error'` events from crashing the parent asynchronously;
+  // `process.on("exit")` inside the worker wakes `Atomics.wait` so `compile` throws synchronously.
+  worker.on("error", () => undefined)
   worker.unref()
 
   return { port: port1, signal }
@@ -38,6 +45,11 @@ function startCompiler(): Compiler {
 
 /** Compile on the worker and block this thread until it answers: `registerHooks` is synchronous. */
 function compile(path: string): string {
+  if (compiler !== undefined && Atomics.load(compiler.signal, 0) === EXITED) {
+    compiler.port.close()
+    compiler = undefined
+  }
+
   compiler ??= startCompiler()
   const { port, signal } = compiler
 
@@ -50,6 +62,7 @@ function compile(path: string): string {
 
   if (received === undefined) {
     // The next import starts a new worker.
+    port.close()
     compiler = undefined
 
     throw new Error(`${path}\nThe SQL compiler's worker thread exited before it answered.`)

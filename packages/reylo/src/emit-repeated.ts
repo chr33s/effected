@@ -33,8 +33,8 @@ const tokens = (sql: string, dialect: SqlDialect) =>
 
 const compatible = (left: SchemaIR, right: SchemaIR) => admits(left, right) || admits(right, left)
 
-/** The nullable one of two compatible schemas. */
-const wider = (left: SchemaIR, right: SchemaIR) => (admits(left, right) ? left : right)
+/** The stricter (non-nullable) one of two compatible parameter schemas. */
+const narrower = (left: SchemaIR, right: SchemaIR) => (admits(left, right) ? right : left)
 
 /** Each expression case is analyzed in its query context and doubled to prove boolean closure. */
 export const repeatedContract = (query: RepeatedSql, owned: Session) =>
@@ -110,7 +110,12 @@ const checkRepeated = Effect.fn("Emit.repeatedContract")(function* (
       scope.set(binding.name, {
         ...field,
         name: binding.name,
-        schema: previous ? wider(field.schema, previous.schema) : field.schema
+        schema: previous ? narrower(field.schema, previous.schema) : field.schema,
+        optional: previous
+          ? previous.optional === true && field.optional === true
+            ? true
+            : undefined
+          : field.optional
       })
       fields.set(binding.scope, scope)
     }
@@ -226,7 +231,11 @@ const checkRepeated = Effect.fn("Emit.repeatedContract")(function* (
 
       return struct([
         { name: "_tag", schema: SchemaIR.Literal({ value: branch.tag }) },
-        ...branchFields.map((field) => ({ name: field.name, schema: field.schema }))
+        ...branchFields.map((field) => ({
+          name: field.name,
+          schema: field.schema,
+          optional: field.optional === true
+        }))
       ])
     })
 

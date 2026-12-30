@@ -170,8 +170,19 @@ export const watchDirectories = Effect.fn("Emit.watchDirectories")(function* (
     const root = resolve(project.root, prefix.slice(0, prefix.lastIndexOf("/") + 1) || ".")
     directories.add(dirname(root))
 
+    const visited = new Set<string>()
+
     const visit = (directory: string): Effect.Effect<void, PlatformError> =>
       Effect.gen(function* () {
+        const canonical = Option.getOrElse(yield* Effect.option(fs.realPath(directory)), () =>
+          resolve(directory)
+        )
+
+        if (visited.has(canonical)) {
+          return
+        }
+
+        visited.add(canonical)
         directories.add(directory)
         const entries = yield* fs.readDirectory(directory)
 
@@ -187,8 +198,10 @@ export const watchDirectories = Effect.fn("Emit.watchDirectories")(function* (
           }
         }
       }).pipe(
-        // A root that does not exist yet is still watched, so its creation is seen.
-        Effect.catchReason("PlatformError", "NotFound", () => Effect.void)
+        // A root that does not exist yet is still watched, so its creation is seen;
+        // unreadable entries in unrelated subtrees are skipped.
+        Effect.catchReason("PlatformError", "NotFound", () => Effect.void),
+        Effect.catchReason("PlatformError", "PermissionDenied", () => Effect.void)
       )
 
     yield* visit(root)

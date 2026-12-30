@@ -150,7 +150,7 @@ function findProject(from: string): ProjectFile {
     }
 
     if (owner === undefined && trusted(join(dir, "package.json"))) {
-      owner = { dir, stop: workspaceRoot(dir, trusted) ?? dir }
+      owner = { dir, stop: workspaceRoot(dir, trusted, stops) ?? dir }
     }
 
     if (dir === owner?.stop) {
@@ -175,9 +175,18 @@ const PackageWorkspaces = Schema.Struct({
 const PnpmWorkspace = Schema.Struct({ packages: WorkspacePatterns })
 
 /** The nearest workspace root above `member`, when its patterns list `member`. */
-function workspaceRoot(member: string, trusted: (path: string) => boolean): string | undefined {
+function workspaceRoot(
+  member: string,
+  trusted: (path: string) => boolean,
+  stops: ReadonlyArray<string>
+): string | undefined {
   for (let dir = member; dirname(dir) !== dir;) {
     dir = dirname(dir)
+
+    if (stops.includes(dir)) {
+      return undefined
+    }
+
     const patterns = workspacePatterns(dir, trusted)
 
     if (patterns !== undefined) {
@@ -544,24 +553,41 @@ export const Session = {
       return yield* Deferred.await(pending)
     }
 
-    const deferred = Deferred.makeUnsafe<Session, ReyloError>()
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const cached = sessions.get(key)
 
-    openingSessions.set(key, deferred)
+        if (cached !== undefined) {
+          return cached
+        }
 
-    const opened = yield* Effect.exit(sessionFor(project, BUILD_IDLE))
+        const inFlight = openingSessions.get(key)
 
-    openingSessions.delete(key)
+        if (inFlight !== undefined) {
+          return yield* restore(Deferred.await(inFlight))
+        }
 
-    if (Exit.isSuccess(opened)) {
-      sessions.set(key, opened.value)
-      yield* Deferred.succeed(deferred, opened.value)
+        const deferred = Deferred.makeUnsafe<Session, ReyloError>()
 
-      return opened.value
-    }
+        openingSessions.set(key, deferred)
 
-    yield* Deferred.failCause(deferred, opened.cause)
+        return yield* restore(sessionFor(project, BUILD_IDLE)).pipe(
+          Effect.onExit((exit) =>
+            Effect.gen(function* () {
+              if (openingSessions.get(key) === deferred) {
+                openingSessions.delete(key)
+              }
 
-    return yield* Effect.failCause(opened.cause)
+              if (Exit.isSuccess(exit)) {
+                sessions.set(key, exit.value)
+              }
+
+              yield* Deferred.done(deferred, exit)
+            })
+          )
+        )
+      })
+    )
   })
 } satisfies Record<string, (from: string) => Effect.Effect<Session, ReyloError, SessionServices>>
 
@@ -598,7 +624,7 @@ const fileSession = Effect.fn("Analysis.fileSession")(function* (
       Effect.provideService(Path.Path, path)
     )
 
-  const schema: Effect.Effect<SchemaStatus> = Effect.gen(function* () {
+  const checkSchema: Effect.Effect<SchemaStatus> = Effect.gen(function* () {
     if (project.error !== undefined) {
       return yield* Effect.fail(project.error)
     }
@@ -635,11 +661,15 @@ const fileSession = Effect.fn("Analysis.fileSession")(function* (
     platform
   )
 
-  const recheck = Effect.gen(function* () {
-    const previous = yield* Ref.get(fingerprint)
+  const schema: Effect.Effect<SchemaStatus> = gate.withPermits(1)(checkSchema)
 
-    return (yield* schema).value !== previous
-  })
+  const recheck = gate.withPermits(1)(
+    Effect.gen(function* () {
+      const previous = yield* Ref.get(fingerprint)
+
+      return (yield* checkSchema).value !== previous
+    })
+  )
 
   /** Absence, corruption or another identity means analyze again. */
   const cached = (entry: string, identity: string): Effect.Effect<Option.Option<Analysis>> =>
@@ -682,7 +712,7 @@ const fileSession = Effect.fn("Analysis.fileSession")(function* (
   const analyze = (sql: string): Effect.Effect<Outcome> =>
     gate.withPermits(1)(
       Effect.gen(function* () {
-        const status = yield* schema
+        const status = yield* checkSchema
 
         if (status.value === null) {
           return { ok: false, code: 5, message: status.error ?? "Cannot load schema" } as const
@@ -752,7 +782,7 @@ const fileSession = Effect.fn("Analysis.fileSession")(function* (
                   })
                 }
 
-                const status = yield* schema
+                const status = yield* checkSchema
 
                 if (status.value === null) {
                   return yield* new ReyloError({

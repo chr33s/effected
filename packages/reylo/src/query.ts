@@ -60,6 +60,7 @@ export interface BatchQuery<A, R = never> {
 /** Cache identity is the serialized key; the statement rides along only until the miss executes. */
 class CacheKey implements Equal.Equal {
   readonly id: string
+  retained = false
   #execute: Effect.Effect<DriverRows, SqlError, SqlClient.SqlClient> | undefined
 
   constructor(id: string, execute: Effect.Effect<DriverRows, SqlError, SqlClient.SqlClient>) {
@@ -108,6 +109,10 @@ class CacheSizes {
   /** Lists a completed entry and returns the older ones to evict for it. */
   add(key: CacheKey, rows: DriverRows): ReadonlyArray<CacheKey> {
     this.remove(key)
+
+    if (this.#capacity < 1) {
+      return []
+    }
 
     const bytes = key.id.length * 2 + byteSize(rows)
 
@@ -175,30 +180,42 @@ export class QueryCacheStore {
     let cache: Cache.Cache<CacheKey, DriverRows, SqlError, SqlClient.SqlClient>
 
     const sizes = new CacheSizes(capacity, options?.maxBytes ?? DEFAULT_CACHE_BYTES)
+    const active = new Map<string, CacheKey>()
+    const state = { generation: 0 }
 
     return Effect.map(
       Cache.makeWith(
         (key: CacheKey): Effect.Effect<DriverRows, SqlError, SqlClient.SqlClient> => {
+          const generation = state.generation
+          key.retained = false
+          active.set(key.id, key)
           sizes.remove(key)
 
-          return Effect.tap(key.run(), (rows) =>
-            Effect.forEach(sizes.add(key, rows), (oldest) => Cache.invalidate(cache, oldest), {
+          return Effect.tap(key.run(), (rows) => {
+            if (state.generation !== generation || active.get(key.id) !== key) {
+              return Effect.void
+            }
+
+            const evicted = sizes.add(key, rows)
+            key.retained = sizes.has(key)
+
+            return Effect.forEach(evicted, (oldest) => Cache.invalidate(cache, oldest), {
               discard: true
             })
-          )
+          })
         },
         {
           capacity,
-          // A result `sizes` did not keep is too large to retain.
+          // A result `sizes` did not keep is too large to retain or superseded by invalidation.
           timeToLive: (exit, key) =>
-            Exit.isSuccess(exit) && sizes.has(key) ? timeToLive : Duration.zero,
+            Exit.isSuccess(exit) && key.retained ? timeToLive : Duration.zero,
           requireServicesAt: "lookup"
         }
       ),
       (made) => {
         cache = made
 
-        return new QueryCacheStore(made, sizes)
+        return new QueryCacheStore(made, sizes, active, state)
       }
     )
   }
@@ -207,12 +224,20 @@ export class QueryCacheStore {
 
   readonly #sizes: CacheSizes
 
+  readonly #active: Map<string, CacheKey>
+
+  readonly #state: { generation: number }
+
   private constructor(
     cache: Cache.Cache<CacheKey, DriverRows, SqlError, SqlClient.SqlClient>,
-    sizes: CacheSizes
+    sizes: CacheSizes,
+    active: Map<string, CacheKey>,
+    state: { generation: number }
   ) {
     this.#cache = cache
     this.#sizes = sizes
+    this.#active = active
+    this.#state = state
   }
 
   /** @internal Run `execute` once per `id` while its entry is fresh. */
@@ -222,7 +247,11 @@ export class QueryCacheStore {
 
   get invalidateAll(): Effect.Effect<void> {
     return Effect.andThen(
-      Effect.sync(() => this.#sizes.clear()),
+      Effect.sync(() => {
+        this.#state.generation += 1
+        this.#active.clear()
+        this.#sizes.clear()
+      }),
       Cache.invalidateAll(this.#cache)
     )
   }
@@ -461,7 +490,12 @@ export function makeQuery<
 
     const prepared =
       state.compile === undefined
-        ? { text: descriptor.sql, parameters: descriptor.order.map((name) => checked[name]) }
+        ? {
+            text: descriptor.sql,
+            parameters: descriptor.order.map((name) =>
+              Object.hasOwn(checked, name) ? checked[name] : undefined
+            )
+          }
         : isParameterRecord(checked)
           ? state.compile(checked)
           : yield* Effect.die(new Error("Encoded query input must contain only driver values"))

@@ -24,18 +24,37 @@ type Project = {
 type Sessions = Iterable<Deferred.Deferred<Session, ReyloError>>
 
 const projects = new Map<string, Project>()
-const projectLocks = new Map<string, Semaphore.Semaphore>()
+const projectLocks = new Map<string, { readonly lock: Semaphore.Semaphore; refs: number }>()
 
-const projectLock = (handle: string): Semaphore.Semaphore => {
-  let lock = projectLocks.get(handle)
+const withProjectLock = <A, E, R>(
+  handle: string,
+  effect: Effect.Effect<A, E, R>
+): Effect.Effect<A, E, R> =>
+  Effect.suspend(() => {
+    let entry = projectLocks.get(handle)
 
-  if (lock === undefined) {
-    lock = Semaphore.makeUnsafe(1)
-    projectLocks.set(handle, lock)
-  }
+    if (entry === undefined) {
+      entry = { lock: Semaphore.makeUnsafe(1), refs: 0 }
+      projectLocks.set(handle, entry)
+    }
 
-  return lock
-}
+    entry.refs += 1
+    const owned = entry
+
+    return owned.lock
+      .withPermits(1)(effect)
+      .pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            owned.refs -= 1
+
+            if (owned.refs === 0 && !projects.has(handle) && projectLocks.get(handle) === owned) {
+              projectLocks.delete(handle)
+            }
+          })
+        )
+      )
+  })
 
 const normalizePath = (value: string): string => value.replaceAll("\\", "/")
 
@@ -287,10 +306,11 @@ const transform = Effect.fn("Mapper.transform")(function* ({
       (name) => fileName === name || fileName.endsWith(`/${name}`) || fileName.endsWith(`\\${name}`)
     )
   ) {
+    const dir = resolve(dirname(fileName))
     const resolved = yield* exclusive(
-      Effect.map(anyEngineFor(dirname(fileName)), (hostEngine) =>
-        resolveProject(hostEngine, dirname(fileName), {
-          checkOnly: !project.sessions.has(dirname(fileName))
+      Effect.map(anyEngineFor(dir), (hostEngine) =>
+        resolveProject(hostEngine, dir, {
+          checkOnly: !project.sessions.has(dir)
         })
       )
     )
@@ -365,29 +385,19 @@ serve({
   openProject: (params) =>
     host.runPromise(
       Effect.flatMap(Schema.decodeUnknownEffect(OpenProjectRequest)(params), (request) =>
-        projectLock(request.projectHandle).withPermits(1)(openProject(request))
+        withProjectLock(request.projectHandle, openProject(request))
       )
     ),
   transform: (params) =>
     host.runPromise(
       Effect.flatMap(Schema.decodeUnknownEffect(TransformRequest)(params), (request) =>
-        projectLock(request.projectHandle).withPermits(1)(transform(request))
+        withProjectLock(request.projectHandle, transform(request))
       )
     ),
   closeProject: (params) =>
     host.runPromise(
       Effect.flatMap(Schema.decodeUnknownEffect(CloseProjectRequest)(params), (request) =>
-        projectLock(request.projectHandle)
-          .withPermits(1)(Effect.as(closeProject(request.projectHandle), {}))
-          .pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                if (!projects.has(request.projectHandle)) {
-                  projectLocks.delete(request.projectHandle)
-                }
-              })
-            )
-          )
+        withProjectLock(request.projectHandle, Effect.as(closeProject(request.projectHandle), {}))
       )
     )
 })

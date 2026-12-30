@@ -63,10 +63,14 @@ export function serve(handlers: Readonly<Record<string, Handler>>): void {
   let buffer = Buffer.alloc(0)
   let inFlight = 0
   let stdinEnded = false
+  let exiting = false
 
   const maybeExit = () => {
-    if (stdinEnded && inFlight === 0) {
-      process.exit(0)
+    if (stdinEnded && inFlight === 0 && !exiting) {
+      exiting = true
+      process.stdout.end(() => {
+        process.exit(0)
+      })
     }
   }
 

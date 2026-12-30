@@ -225,7 +225,7 @@ export function contractOf(
     const name = resultNames === "camelCase" ? String.snakeToCamel(column.name) : column.name
     const earlier = names.get(name)
 
-    if (name === "") {
+    if (name === "" && resultNames === "camelCase") {
       reject(`Column \`${column.name}\` has no camelCase name under result_names: camelCase.`)
       continue
     }
@@ -494,11 +494,15 @@ function structuredFieldsOf(type: EngineType | undefined) {
     return undefined
   }
 
-  if (type.kind === "struct") {
+  if (type.kind === "struct" && type.label === undefined) {
     return type.fields
   }
 
-  if (type.kind === "array" && type.element.type.kind === "struct") {
+  if (
+    type.kind === "array" &&
+    type.element.type.kind === "struct" &&
+    type.element.type.label === undefined
+  ) {
     return type.element.type.fields
   }
 

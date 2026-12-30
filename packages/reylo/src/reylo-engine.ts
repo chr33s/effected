@@ -772,11 +772,28 @@ class Channel {
     }
 
     const id = this.#next++
+    let payload: string
 
-    return new Promise<Reply>((done) => {
+    try {
+      payload = `${JSON.stringify({ ...request, id })}\n`
+    } catch (error) {
+      return Promise.reject(error)
+    }
+
+    return new Promise<Reply>((done, fail) => {
       this.#pending.set(id, done)
       this.#hold(true)
-      this.#child.stdin.write(`${JSON.stringify({ ...request, id })}\n`)
+
+      try {
+        this.#child.stdin.write(payload)
+      } catch (error) {
+        this.#pending.delete(id)
+
+        if (this.#pending.size === 0) {
+          this.#hold(false)
+        }
+        fail(error)
+      }
     })
   }
 
