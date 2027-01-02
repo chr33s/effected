@@ -662,7 +662,7 @@ describe("runtime and origins", () => {
 
   it("disables Vitest fsModuleCache for rewritten Vite query IDs", () => {
     const plugin = reyloVite()
-    let generator: ((mod: { readonly id: string }) => false | undefined) | undefined
+    let generator: ((mod: { readonly id: string }) => string | false | undefined) | undefined
 
     plugin.configureVitest?.({
       defineCacheKeyGenerator(fn) {

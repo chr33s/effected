@@ -275,9 +275,11 @@ export type ReyloEffectViteOptions = {
 };
 export type VitestPluginHook = {
   configureVitest?(context: {
-    defineCacheKeyGenerator?(generate: (mod: { readonly id: string }) => false | undefined): void;
+    defineCacheKeyGenerator?(
+      generate: (mod: { readonly id: string }) => string | false | undefined
+    ): void;
     experimental_defineCacheKeyGenerator?(
-      generate: (mod: { readonly id: string }) => false | undefined
+      generate: (mod: { readonly id: string }) => string | false | undefined
     ): void;
   }): void;
 };

@@ -150,7 +150,7 @@ describe("Reylo 0.8.3 backports and Rolldown/Rollup compatibility", () => {
 
   it("disables Vitest fsModuleCache for .sql modules", () => {
     const plugin = vitePlugin()
-    let registered: ((mod: { readonly id: string }) => false | undefined) | undefined
+    let registered: ((mod: { readonly id: string }) => string | false | undefined) | undefined
 
     plugin.configureVitest?.({
       defineCacheKeyGenerator: (fn) => {

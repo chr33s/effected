@@ -498,8 +498,16 @@ export class AnalysisOwner {
       const project = session.project
       const root = project.root
       // Resolve schema files before touching shared state so concurrent compiles do not overwrite `queries`.
-      const files =
-        project.schema === undefined ? [] : (yield* schemaFiles(root, project.schema)).files
+      let files: ReadonlyArray<string> = []
+
+      if (project.schema !== undefined) {
+        const snap =
+          session.schemaSnapshot === undefined ? Option.none() : yield* session.schemaSnapshot
+
+        files = Option.isSome(snap)
+          ? snap.value.files
+          : (yield* schemaFiles(root, project.schema)).files
+      }
 
       const previousKey = MutableHashMap.get(this.#queries, path)
 

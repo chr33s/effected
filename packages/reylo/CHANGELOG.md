@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.3 — 2027-01-02
+
+### Performance
+
+- Cached schema discovery, fingerprints, and watch directories on `fileSession` with stat-based and racy-clean (`±100ms`) validation, eliminating repeated per-query globbing, reading, hashing, and directory walks across `emitModule`, `AnalysisOwner`, and `analyze`.
+- Added a bounded process-wide LRU cache of emitted SQL modules for `schema:` projects, sharing compiled output across Vite/Vitest environments and bypassing `EngineLock` on cache hits (while never caching errors and still validating `.reylo/` entries in `offline` mode).
+- Replaced the unconditional `false` Vitest 5 `fsModuleCache` key with a schema-aware composite key generator (`reylo:<sha256>`) covering `TARGET`, tooling/engine/SQLite/PGlite versions, `.reylo.yaml`, env files/vars, and schema contents; live-DB, `offline`, MySQL, invalid, duplicate, and unconfigured paths continue to return `false`.
+
 ## 0.13.2 — 2026-12-30
 
 ### Fixed

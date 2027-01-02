@@ -33,12 +33,16 @@ import {
 } from "./reylo.ts"
 import type { Analysis, Described, Engine, Lexed, NativeProject, UrlUse } from "./reylo.ts"
 import {
+  captureSnapshotStamps,
   describeCause,
+  isSnapshotFresh,
   openSchemaDatabase,
   schemaFiles,
   schemaFingerprint,
-  SchemaLoadError
+  SchemaLoadError,
+  watchDirectories
 } from "./schema-files.ts"
+import type { SnapshotStamps } from "./schema-files.ts"
 import { originsOf } from "./origins.ts"
 
 export type { Dialect } from "./reylo.ts"
@@ -75,16 +79,24 @@ export class LexError extends Schema.TaggedError<LexError, { readonly brand: uni
   cause: Schema.Defect()
 }) {}
 
+export type SchemaSnapshot = {
+  readonly fingerprint: string
+  readonly files: ReadonlyArray<string>
+  readonly watchDirs: ReadonlyArray<string>
+}
+
 /** An analysis session. Methods never reject; failures are typed or reported in an `Outcome`. */
 export interface Session {
   readonly project: ResolvedProject
+  readonly engineFingerprint?: string | undefined
+  readonly schemaSnapshot?: Effect.Effect<Option.Option<SchemaSnapshot>> | undefined
   lex(sql: string): Effect.Effect<Lexed, LexError>
   readonly schema: Effect.Effect<SchemaStatus>
   readonly describeParameters?:
     | ((sql: string, parameterTypes: ReadonlyArray<number>) => Effect.Effect<Described, ReyloError>)
     | undefined
   readonly recheck: Effect.Effect<boolean>
-  analyze(sql: string): Effect.Effect<Outcome>
+  analyze(sql: string, options?: { readonly reuseSnapshot?: boolean }): Effect.Effect<Outcome>
   /** Close the connection now; the next analysis opens another. */
   readonly release: Effect.Effect<void>
   readonly close: Effect.Effect<void>
@@ -118,7 +130,7 @@ type ProjectFile = { readonly dir: string; readonly file?: string | undefined }
  * `REYLO_CONFIG` overrides the file, not the package that resolves the engine. Files another
  * local user could have planted in a shared parent are passed over ({@link trustedFrom}).
  */
-function findProject(from: string): ProjectFile {
+export function findProject(from: string): ProjectFile {
   const configured = process.env.REYLO_CONFIG
 
   if (configured) {
@@ -604,15 +616,26 @@ const fileSession = Effect.fn("Analysis.fileSession")(function* (
   const path = yield* Path.Path
   const scope = yield* Scope.make()
   const fingerprint = yield* Ref.make<string | undefined>(undefined)
+  const snapshot = yield* Ref.make<(SchemaSnapshot & SnapshotStamps) | undefined>(undefined)
   const gate = Semaphore.makeUnsafe(1)
   const answers = new AnswerCache()
 
   const database = yield* RcRef.make({
-    acquire: Effect.flatMap(schemaFiles(project.root, project.schema ?? []), (found) =>
-      found.error !== undefined
-        ? Effect.fail(new SchemaLoadError({ message: found.error, cause: undefined }))
-        : openSchemaDatabase(project.dialect, found.files, project.root)
-    ),
+    acquire: Effect.gen(function* () {
+      const current = yield* Ref.get(snapshot)
+
+      if (current !== undefined) {
+        return yield* openSchemaDatabase(project.dialect, current.files, project.root)
+      }
+
+      const found = yield* schemaFiles(project.root, project.schema ?? [])
+
+      if (found.error !== undefined) {
+        return yield* new SchemaLoadError({ message: found.error, cause: undefined })
+      }
+
+      return yield* openSchemaDatabase(project.dialect, found.files, project.root)
+    }),
     idleTimeToLive: "2 seconds"
   }).pipe(Scope.provide(scope))
 
@@ -635,12 +658,23 @@ const fileSession = Effect.fn("Analysis.fileSession")(function* (
       )
     }
 
+    const current = yield* Ref.get(snapshot)
+
+    if (current !== undefined && isSnapshotFresh(current)) {
+      return { value: current.fingerprint } satisfies SchemaStatus
+    }
+
+    // Capture before globbing/reading so any file written during discovery triggers the racy window.
+    const checkedAtNs = BigInt(Date.now()) * 1_000_000n
     const found = yield* schemaFiles(project.root, project.schema ?? [])
 
     if (found.error !== undefined) {
       return yield* Effect.fail(found.error)
     }
+
     const value = yield* schemaFingerprint(project.root, found.files, project.dialect)
+    const watchDirs = yield* watchDirectories(project)
+    const stamps = captureSnapshotStamps(found.files, watchDirs, checkedAtNs)
 
     if (value !== (yield* Ref.get(fingerprint))) {
       yield* release
@@ -648,12 +682,15 @@ const fileSession = Effect.fn("Analysis.fileSession")(function* (
       yield* Ref.set(fingerprint, value)
     }
 
+    yield* Ref.set(snapshot, { fingerprint: value, files: found.files, watchDirs, ...stamps })
+
     return { value } satisfies SchemaStatus
   }).pipe(
     Effect.catch((error) =>
       Effect.gen(function* () {
         yield* release
         yield* Ref.set(fingerprint, undefined)
+        yield* Ref.set(snapshot, undefined)
 
         return { value: null, fatal: true, error: messageOf(error) } satisfies SchemaStatus
       })
@@ -709,10 +746,18 @@ const fileSession = Effect.fn("Analysis.fileSession")(function* (
     }).pipe(Effect.ensuring(Effect.ignore(fs.remove(temporary, { force: true }))), Effect.ignore)
   }
 
-  const analyze = (sql: string): Effect.Effect<Outcome> =>
+  const analyze = (
+    sql: string,
+    options?: { readonly reuseSnapshot?: boolean }
+  ): Effect.Effect<Outcome> =>
     gate.withPermits(1)(
       Effect.gen(function* () {
-        const status = yield* checkSchema
+        const current = options?.reuseSnapshot === true ? yield* Ref.get(snapshot) : undefined
+
+        const status =
+          current !== undefined
+            ? ({ value: current.fingerprint } satisfies SchemaStatus)
+            : yield* checkSchema
 
         if (status.value === null) {
           return { ok: false, code: 5, message: status.error ?? "Cannot load schema" } as const
@@ -762,6 +807,16 @@ const fileSession = Effect.fn("Analysis.fileSession")(function* (
 
   const session: Session = {
     project,
+    engineFingerprint: engine.fingerprint,
+    schemaSnapshot: Effect.map(Ref.get(snapshot), (current) =>
+      current === undefined
+        ? Option.none()
+        : Option.some({
+            fingerprint: current.fingerprint,
+            files: current.files,
+            watchDirs: current.watchDirs
+          })
+    ),
     lex: (sql) =>
       Effect.try({
         try: () => engine.lex(sql, project.dialect),

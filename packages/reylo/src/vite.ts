@@ -1,8 +1,24 @@
-import { Match, Option, Schema } from "effect"
-import { describeCause } from "./schema-files.ts"
+import { createHash } from "node:crypto"
+import { existsSync, readFileSync } from "node:fs"
+import { dirname, join, relative, resolve } from "node:path"
+import { Match, Option, Predicate, Schema } from "effect"
+import { parseDocument } from "yaml"
+import { findProject } from "./analysis.ts"
+import { TARGET } from "./emit-contract.ts"
+import { ENGINE_VERSION, offlineFrom, PROJECT_FILES } from "./reylo.ts"
+import {
+  captureSnapshotStamps,
+  describeCause,
+  isSnapshotFresh,
+  PGLITE_VERSION,
+  schemaFilesSync,
+  watchDirectoriesSync
+} from "./schema-files.ts"
+import type { SnapshotStamps } from "./schema-files.ts"
 import type { DevEnvironment, Environment, Plugin, ResolvedConfig } from "vite"
 import { classifySqlRequest, redactSecrets, sqlLocation } from "./sql-request.ts"
 import type { SqlRequest } from "./sql-request.ts"
+import { TOOLING_VERSION } from "./tooling.ts"
 import { AnalysisOwner, SqlReadError } from "./vite-owner.ts"
 import type { Compilation } from "./vite-owner.ts"
 
@@ -34,18 +50,42 @@ type NameCheck =
 
 export type VitestPluginHook = {
   configureVitest?(context: {
-    defineCacheKeyGenerator?(generate: (mod: { readonly id: string }) => false | undefined): void
+    defineCacheKeyGenerator?(
+      generate: (mod: { readonly id: string }) => string | false | undefined
+    ): void
     experimental_defineCacheKeyGenerator?(
-      generate: (mod: { readonly id: string }) => false | undefined
+      generate: (mod: { readonly id: string }) => string | false | undefined
     ): void
   }): void
+}
+
+const SchemaSetting = Schema.Union([Schema.NonEmptyString, Schema.NonEmptyArray(Schema.String)])
+const EnvList = Schema.Array(Schema.String)
+const DEFAULT_ENV_FILES = [".env.local", ".env"] as const
+const VITEST_KEY_CACHE_MAX = 64
+
+type CachedVitestKey = SnapshotStamps & {
+  readonly key: string
+  readonly envHash: string
+  readonly envVars: ReadonlyArray<string>
 }
 
 /** Compiles `.sql` imports for selected server environments. */
 export default function reyloEffect(options?: ReyloEffectViteOptions): Plugin & VitestPluginHook {
   const owners = new WeakMap<Environment, AnalysisOwner>()
   const failedQueries = new WeakMap<Environment, Set<string>>()
+  const vitestKeys = new Map<string, CachedVitestKey>()
   let names: ReadonlyArray<string> = ["ssr"]
+
+  const vitestSqlCacheKey = ({ id }: { readonly id: string }): string | false | undefined => {
+    const sqlPath = vitestSqlPath(id)
+
+    if (sqlPath === undefined) {
+      return undefined
+    }
+
+    return vitestSchemaCacheKey(sqlPath, vitestKeys)
+  }
 
   const ownerFor = (environment: Environment, watch: boolean): AnalysisOwner => {
     let owner = owners.get(environment)
@@ -130,6 +170,7 @@ export default function reyloEffect(options?: ReyloEffectViteOptions): Plugin & 
       }
     },
     async watchChange(id) {
+      vitestKeys.clear()
       const owner = owners.get(this.environment)
       const path = watchedPath(id)
 
@@ -140,6 +181,7 @@ export default function reyloEffect(options?: ReyloEffectViteOptions): Plugin & 
       owner.note(path)
     },
     hotUpdate({ modules }) {
+      vitestKeys.clear()
       const owner = owners.get(this.environment)
 
       if (owner === undefined) {
@@ -244,14 +286,18 @@ export default function reyloEffect(options?: ReyloEffectViteOptions): Plugin & 
       await settle(this.environment, this.meta.watchMode, false)
     },
     async closeWatcher() {
+      vitestKeys.clear()
       await settle(this.environment, true, true)
     },
     // Vitest 5's fsModuleCache keys transformed modules by the .sql file alone, missing schema
-    // and config changes; returning false forces load() to run (reading from .reylo/ while fresh).
+    // and config changes. Schema-file projects return a composite key covering schema, config,
+    // env, and engine versions; live-DB, offline, and unconfigured paths return false.
     configureVitest(context: {
-      defineCacheKeyGenerator?(generate: (mod: { readonly id: string }) => false | undefined): void
+      defineCacheKeyGenerator?(
+        generate: (mod: { readonly id: string }) => string | false | undefined
+      ): void
       experimental_defineCacheKeyGenerator?(
-        generate: (mod: { readonly id: string }) => false | undefined
+        generate: (mod: { readonly id: string }) => string | false | undefined
       ): void
     }) {
       if (context.defineCacheKeyGenerator) {
@@ -263,8 +309,220 @@ export default function reyloEffect(options?: ReyloEffectViteOptions): Plugin & 
   }
 }
 
-const vitestSqlCacheKey = ({ id }: { readonly id: string }) =>
-  id.endsWith(".sql") || queryPath(id) !== undefined ? false : undefined
+function vitestSqlPath(id: string): string | undefined {
+  const virtualPath = queryPath(id)
+
+  if (virtualPath !== undefined) {
+    return virtualPath
+  }
+
+  const hash = id.indexOf("#")
+  const withoutHash = hash < 0 ? id : id.slice(0, hash)
+  const query = withoutHash.indexOf("?")
+  const pathname = query < 0 ? withoutHash : withoutHash.slice(0, query)
+
+  if (!pathname.endsWith(".sql")) {
+    return undefined
+  }
+
+  const request = classifySqlRequest(id)
+
+  return request.kind === "query" ? request.path : undefined
+}
+
+function envVarsInConfig(text: string): ReadonlyArray<string> {
+  const names = new Set<string>([
+    "REYLO_CONFIG",
+    "REYLO_DIRECT_URL",
+    "DATABASE_URL",
+    "REYLO_OFFLINE"
+  ])
+
+  for (const match of text.matchAll(
+    /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/gu
+  )) {
+    const name = match[1] ?? match[2]
+
+    if (name !== undefined) {
+      names.add(name)
+    }
+  }
+
+  return [...names].sort()
+}
+
+function hashEnvVars(names: ReadonlyArray<string>): string {
+  const hash = createHash("sha256")
+
+  for (const name of names) {
+    const value = process.env[name]
+    hash.update(name).update("\0")
+
+    if (value === undefined) {
+      hash.update("u\0")
+    } else {
+      hash
+        .update(`s${Buffer.byteLength(value)}:`)
+        .update(value)
+        .update("\0")
+    }
+  }
+
+  return hash.digest("hex")
+}
+
+function vitestSchemaCacheKey(
+  sqlPath: string,
+  cache: Map<string, CachedVitestKey>
+): string | false {
+  try {
+    const found = findProject(dirname(sqlPath))
+
+    if (found.file === undefined) {
+      return false
+    }
+
+    const cacheKey = `${found.dir}\0${found.file}`
+
+    if (
+      !process.env.REYLO_CONFIG &&
+      PROJECT_FILES.every((name) => existsSync(join(found.dir, name)))
+    ) {
+      cache.delete(cacheKey)
+      return false
+    }
+
+    const cached = cache.get(cacheKey)
+
+    if (
+      cached !== undefined &&
+      hashEnvVars(cached.envVars) === cached.envHash &&
+      isSnapshotFresh(cached)
+    ) {
+      cache.delete(cacheKey)
+      cache.set(cacheKey, cached)
+      return cached.key
+    }
+
+    // Capture before reading any file so concurrent writes fall inside the racy-clean window.
+    const checkedAtNs = BigInt(Date.now()) * 1_000_000n
+    const text = readFileSync(found.file, "utf8")
+    const document = parseDocument(text)
+
+    if (document.errors.length > 0 || !document.has("schema")) {
+      cache.delete(cacheKey)
+      return false
+    }
+
+    const settings: unknown = document.toJS()
+    const read = (name: string) => (Predicate.isObject(settings) ? settings[name] : undefined)
+    const configuredSchema = Schema.decodeUnknownOption(SchemaSetting)(read("schema"))
+
+    if (Option.isNone(configuredSchema)) {
+      cache.delete(cacheKey)
+      return false
+    }
+
+    const patterns = Predicate.isString(configuredSchema.value)
+      ? [configuredSchema.value]
+      : configuredSchema.value
+
+    if (
+      patterns.some((pattern) => pattern.trim() === "") ||
+      offlineFrom(process.env) === true ||
+      read("offline") === true
+    ) {
+      cache.delete(cacheKey)
+      return false
+    }
+
+    const dialect = read("dialect")
+    const directUrl = read("direct_url")
+
+    const configuredUrl =
+      process.env.REYLO_DIRECT_URL?.trim() ||
+      (Predicate.isString(directUrl) ? directUrl : process.env.DATABASE_URL)
+
+    if (dialect === "mysql" || (configuredUrl?.startsWith("mysql://") ?? false)) {
+      cache.delete(cacheKey)
+      return false
+    }
+
+    const schemaResult = schemaFilesSync(found.dir, patterns)
+
+    if (schemaResult.error !== undefined || schemaResult.files.length === 0) {
+      cache.delete(cacheKey)
+      return false
+    }
+
+    const configuredEnv = Schema.decodeUnknownOption(EnvList)(read("env"))
+    const envFiles = (Option.isSome(configuredEnv) ? configuredEnv.value : DEFAULT_ENV_FILES).map(
+      (name) => resolve(found.dir, name)
+    )
+
+    const watchDirs = watchDirectoriesSync(found.dir, patterns)
+    const envVars = envVarsInConfig(text)
+    const envHash = hashEnvVars(envVars)
+
+    const hash = createHash("sha256").update(
+      JSON.stringify([
+        "vitest-reylo/1",
+        TARGET,
+        TOOLING_VERSION,
+        ENGINE_VERSION,
+        process.versions.sqlite,
+        PGLITE_VERSION,
+        found.dir.replaceAll("\\", "/"),
+        found.file.replaceAll("\\", "/"),
+        text,
+        envHash
+      ])
+    )
+
+    for (const envFile of envFiles) {
+      hash.update(relative(found.dir, envFile).replaceAll("\\", "/")).update("\0")
+
+      if (existsSync(envFile)) {
+        const bytes = readFileSync(envFile)
+        hash.update(`f${bytes.byteLength}:`).update(bytes).update("\0")
+      } else {
+        hash.update("m\0")
+      }
+    }
+
+    for (const file of schemaResult.files) {
+      const bytes = readFileSync(file)
+      hash
+        .update(relative(found.dir, file).replaceAll("\\", "/"))
+        .update(`\0${bytes.byteLength}:`)
+        .update(bytes)
+        .update("\0")
+    }
+
+    const key = `reylo:${hash.digest("hex")}`
+    const stamps = captureSnapshotStamps(
+      [found.file, ...envFiles, ...schemaResult.files],
+      watchDirs,
+      checkedAtNs
+    )
+
+    if (cache.has(cacheKey)) {
+      cache.delete(cacheKey)
+    } else if (cache.size >= VITEST_KEY_CACHE_MAX) {
+      const oldest = cache.keys().next().value
+
+      if (oldest !== undefined) {
+        cache.delete(oldest)
+      }
+    }
+
+    cache.set(cacheKey, { key, envHash, envVars, ...stamps })
+
+    return key
+  } catch {
+    return false
+  }
+}
 
 function checkNames(
   options: ReyloEffectViteOptions | undefined,

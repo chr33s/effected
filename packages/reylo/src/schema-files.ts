@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, globSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { glob as nodeGlob } from "node:fs/promises"
 import { createRequire } from "node:module"
-import { dirname, join } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
-import { Effect, FileSystem, Path, Predicate, Semaphore } from "effect"
+import { Effect, FileSystem, Option, Path, Predicate, Semaphore } from "effect"
 import type { Scope } from "effect"
 import { badArgument } from "effect/PlatformError"
 import type { PlatformError } from "effect/PlatformError"
@@ -18,9 +18,16 @@ export { describeCause, SchemaLoadError } from "./schema-postgres.ts"
 
 export type SchemaFiles = { readonly files: ReadonlyArray<string>; readonly error?: string }
 
-const GLOB = /[*?[\]{}()]/u
+export type SnapshotStamps = {
+  readonly fileStamps: ReadonlyMap<string, string | undefined>
+  readonly dirStamps: ReadonlyMap<string, string | undefined>
+  readonly checkedAtNs: bigint
+}
 
-const PGLITE_VERSION = (() => {
+const GLOB = /[*?[\]{}()]/u
+const RACY_WINDOW_NS = 100_000_000n
+
+export const PGLITE_VERSION = (() => {
   try {
     const entry = createRequire(import.meta.url).resolve("@electric-sql/pglite")
     let dir = dirname(entry)
@@ -91,6 +98,267 @@ export const schemaFiles = Effect.fn("SchemaFiles.find")(function* (
 
   return { files: [...files] } satisfies SchemaFiles
 })
+
+/** Synchronous schema discovery for hooks that cannot run Effect (e.g. Vitest cache keys). */
+export function schemaFilesSync(root: string, patterns: ReadonlyArray<string>): SchemaFiles {
+  const files = new Set<string>()
+
+  for (const pattern of patterns) {
+    const isGlob = GLOB.test(pattern)
+
+    const paths = isGlob
+      ? globSync(pattern, { cwd: root, exclude: ["**/node_modules/**"] }).map((name) =>
+          resolve(root, name)
+        )
+      : [resolve(root, pattern)]
+
+    const found = paths
+      .filter((candidate) => isSchemaFileSync(candidate))
+      .sort((a, b) => natural(relative(root, a), relative(root, b)))
+
+    if (found.length === 0) {
+      return {
+        files: [...files],
+        error: `"schema" in .reylo.yaml names ${pattern}, which ${isGlob ? "matches no file" : "does not exist"}`
+      } satisfies SchemaFiles
+    }
+
+    for (const file of found) {
+      files.add(file)
+    }
+  }
+
+  return { files: [...files] } satisfies SchemaFiles
+}
+
+function isSchemaFileSync(candidate: string): boolean {
+  if (/\.down\.sql$/iu.test(candidate)) {
+    return false
+  }
+
+  try {
+    return statSync(candidate).isFile()
+  } catch {
+    return false
+  }
+}
+
+export function fileStatStamp(path: string): string | undefined {
+  try {
+    const stat = statSync(path, { bigint: true })
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+  } catch {
+    return undefined
+  }
+}
+
+export function dirStatStamp(path: string): string | undefined {
+  try {
+    const stat = statSync(path, { bigint: true })
+    return `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`
+  } catch {
+    return undefined
+  }
+}
+
+function withinRacyWindow(timestampNs: bigint, checkedAtNs: bigint): boolean {
+  const delta = timestampNs >= checkedAtNs ? timestampNs - checkedAtNs : checkedAtNs - timestampNs
+  return delta <= RACY_WINDOW_NS
+}
+
+export function captureSnapshotStamps(
+  files: ReadonlyArray<string>,
+  dirs: ReadonlyArray<string>,
+  checkedAtNs: bigint
+): SnapshotStamps {
+  const fileStamps = new Map<string, string | undefined>()
+  const dirStamps = new Map<string, string | undefined>()
+
+  for (const file of files) {
+    fileStamps.set(file, fileStatStamp(file))
+  }
+
+  for (const dir of dirs) {
+    dirStamps.set(dir, dirStatStamp(dir))
+  }
+
+  return { fileStamps, dirStamps, checkedAtNs }
+}
+
+/**
+ * Checks whether every recorded file and directory stamp is unchanged and outside the
+ * racy-clean window around `checkedAtNs`, guarding against same-tick, same-length overwrites.
+ */
+export function isSnapshotFresh(snapshot: SnapshotStamps): boolean {
+  for (const [dir, recorded] of snapshot.dirStamps) {
+    try {
+      const stat = statSync(dir, { bigint: true })
+      const current = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`
+
+      if (
+        current !== recorded ||
+        withinRacyWindow(stat.mtimeNs, snapshot.checkedAtNs) ||
+        withinRacyWindow(stat.ctimeNs, snapshot.checkedAtNs)
+      ) {
+        return false
+      }
+    } catch {
+      if (recorded !== undefined) {
+        return false
+      }
+    }
+  }
+
+  for (const [file, recorded] of snapshot.fileStamps) {
+    try {
+      const stat = statSync(file, { bigint: true })
+      const current = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+
+      if (
+        current !== recorded ||
+        withinRacyWindow(stat.mtimeNs, snapshot.checkedAtNs) ||
+        withinRacyWindow(stat.ctimeNs, snapshot.checkedAtNs)
+      ) {
+        return false
+      }
+    } catch {
+      if (recorded !== undefined) {
+        return false
+      }
+    }
+  }
+
+  return true
+}
+
+/** esbuild watches directory entries, so recursive globs need each existing directory. */
+export const watchDirectories = Effect.fn("Emit.watchDirectories")(function* (project: {
+  readonly root: string
+  readonly schema?: ReadonlyArray<string> | undefined
+}) {
+  const fs = yield* FileSystem.FileSystem
+  const directories = new Set<string>()
+
+  for (const pattern of project.schema ?? []) {
+    const magic = pattern.search(/[*?[\]{}()\\]|^!/u)
+
+    if (magic < 0) {
+      // Missing explicit files still need a watch so creating them repairs analysis.
+      directories.add(dirname(resolve(project.root, pattern)))
+      continue
+    }
+
+    const prefix = pattern.slice(0, magic)
+    const root = resolve(project.root, prefix.slice(0, prefix.lastIndexOf("/") + 1) || ".")
+    directories.add(dirname(root))
+
+    const visited = new Set<string>()
+
+    const visit = (directory: string): Effect.Effect<void, PlatformError> =>
+      Effect.gen(function* () {
+        const canonical = Option.getOrElse(yield* Effect.option(fs.realPath(directory)), () =>
+          resolve(directory)
+        )
+
+        if (visited.has(canonical)) {
+          return
+        }
+
+        visited.add(canonical)
+        directories.add(directory)
+        const entries = yield* fs.readDirectory(directory)
+
+        for (const name of entries) {
+          if (name === "node_modules" || name === ".git") {
+            continue
+          }
+          const child = join(directory, name)
+          const info = yield* Effect.option(fs.stat(child))
+
+          if (Option.isSome(info) && info.value.type === "Directory") {
+            yield* visit(child)
+          }
+        }
+      }).pipe(
+        // A root that does not exist yet is still watched, so its creation is seen;
+        // unreadable entries in unrelated subtrees are skipped.
+        Effect.catchReason("PlatformError", "NotFound", () => Effect.void),
+        Effect.catchReason("PlatformError", "PermissionDenied", () => Effect.void)
+      )
+
+    yield* visit(root)
+  }
+
+  return [...directories]
+})
+
+/** Synchronous counterpart of `watchDirectories` with the same symlink-cycle protection. */
+export function watchDirectoriesSync(
+  projectRoot: string,
+  patterns: ReadonlyArray<string>
+): ReadonlyArray<string> {
+  const directories = new Set<string>()
+
+  for (const pattern of patterns) {
+    const magic = pattern.search(/[*?[\]{}()\\]|^!/u)
+
+    if (magic < 0) {
+      directories.add(dirname(resolve(projectRoot, pattern)))
+      continue
+    }
+
+    const prefix = pattern.slice(0, magic)
+    const root = resolve(projectRoot, prefix.slice(0, prefix.lastIndexOf("/") + 1) || ".")
+    directories.add(dirname(root))
+
+    const visited = new Set<string>()
+
+    const visit = (directory: string): void => {
+      let canonical: string
+
+      try {
+        canonical = realpathSync(directory)
+      } catch {
+        return
+      }
+
+      if (visited.has(canonical)) {
+        return
+      }
+
+      visited.add(canonical)
+      directories.add(directory)
+
+      let entries: Array<string>
+
+      try {
+        entries = readdirSync(directory)
+      } catch {
+        return
+      }
+
+      for (const name of entries) {
+        if (name === "node_modules" || name === ".git") {
+          continue
+        }
+
+        const child = join(directory, name)
+
+        try {
+          if (statSync(child).isDirectory()) {
+            visit(child)
+          }
+        } catch {
+          // Skip unreadable or vanished entries.
+        }
+      }
+    }
+
+    visit(root)
+  }
+
+  return [...directories]
+}
 
 /** A regular file that is not a `.down.sql` migration. A missing path is simply not one. */
 function isSchemaFile(fs: FileSystem.FileSystem, candidate: string): Effect.Effect<boolean> {
