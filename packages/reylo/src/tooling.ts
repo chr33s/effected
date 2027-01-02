@@ -1,5 +1,5 @@
 /** The `@chr33s/effected-reylo-tooling` version these entries forward to. */
-export const TOOLING_VERSION = "0.13.3"
+export const TOOLING_VERSION = "0.13.4"
 
 /** Load a `@chr33s/effected-reylo-tooling` entry (an optional peer), naming the package when it is missing. */
 export async function loadTooling<A>(entry: string, load: () => Promise<A>): Promise<A> {

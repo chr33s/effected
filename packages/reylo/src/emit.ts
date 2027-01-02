@@ -7,6 +7,7 @@ import type { ResolvedProject, SchemaSnapshot } from "./analysis.ts"
 import { exclusive } from "./host.ts"
 import { sqlitePath } from "./reylo.ts"
 import { schemaFiles, watchDirectories } from "./schema-files.ts"
+import { readEmittedDiskCache, writeEmittedDiskCache } from "./emit-cache.ts"
 import { analyzeContract, render, TARGET } from "./emit-contract.ts"
 import type { AnalyzedContract, SqlDiagnostic } from "./emit-contract.ts"
 import { repeatedContract } from "./emit-repeated.ts"
@@ -177,10 +178,42 @@ export const emitModule = (path: string, sql: string, session?: Session) => {
         if (hit !== undefined) {
           return hit
         }
+
+        const diskHit = readEmittedDiskCache(path, sql)
+
+        if (diskHit !== undefined) {
+          const restored: EmittedModule = {
+            ok: true,
+            code: diskHit.code,
+            diagnostics: [],
+            entry: diskHit.entry,
+            watch: watchFilesFrom(session.project, snap.value.files),
+            watchDirs: snap.value.watchDirs
+          }
+
+          storeEmittedCache(session, snap.value, path, sql, restored)
+
+          return restored
+        }
       }
 
       return yield* exclusive(emitModuleWithSession(path, sql, session, true))
     })
+  }
+
+  if (session === undefined) {
+    const diskHit = readEmittedDiskCache(path, sql)
+
+    if (diskHit !== undefined) {
+      return Effect.succeed({
+        ok: true,
+        code: diskHit.code,
+        diagnostics: [],
+        entry: diskHit.entry,
+        watch: diskHit.watch,
+        watchDirs: diskHit.watchDirs
+      } satisfies EmittedModule)
+    }
   }
 
   return exclusive(
@@ -239,6 +272,7 @@ const emitModuleWithSession = Effect.fn("Emit.withSession")(function* (
 
   if (emitted.ok && Option.isSome(afterSnap)) {
     storeEmittedCache(owned, afterSnap.value, path, sql, emitted)
+    writeEmittedDiskCache(path, sql, emitted.code, emitted.entry)
   }
 
   return { ...emitted, watch: finalWatch, watchDirs: finalWatchDirs }

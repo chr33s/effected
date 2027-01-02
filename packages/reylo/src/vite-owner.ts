@@ -149,6 +149,7 @@ export class AnalysisOwner {
   readonly #seen = MutableHashMap.empty<string, string>()
   readonly #watchers = MutableHashMap.empty<string, Scope.Closeable>()
   readonly #sqliteWatchers = MutableHashMap.empty<string, Scope.Closeable>()
+  readonly #watchersDirty = MutableRef.make(true)
 
   constructor(watchFiles: boolean) {
     this.#watch = watchFiles
@@ -526,21 +527,31 @@ export class AnalysisOwner {
         onSome: (entry) => entry.queries
       })
 
+      const watchDirs = emitted.watchDirs ?? []
+      const sqlite = sqliteDatabase(project)
+
+      const watchChanged =
+        Option.isNone(previous) ||
+        previous.value.root !== root ||
+        previous.value.sqlite !== sqlite ||
+        !samePaths(previous.value.watched, emitted.watch) ||
+        !samePaths(previous.value.watchDirs, watchDirs)
+
       MutableHashSet.add(queries, path)
       MutableHashMap.set(this.#queries, path, key)
       MutableHashMap.set(this.#seen, path, sql)
       MutableHashMap.set(this.#projects, key, {
         root,
         watched: emitted.watch,
-        watchDirs: emitted.watchDirs ?? [],
+        watchDirs,
         schema: project.schema,
         schemaFiles: MutableRef.make(files),
-        sqlite: sqliteDatabase(project),
+        sqlite,
         catalog: MutableRef.make(catalog),
         queries
       })
 
-      if (this.#watch) {
+      if (this.#watch && (watchChanged || this.#watchersDirty.current)) {
         yield* this.#syncWatchers
       }
     })
@@ -764,6 +775,7 @@ export class AnalysisOwner {
           return
         }
 
+        this.#watchersDirty.current = false
         const dirs = MutableHashSet.empty<string>()
         const databases = MutableHashSet.empty<string>()
 
@@ -851,6 +863,7 @@ export class AnalysisOwner {
               MutableHashMap.remove(this.#watchers, dir)
             }
 
+            this.#watchersDirty.current = true
             reportWatchError(dir, platformMessage(error))
           })
         ),
@@ -908,6 +921,7 @@ export class AnalysisOwner {
 
       MutableHashMap.clear(this.#watchers)
       MutableHashMap.clear(this.#sqliteWatchers)
+      this.#watchersDirty.current = true
 
       return Effect.forEach(scopes, (scope) => Scope.close(scope, Exit.void), { discard: true })
     })

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.4 — 2027-01-02
+
+### Performance
+
+- Persisted emitted SQL modules for `schema:` projects under `<root>/.reylo/emitted/` (keyed by schema/config/env/version context hash, path, and SQL), allowing fresh Node/Vitest/Rollup processes to serve warm hits without spawning the native engine or running `lex()`/`render()`, while still validating `.reylo/queries/` entries in `offline` mode and never caching errors.
+- Detected Vitest non-watch mode via `configureVitest`'s `context.vitest.config.watch` in the Vite plugin so warm `.reylo/emitted/` hits skip `AnalysisOwner` and watcher creation.
+- Skipped redundant `AnalysisOwner.#syncWatchers` calls when watched files, directories, root, and SQLite path are unchanged and no watcher failed.
+
 ## 0.13.3 — 2027-01-02
 
 ### Performance

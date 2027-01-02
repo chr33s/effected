@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs"
 import { dirname, isAbsolute, resolve } from "node:path"
 import { Match } from "effect"
+import { readEmittedDiskCacheFromFile } from "./emit-cache.ts"
 import { describeCause } from "./schema-files.ts"
 import { classifySqlRequest, redactSecrets, sqlLocation } from "./sql-request.ts"
 import { AnalysisOwner, SqlReadError } from "./vite-owner.ts"
@@ -132,6 +133,29 @@ export default function reyloEffect(): RollupSqlPlugin {
         }
 
         watching = this.meta?.watchMode === true
+
+        if (!watching) {
+          const cached = readEmittedDiskCacheFromFile(request.path)
+
+          if (cached !== undefined) {
+            this.addWatchFile(request.path)
+
+            for (const file of cached.watch) {
+              if (isAnalysisOutput(file)) {
+                continue
+              }
+
+              this.addWatchFile(file)
+            }
+
+            for (const dir of cached.watchDirs) {
+              this.addWatchFile(dir)
+            }
+
+            return { code: cached.code, map: null }
+          }
+        }
+
         const active = getOwner(watching)
         let compiled: Compilation
 

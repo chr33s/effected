@@ -1,8 +1,10 @@
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, describe, it } from "node:test"
+import { fileURLToPath } from "node:url"
 import reyloVite from "../src/vite.ts"
 import { AnalysisOwner } from "../src/vite-owner.ts"
 import { emitModule, releaseAnalysis } from "./helpers.ts"
@@ -283,5 +285,127 @@ describe("schema snapshot and emitted-module cache", () => {
     const offline = await emitModule(queryPath, sql)
     assert.equal(offline.ok, false)
     assert.match(offline.diagnostics.map((d) => d.message).join("\n"), /\.reylo has no analysis/)
+  })
+
+  it("persists emitted modules in .reylo/emitted/ across processes and validates offline queries", async () => {
+    const dir = makeDir("reylo-disk-cache-")
+    const migrations = join(dir, "migrations")
+    mkdirSync(migrations, { recursive: true })
+    const configPath = join(dir, ".reylo.yaml")
+    const migration = join(migrations, "001_init.sql")
+    const queryPath = join(dir, "find.sql")
+    const sql = "select id, name from items\n"
+
+    writeFileSync(configPath, "schema:\n  - migrations/*.sql\ndirect_url: file:./unused.db\n")
+    writeFileSync(migration, "create table items (id integer primary key, name text not null);\n")
+    writeFileSync(queryPath, sql)
+
+    const emittedDir = join(dir, ".reylo", "emitted")
+    const first = await emitModule(queryPath, sql)
+    assert.equal(first.ok, true)
+    assert.ok(first.entry !== undefined)
+    assert.equal(existsSync(join(dir, ".reylo", ".gitignore")), true)
+    assert.equal(readdirSync(emittedDir).length, 1)
+
+    // Errors are never written to .reylo/emitted/.
+    const broken = await emitModule(join(dir, "broken.sql"), "select missing_col from items\n")
+    assert.equal(broken.ok, false)
+    assert.equal(readdirSync(emittedDir).length, 1)
+
+    // Fresh process serves the emitted module directly from .reylo/emitted/ with matching output.
+    const emitCacheUrl = new URL("../src/emit-cache.ts", import.meta.url).href
+    const script = [
+      `import assert from "node:assert/strict";`,
+      `import { readEmittedDiskCacheFromFile } from ${JSON.stringify(emitCacheUrl)};`,
+      `const hit = readEmittedDiskCacheFromFile(${JSON.stringify(queryPath)});`,
+      `assert.ok(hit !== undefined);`,
+      `process.stdout.write(JSON.stringify(hit));`
+    ].join("\n")
+
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: fileURLToPath(new URL("..", import.meta.url)),
+      encoding: "utf8"
+    })
+    assert.equal(child.status, 0, child.stderr)
+    const parsed = JSON.parse(child.stdout) as {
+      readonly code: string
+      readonly entry: string | undefined
+      readonly watch: ReadonlyArray<string>
+      readonly watchDirs: ReadonlyArray<string>
+    }
+    assert.equal(parsed.code, first.code)
+    assert.equal(parsed.entry, first.entry)
+    assert.ok(parsed.watch.includes(migration))
+    assert.ok(parsed.watchDirs.includes(migrations))
+
+    // Vite plugin in non-watch Vitest mode serves warm hits directly and registers watch files/dirs.
+    const plugin = reyloVite({ serverEnvironments: ["ssr"] })
+    plugin.configureVitest?.({
+      vitest: { config: { watch: false } },
+      defineCacheKeyGenerator: () => {}
+    })
+    const watched: Array<string> = []
+    const loaded = await (
+      plugin.load as {
+        (
+          this: {
+            environment: { name: string; mode: string; config: { consumer: string } }
+            meta: { watchMode: boolean }
+            addWatchFile(id: string): void
+            error(err: unknown): never
+          },
+          id: string
+        ): Promise<{ readonly code: string } | null>
+      }
+    ).call(
+      {
+        environment: { name: "ssr", mode: "build", config: { consumer: "server" } },
+        meta: { watchMode: false },
+        addWatchFile: (file) => watched.push(file),
+        error: (err) => {
+          throw new Error(String(err))
+        }
+      },
+      `\0effected-reylo-query:${queryPath}.js`
+    )
+    assert.ok(loaded !== null)
+    assert.equal(loaded.code, first.code)
+    assert.ok(watched.includes(queryPath))
+    assert.ok(watched.includes(migration))
+    assert.ok(watched.includes(migrations))
+    assert.equal(
+      watched.some((file) => file.includes("/.reylo/")),
+      false
+    )
+
+    // In REYLO_OFFLINE=1 mode, hits succeed while .reylo/queries/ exists, and miss when removed.
+    const prevOffline = process.env.REYLO_OFFLINE
+    process.env.REYLO_OFFLINE = "1"
+    try {
+      const offlineHit = await emitModule(queryPath, sql)
+      assert.equal(offlineHit.ok, true)
+      assert.equal(offlineHit.code, first.code)
+
+      rmSync(join(dir, ".reylo", "queries"), { recursive: true, force: true })
+      const offlineMiss = await emitModule(queryPath, sql)
+      assert.equal(offlineMiss.ok, false)
+      assert.match(
+        offlineMiss.diagnostics.map((d) => d.message).join("\n"),
+        /\.reylo has no analysis/
+      )
+    } finally {
+      if (prevOffline === undefined) {
+        delete process.env.REYLO_OFFLINE
+      } else {
+        process.env.REYLO_OFFLINE = prevOffline
+      }
+    }
+
+    // Same-length migration overwrite invalidates the disk cache immediately.
+    writeFileSync(migration, "create table items (id integer primary key, kind text not null);\n")
+    const renamed = await emitModule(queryPath, "select id, kind from items\n")
+    assert.equal(renamed.ok, true)
+    assert.match(renamed.code, /kind: Text/)
+    assert.doesNotMatch(renamed.code, /name: Text/)
   })
 })

@@ -53,6 +53,7 @@ export const HOST = [
   "map.ts",
   "schema-ir.ts",
   "emit.ts",
+  "emit-cache.ts",
   "emit-contract.ts",
   "emit-native-json.ts",
   "emit-repeated.ts",

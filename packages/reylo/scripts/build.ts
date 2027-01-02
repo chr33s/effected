@@ -275,6 +275,7 @@ export type ReyloEffectViteOptions = {
 };
 export type VitestPluginHook = {
   configureVitest?(context: {
+    readonly vitest?: { readonly config?: { readonly watch?: boolean } };
     defineCacheKeyGenerator?(
       generate: (mod: { readonly id: string }) => string | false | undefined
     ): void;
